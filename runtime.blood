@@ -8,7 +8,10 @@ pub struct SessionPaths {
     pub runtime_dir: str
     pub wayland_display: str
     pub wayland_socket: str
+    /// Agent-facing JSON-RPC control socket (`agent.sock`, mode `0600`).
     pub rpc_socket: str
+    /// Human/viewer/admin JSON-RPC socket (`admin.sock`, mode `0600`) for `attach`, `human_control`, `resume`, `shutdown`.
+    pub admin_socket: str
     pub journal_path: str
     pub profiles_dir: str
 }
@@ -16,6 +19,12 @@ pub struct SessionPaths {
 /// Validates `session` (non-empty, ASCII alnum/`-`/`_`/`.`, no path separators or `..`) and
 /// constructs its isolated runtime paths under `runtime_root`.
 pub fn SessionPaths.resolve(session: str, runtime_root: str) -> SessionPaths fails { ArgosError } {
+    SessionPaths.resolve_with_state(session, runtime_root, .None)?
+}
+
+/// Like [[SessionPaths.resolve]], placing `events.jsonl` and browser profiles under `state_root`
+/// (off `tmpfs`) when `.Some`.
+pub fn SessionPaths.resolve_with_state(session: str, runtime_root: str, state_root: Option<str>) -> SessionPaths fails { ArgosError } {
     if session.is_empty() || session == "." || session == ".." {
         fail .InvalidParams { detail: "invalid session name '$session'" }
     }
@@ -33,15 +42,20 @@ pub fn SessionPaths.resolve(session: str, runtime_root: str) -> SessionPaths fai
         fail .InvalidParams { detail: "runtime_root must not be empty" }
     }
     let dir = std.path.join(runtime_root, session)
+    let state_dir = match state_root {
+        .Some(root) if !root.is_empty() => std.path.join(root, session)
+        _ => dir.clone()
+    }
     let display = "wayland-0"
     SessionPaths {
         session: session.clone(),
         runtime_dir: dir.clone(),
         wayland_display: display,
         wayland_socket: std.path.join(dir, display),
-        rpc_socket: std.path.join(dir, "rpc.sock"),
-        journal_path: std.path.join(dir, "events.jsonl"),
-        profiles_dir: std.path.join(dir, "profiles"),
+        rpc_socket: std.path.join(dir, "agent.sock"),
+        admin_socket: std.path.join(dir, "admin.sock"),
+        journal_path: std.path.join(state_dir, "events.jsonl"),
+        profiles_dir: std.path.join(state_dir, "profiles"),
     }
 }
 
@@ -52,6 +66,8 @@ pub struct DaemonConfig {
     pub default_window_w: i32 = 1280
     pub default_window_h: i32 = 800
     pub record_journal: bool = true
+    /// Remove isolated browser profile directories under `paths.profiles_dir` on `ArgosDaemon.close`.
+    pub cleanup_profiles_on_close: bool = true
 }
 
 /// Non-blocking wait predicate evaluated on every daemon `Poller` tick.
@@ -60,6 +76,7 @@ pub enum WaitKind {
     Damage { win_id: WinId, since_seq: u64 }
     Idle { win_id: WinId, quiet_ms: u64, last_seq: u64, quiet_since_ms: u64 }
     Window { app_id: Option<str>, title: Option<str> }
+    Handoff { win_id: WinId, reason: str }
 }
 
 /// One pending RPC client waiting on a deterministic compositor condition.
@@ -78,7 +95,7 @@ pub enum CliCommand {
     SessionInfo { session: str, socket: Option<str> }
     Windows { session: str, socket: Option<str> }
     Shot { session: str, socket: Option<str>, win_id: u64, out_path: Option<str>, format: str }
-    Type { session: str, socket: Option<str>, win_id: u64, text: str }
+    Type { session: str, socket: Option<str>, win_id: u64, text: str, redact: bool }
     Key { session: str, socket: Option<str>, win_id: u64, key: str, mods: Vec<str>, action: str }
     Click { session: str, socket: Option<str>, win_id: u64, x: f64, y: f64, button: str }
     Scroll { session: str, socket: Option<str>, win_id: u64, x: f64, y: f64, dx: f64, dy: f64 }
@@ -88,6 +105,8 @@ pub enum CliCommand {
     ClipboardGet { session: str, socket: Option<str>, mime: str }
     ClipboardSet { session: str, socket: Option<str>, mime: str, text: str }
     Spawn { session: str, socket: Option<str>, isolate_browser: bool, argv: Vec<str> }
+    Handoff { session: str, socket: Option<str>, win_id: u64, reason: str, timeout_ms: u64 }
+    Resume { session: str, socket: Option<str>, win_id: u64 }
     Attach {
         session: str
         socket: Option<str>

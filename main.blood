@@ -5,13 +5,14 @@ namespace argos
 priv const EXIT_FAILURE: u8 = 1
 priv const EXIT_USAGE: u8 = 2
 
-/// The line `start` prints once both sockets accept connections.
+/// The line `start` prints once its sockets accept connections.
 @derive(std.Json)
 priv struct ReadyBanner {
     session: str
     wayland_display: str
     wayland_socket: str
     rpc_socket: str
+    admin_socket: str
     journal_path: str
 }
 
@@ -98,7 +99,7 @@ priv fn serve_session(session: str, runtime_dir: Option<str>)
 {
     let paths = match runtime_dir {
         .Some(root) => SessionPaths.resolve(session, absolute_path(root))?
-        .None => default_paths(session)?
+        .None => default_session_paths(session)?
     }
     // Watched from before the first child and socket exist, so that a signal always cleans up both.
     let signals = std.sys.Signals.open([.Int, .Term]) catch { e => fail io_error("watch signals", e) }
@@ -110,20 +111,14 @@ priv fn serve_session(session: str, runtime_dir: Option<str>)
         wayland_display: paths.wayland_display.clone(),
         wayland_socket: paths.wayland_socket.clone(),
         rpc_socket: paths.rpc_socket.clone(),
+        admin_socket: paths.admin_socket.clone(),
         journal_path: paths.journal_path.clone(),
     }
     print_out("${std.json.encode(banner)}\n")?
     daemon.run_until_shutdown(signals)?
-}
-
-/// The session directory clients look in without `--socket`: that of [[resolve_rpc_socket]].
-priv fn default_paths(session: str) -> SessionPaths needs { std.sys.Env } fails { ArgosError } {
-    let socket = resolve_rpc_socket(session, .None)?
-    try {
-        SessionPaths.resolve(session, std.path.parent(std.path.parent(socket)?)?)?
-    } catch {
-        std.NotFound {} => fail .InvalidParams { detail: "'$socket' has no session directory" }
-        _ => ?
+    let failures = daemon.flush_journal()
+    if failures > 0 {
+        std.sys.Stdio.eprintln("argos: the journal is incomplete: $failures writes to '${paths.journal_path}' failed")
     }
 }
 
@@ -161,12 +156,15 @@ priv fn send_command(command: CliCommand) -> bool
 
 priv fn command_socket(command: CliCommand) -> str needs { std.sys.Env } fails { ArgosError } {
     match command {
-        .Stop { session, socket } | .SessionInfo { session, socket } | .Windows { session, socket }
+        .Stop { session, socket } | .Resume { session, socket, .. } | .Attach { session, socket, .. } => {
+            resolve_admin_socket(session, socket)?
+        }
+        .SessionInfo { session, socket } | .Windows { session, socket }
         | .Shot { session, socket, .. } | .Type { session, socket, .. } | .Key { session, socket, .. }
         | .Click { session, socket, .. } | .Scroll { session, socket, .. } | .WaitDamage { session, socket, .. }
         | .WaitIdle { session, socket, .. } | .WaitWindow { session, socket, .. }
         | .ClipboardGet { session, socket, .. } | .ClipboardSet { session, socket, .. }
-        | .Spawn { session, socket, .. } | .Attach { session, socket, .. } => resolve_rpc_socket(session, socket)?
+        | .Handoff { session, socket, .. } | .Spawn { session, socket, .. } => resolve_rpc_socket(session, socket)?
         .Start { .. } | .ExportScript { .. } => fail .InvalidParams { detail: "the command has no socket" }
     }
 }

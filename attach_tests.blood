@@ -36,7 +36,7 @@ priv fn NestedSessions.start(outer_paths: SessionPaths, inner_paths: SessionPath
 
 /// Ends the outer session first, because its viewer talks to the inner one.
 priv fn NestedSessions.close(move n: NestedSessions)
-    needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Process, bwl.SocketIo }
+    needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, bwl.SocketIo }
 {
     let NestedSessions { outer, inner } = move n
     ArgosDaemon.close(move outer)
@@ -150,7 +150,7 @@ priv fn NestedSessions.start_viewer(mut n: NestedSessions, program: str, status_
     fails { ArgosError, std.sys.IoError, std.Malformed, jsonrpc.Error }
 {
     let script = "\"$@\" 2>\"$0.err\"; echo $? >\"$0\""
-    let socket = n.inner.config.paths.rpc_socket.clone()
+    let socket = n.inner.config.paths.admin_socket.clone()
     let argv: Vec<str> = [
         "sh", "-c", script, status_path.clone(), program.clone(), "--session", "inner", "--socket", socket,
         "attach", "--fps", "30", "--width", "1280", "--height", "800",
@@ -254,6 +254,7 @@ test "attach live: argos in argos shows foot and Chrome, takes a window over, an
             let inner_paths = SessionPaths.resolve("inner", dir.path())?
             for paths in [outer_paths.clone(), inner_paths.clone()] {
                 sockets.push(paths.rpc_socket.clone())
+                sockets.push(paths.admin_socket.clone())
                 sockets.push(paths.wayland_socket.clone())
             }
             let n = NestedSessions.start(outer_paths, inner_paths)?
@@ -410,6 +411,153 @@ test "attach live: argos in argos shows foot and Chrome, takes a window over, an
             left = processes_naming(dir.path())?
         }
         assert left == 0
+    }
+}
+
+/// Runs the host compositor for `ms` milliseconds.
+priv fn run_host(mut host: bwl.Compositor, mut poller: std.sys.Poller, ms: u64)
+    needs { std.sys.Poll, std.sys.Fs, std.sys.Clock, bwl.ScmSys, bwl.SocketIo }
+    fails { std.sys.IoError }
+{
+    let events: Vec<bwl.CompositorEvent> = []
+    let end = monotonic_ms() + ms
+    while monotonic_ms() < end {
+        host.step(mut poller, .Some(5_000_000), monotonic_ms().to_u32(), mut events)?
+    }
+}
+
+/// Runs the host compositor until a window of `app_id` is mapped.
+priv fn host_window(mut host: bwl.Compositor, mut poller: std.sys.Poller, app_id: str) -> bwl.SurfaceId
+    needs { std.sys.Poll, std.sys.Fs, std.sys.Clock, bwl.ScmSys, bwl.SocketIo }
+    fails { std.sys.IoError, ArgosError }
+{
+    let end = monotonic_ms() + 20_000
+    while monotonic_ms() < end {
+        run_host(mut host, mut poller, 20)?
+        for w in host.windows() {
+            if w.mapped && w.app_id == app_id {
+                return w.surface_id
+            }
+        }
+    }
+    fail ArgosError.Timeout { op: "window of $app_id" }
+}
+
+/// Runs `argos` for the session "cli" whose directory it finds by itself under `root`.
+priv fn cli_process(program: str, root: str, args: [str]) -> std.sys.IoChild
+    needs { std.sys.Process }
+    fails { std.sys.IoError }
+{
+    let argv: Vec<str> = ["env", "XDG_RUNTIME_DIR=$root", program.clone(), "--session", "cli"]
+    for arg in args {
+        argv.push(arg.clone())
+    }
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }
+    std.sys.spawn_io(std.sys.argv_command(argv), options)?
+}
+
+/// Runs a command of `argos` to its end, which must be a success, and returns what it printed.
+priv fn cli_output(program: str, root: str, args: [str]) -> str
+    needs { std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    let ended = std.sys.IoChild.close(move cli_process(program, root, args)?)?
+    std.sys.Stdio.eprintln("argos ${std.text.join(args.to_vec(), " ")}: ${ended.stdout.trim()}${ended.stderr}")
+    assert ended.status is .Code { code: 0 }
+    ended.stdout.clone()
+}
+
+@timeout(ms: 120000)
+test "attach live: the CLI finds the right socket, and a viewer that loses the keyboard holds no key" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live
+    } {
+        let dir = std.r#test.TempDir.with_prefix("argos-k")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let program = std.path.join(root, "argos-bin")
+        build_argos(program, proof_path("argos-keyboard-bin-db", root))?
+        let paths = SessionPaths.resolve("cli", std.path.join(root, "argos"))?
+        let daemon = cli_process(program, root, ["start"])?
+        let exit = {
+            defer std.sys.IoChild.abort(move daemon)
+            for _ in 0..500 {
+                if std.sys.Fs.exists(paths.admin_socket)? {
+                    break
+                }
+                std.sys.Clock.sleep(std.time.millis(10))
+            }
+            let typed_path = std.path.join(root, "typed")
+            cli_output(program, root, ["spawn", "--", "foot", "--config", "/dev/null", "--", "sh", "-c", "exec cat >\"$$0\"", typed_path.clone()])?
+            cli_output(program, root, ["wait-window", "--app-id", "foot", "--timeout-ms", "20000"])?
+            cli_output(program, root, ["wait-idle", "1"])?
+
+            // The handoff ends when the human resumes, each through the socket the command stands for.
+            let handoff = cli_process(program, root, ["handoff", "1", "--reason", "solve captcha"])?
+            let handed_back = {
+                defer std.sys.IoChild.abort(move handoff)
+                for _ in 0..500 {
+                    if cli_output(program, root, ["windows"])?.contains("\"handoff_reason\":\"solve captcha\"") {
+                        break
+                    }
+                    std.sys.Clock.sleep(std.time.millis(10))
+                }
+                assert handoff.try_wait()? is .None
+                cli_output(program, root, ["resume", "1"])?
+                handoff.wait_within(10_000_000_000)?
+            }
+            assert handed_back is .Some(.Code { code: 0 })
+
+            // A host desktop, where another window can take the keyboard from the viewer.
+            let poller = std.sys.Poll.open()?
+            defer { std.sys.Poll.close(mut poller) ?? () }
+            let display = std.path.join(root, "host-0")
+            let host = bwl.Compositor.bind(display, bwl.CompositorConfig { focus_policy: .SingleActive }, mut poller)?
+            defer bwl.Compositor.close(move host, mut poller)
+            let viewer = cli_process(program, root, ["attach", "--win-id", "1", "--display", display.clone()])?
+            defer std.sys.IoChild.abort(move viewer)
+            let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }
+            let other_argv: Vec<str> = ["env", "WAYLAND_DISPLAY=$display", "foot", "--config", "/dev/null", "--", "cat"]
+            let other = std.sys.spawn_io(std.sys.argv_command(other_argv), options)?
+            defer std.sys.IoChild.abort(move other)
+            let viewer_window = host_window(mut host, mut poller, "argos-attach")?
+            let other_window = host_window(mut host, mut poller, "foot")?
+            run_host(mut host, mut poller, 300)?
+            assert cli_output(program, root, ["windows"])?.contains("\"human_control\":true")
+
+            // The human holds Shift and "a" as the other window takes the keyboard, and lets go there.
+            let (none, shift) = (
+                bwl.ModifierState { depressed: 0, latched: 0, locked: 0, group: 0 },
+                bwl.ModifierState { depressed: 1, latched: 0, locked: 0, group: 0 },
+            )
+            host.inject_key(viewer_window, 1, 42, true)?
+            host.inject_modifiers(viewer_window, shift)?
+            host.inject_key(viewer_window, 2, 30, true)?
+            run_host(mut host, mut poller, 100)?
+            for key in [30u32, 42] {
+                host.inject_key(other_window, 3, key, false)?
+            }
+            host.inject_modifiers(other_window, none)?
+            // Longer than it takes a held key to repeat.
+            run_host(mut host, mut poller, 1500)?
+            for key in [48u32, 28] {
+                host.inject_key(viewer_window, 4, key, true)?
+                host.inject_key(viewer_window, 5, key, false)?
+            }
+            let end = monotonic_ms() + 5_000
+            while !(std.sys.Fs.read_text(typed_path) ?? "").ends_with("\n") && monotonic_ms() < end {
+                run_host(mut host, mut poller, 20)?
+            }
+            let typed = std.sys.Fs.read_text(typed_path)?
+            std.sys.Stdio.eprintln("typed around the loss of the keyboard: '${typed.trim()}'")
+            assert typed == "Ab\n"
+
+            cli_output(program, root, ["stop"])?
+            daemon.wait_within(10_000_000_000)?
+        }
+        assert exit is .Some(.Code { code: 0 })
+        assert !std.sys.Fs.exists(paths.rpc_socket)? && !std.sys.Fs.exists(paths.admin_socket)?
     }
 }
 

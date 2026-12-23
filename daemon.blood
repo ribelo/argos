@@ -1,14 +1,16 @@
 /// The live session daemon: one thread and one poller shared by the headless compositor and the
-/// newline-delimited JSON-RPC 2.0 control socket.
+/// two newline-delimited JSON-RPC 2.0 control sockets: one for agents, and one for the human's own tools.
 ///
 /// The caller loops on [[ArgosDaemon.step]], or calls [[ArgosDaemon.run_until_shutdown]], and then
 /// [[ArgosDaemon.close]]. Replies go out in the step that produced them; injected input goes out at
 /// the start of the next one.
 namespace argos
 
-/// The control listener's poll token. Client tokens count up from the next one and are never
+/// The control listeners' poll tokens. Client tokens count up from [[FIRST_CLIENT_TOKEN]] and are never
 /// reused, so a stale event cannot reach a newer client. All stay below [[bwl.SERVER_TOKEN_BIT]].
-priv const RPC_LISTENER_TOKEN: u64 = 1
+priv const AGENT_LISTENER_TOKEN: u64 = 1
+priv const ADMIN_LISTENER_TOKEN: u64 = 2
+priv const FIRST_CLIENT_TOKEN: u64 = 3
 
 priv const RPC_BACKLOG: i32 = 64
 priv const RPC_READ_CHUNK: u64 = 65_536
@@ -18,6 +20,21 @@ priv const ACTIVE_TICK_MS: u64 = 50
 
 /// How long a client that does not read its reply may hold up shutdown.
 priv const SHUTDOWN_FLUSH_MS: u64 = 1_000
+
+/// How long an application that owns the clipboard may take to hand it over.
+priv const CLIPBOARD_READ_MS: u32 = 500
+
+/// Journal lines are written once this many bytes of them wait, or the oldest waited this long.
+priv const JOURNAL_FLUSH_BYTES: u64 = 4_096
+priv const JOURNAL_FLUSH_MS: u64 = 250
+
+/// Least time between two `damage` records of one window.
+priv const DAMAGE_RECORD_MS: u64 = 100
+
+/// How often, and how long apart, closing tries to remove the browser profiles. A browser that was just
+/// killed may still be writing there.
+priv const PROFILE_REMOVALS: u32 = 20
+priv const PROFILE_REMOVAL_GAP_MS: u64 = 50
 
 /// Pointer positions a drag passes through, its end included.
 priv const DRAG_STEPS: u32 = 8
@@ -41,13 +58,17 @@ priv const TERMINAL_APP_IDS: [str; 11] = [
 ]
 
 /// A mapped window. A window that is hidden and shown again gets a new ID.
-@derive(Copy)
 priv struct ManagedWindow {
     win_id: WinId
     surface: bwl.SurfaceId
     last_damage_ms: u64
     /// Where the corner of the last `viewer_frame` lies on the root surface.
     viewer_origin: Option<(i32, i32)>
+    /// Why an agent waits for a human on this window. It stays locked until this is cleared.
+    handoff_reason: Option<str>
+    /// The last damage that the journal does not hold yet, and when it may.
+    unrecorded_damage: Option<u64>
+    damage_record_due_ms: u64
 }
 
 /// What the poller watches a control client for.
@@ -70,6 +91,8 @@ priv struct RpcClient {
     sent: u64
     eof: bool
     watch: ClientWatch
+    /// Whether it came in on the admin socket.
+    is_admin: bool
     /// Whether a human watches through this connection, from `viewer_attach` on.
     viewer: bool
 }
@@ -91,7 +114,8 @@ pub linear struct ArgosDaemon {
     priv poller: std.sys.Poller
     priv compositor: bwl.Compositor
     priv spawner: LiveSpawner
-    priv listener: std.os.Fd
+    priv agent_listener: std.os.Fd
+    priv admin_listener: std.os.Fd
     priv clients: Vec<RpcClient>
     priv next_token: u64
     priv windows: Vec<ManagedWindow>
@@ -102,6 +126,11 @@ pub linear struct ArgosDaemon {
     priv held_mods: Map<u64, u32>
     priv waits: Vec<PendingWait>
     priv journal: JournalRecorder
+    /// Encoded records that are not written yet, and when they are due.
+    priv journal_buffer: str
+    priv journal_due_ms: u64
+    /// How many batches of records could not be written, and are lost.
+    priv journal_failures: u64
     priv started_ms: u64
     /// Set by `shutdown`: when the session ends even if a reply is still unsent.
     priv shutdown_deadline_ms: Option<u64>
@@ -117,7 +146,10 @@ pub fn ArgosDaemon.start(config: DaemonConfig) -> ArgosDaemon
     make_private_dir(paths.runtime_dir) catch { e => fail io_error("create '${paths.runtime_dir}'", e) }
     remove_stale_socket(paths.wayland_socket)?
     remove_stale_socket(paths.rpc_socket)?
+    remove_stale_socket(paths.admin_socket)?
     if config.record_journal {
+        let journal_dir = std.path.parent(paths.journal_path) ?? "/"
+        make_private_dir(journal_dir) catch { e => fail io_error("create '$journal_dir'", e) }
         write_journal_file(paths.journal_path, [])?
     }
     let poller = std.sys.Poll.open() catch { e => fail io_error("open a poller", e) }
@@ -132,25 +164,18 @@ pub fn ArgosDaemon.start(config: DaemonConfig) -> ArgosDaemon
         e => fail io_error("listen on '${paths.wayland_socket}'", e)
     }
     errdefer bwl.Compositor.close(move compositor, mut poller)
-    let listener = std.sys.Unix.listen(paths.rpc_socket, RPC_BACKLOG) catch {
-        e => fail io_error("listen on '${paths.rpc_socket}'", e)
-    }
-    errdefer std.sys.Net.close_quiet(move listener)
-    try {
-        std.sys.Net.set_nonblocking(listener, true)?
-        let token = std.sys.Token { raw: RPC_LISTENER_TOKEN }
-        std.sys.Poll.register_fd(mut poller, listener.borrow(), token, std.sys.Interest.of(.Readable))?
-    } catch {
-        e => fail io_error("watch '${paths.rpc_socket}'", e)
-    }
+    let agent_listener = listen_control(paths.rpc_socket, AGENT_LISTENER_TOKEN, mut poller)?
+    errdefer std.sys.Net.close_quiet(move agent_listener)
+    let admin_listener = listen_control(paths.admin_socket, ADMIN_LISTENER_TOKEN, mut poller)?
     ArgosDaemon {
         config: config.clone(),
         poller: move poller,
         compositor: move compositor,
         spawner: LiveSpawner.new(paths, true),
-        listener: move listener,
+        agent_listener: move agent_listener,
+        admin_listener: move admin_listener,
         clients: [],
-        next_token: RPC_LISTENER_TOKEN + 1,
+        next_token: FIRST_CLIENT_TOKEN,
         windows: [],
         next_win_id: 1,
         layout: CanvasLayout.new(config.canvas),
@@ -158,16 +183,37 @@ pub fn ArgosDaemon.start(config: DaemonConfig) -> ArgosDaemon
         held_mods: Map.new(),
         waits: [],
         journal: JournalRecorder.new(),
+        journal_buffer: "",
+        journal_due_ms: 0,
+        journal_failures: 0,
         started_ms: monotonic_ms(),
         shutdown_deadline_ms: .None,
     }
 }
 
-/// Runs one turn: waits up to `timeout_ns` (`.None`: until something happens) for clients of either
+/// Listens on the control socket at `path` and watches it under `token`.
+priv fn listen_control(path: str, token: u64, mut poller: std.sys.Poller) -> std.os.Fd
+    needs { std.sys.Poll, std.sys.Unix, std.sys.Net }
+    fails { ArgosError }
+{
+    let listener = std.sys.Unix.listen(path, RPC_BACKLOG) catch { e => fail io_error("listen on '$path'", e) }
+    errdefer std.sys.Net.close_quiet(move listener)
+    try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        let interest = std.sys.Interest.of(.Readable)
+        std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: token }, interest)?
+    } catch {
+        e => fail io_error("watch '$path'", e)
+    }
+    listener
+}
+
+/// Runs one turn: waits up to `timeout_ns` (`.None`: until something happens) for clients of any
 /// socket, handles what arrived and answers the waits that ended.
 ///
 /// Returns `false` once `shutdown` was asked for and every reply is sent. A pending wait shortens the
-/// turn to at most 50 ms. Fails when the poller, a listener or the journal does.
+/// turn to at most 50 ms. Fails when the poller or a listener does. A journal that cannot be written
+/// never ends the session: its records are dropped and counted.
 pub fn ArgosDaemon.step(mut d: ArgosDaemon, timeout_ns: Option<u64>) -> bool
     needs {
         std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env,
@@ -186,7 +232,11 @@ pub fn ArgosDaemon.step(mut d: ArgosDaemon, timeout_ns: Option<u64>) -> bool
     if stepped is .Err(e) {
         fail io_error("run the compositor", e)
     }
+    d.record_damage(false)
     d.resolve_waits()
+    if !d.journal_buffer.is_empty() && now >= d.journal_due_ms {
+        let _ = d.flush_journal()
+    }
     d.spawner.reap_exited()
     match d.shutdown_deadline_ms {
         .Some(deadline) => now < deadline && d.clients.find_index({ c => unsent(c) > 0 }).is_some()
@@ -210,21 +260,38 @@ pub fn ArgosDaemon.run_until_shutdown(mut d: ArgosDaemon, signals: std.sys.Signa
     }
 }
 
-/// Kills every process the session started, disconnects every client and removes both sockets. The
-/// journal and the browser profiles stay.
+/// Kills every process the session started, disconnects every client and removes the sockets, and the
+/// browser profiles if the configuration says so. The journal stays, with every record written.
 pub fn ArgosDaemon.close(move d: ArgosDaemon)
-    needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Process, bwl.SocketIo }
+    needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, bwl.SocketIo }
 {
-    let ArgosDaemon { config, poller, compositor, spawner, listener, clients, .. } = move d
+    d.record_damage(true)
+    let _ = d.flush_journal()
+    let ArgosDaemon { config, poller, compositor, spawner, agent_listener, admin_listener, clients, .. } = move d
     LiveSpawner.close(move spawner)
     for client in clients {
         std.sys.Net.close_quiet(move std.os.from_raw(client.fd))
     }
-    std.sys.Net.close_quiet(move listener)
-    // The caller may have removed it already.
+    std.sys.Net.close_quiet(move agent_listener)
+    std.sys.Net.close_quiet(move admin_listener)
+    // The caller may have removed them already.
     std.sys.Fs.remove(config.paths.rpc_socket) ?? ()
+    std.sys.Fs.remove(config.paths.admin_socket) ?? ()
     bwl.Compositor.close(move compositor, mut poller)
     std.sys.Poll.close(mut poller) ?? ()
+    if config.cleanup_profiles_on_close {
+        remove_profiles(config.paths.profiles_dir)
+    }
+}
+
+priv fn remove_profiles(dir: str) needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0..PROFILE_REMOVALS {
+        let removed = try std.sys.Fs.remove_tree(dir)
+        if removed.is_ok() && !(std.sys.Fs.exists(dir) ?? true) {
+            return
+        }
+        std.sys.Clock.sleep(std.time.millis(PROFILE_REMOVAL_GAP_MS.to_i64()))
+    }
 }
 
 priv fn monotonic_ms() -> u64 needs { std.sys.Clock } {
@@ -257,23 +324,33 @@ priv fn remove_stale_socket(path: str) needs { std.sys.Unix, std.sys.Net, std.sy
 }
 
 priv fn ArgosDaemon.capped_timeout(d: ArgosDaemon, timeout_ns: Option<u64>, now: u64) -> Option<u64> {
-    if d.waits.is_empty() && d.shutdown_deadline_ms is .None {
-        return timeout_ns
+    let capped = timeout_ns
+    if !d.waits.is_empty() || d.shutdown_deadline_ms is .Some(_) {
+        capped = capped_at(capped, ACTIVE_TICK_MS)
     }
-    let ms = ACTIVE_TICK_MS
     for wait in d.waits {
-        ms = std.num.min(ms, wait.deadline_ms.saturating_sub(now))
+        capped = capped_at(capped, wait.deadline_ms.saturating_sub(now))
     }
+    if !d.journal_buffer.is_empty() {
+        capped = capped_at(capped, d.journal_due_ms.saturating_sub(now))
+    }
+    for w in d.windows {
+        if w.unrecorded_damage is .Some(_) {
+            capped = capped_at(capped, w.damage_record_due_ms.saturating_sub(now))
+        }
+    }
+    capped
+}
+
+priv fn capped_at(timeout_ns: Option<u64>, ms: u64) -> Option<u64> {
     let ns = ms * 1_000_000
-    match timeout_ns {
-        .Some(asked) => .Some(std.num.min(asked, ns))
-        .None => .Some(ns)
-    }
+    .Some(std.num.min(timeout_ns ?? ns, ns))
 }
 
 priv fn ArgosDaemon.on_event(mut d: ArgosDaemon, event: bwl.CompositorEvent, now: u64)
     needs {
-        std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, bwl.SocketIo
+        std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env,
+        bwl.ScmSys, bwl.SocketIo
     }
     fails { ArgosError }
 {
@@ -283,19 +360,19 @@ priv fn ArgosDaemon.on_event(mut d: ArgosDaemon, event: bwl.CompositorEvent, now
             let _ = d.held_mods.remove(client.raw)
         }
         .WindowMapped { surface, .. } => d.map_window(surface, now)?
-        .WindowUnmapped { surface, .. } => d.unmap_window(surface)?
+        .WindowUnmapped { surface, .. } => d.unmap_window(surface)
         .WindowTitleChanged { surface, title } => {
             // A window usually sets its first title before it is mapped.
             if d.window_of_surface(surface) is .Some(at) {
-                d.record_event("title_changed", d.windows[at].win_id, .None, std.json.encode(title))?
+                d.record_event("title_changed", d.windows[at].win_id, .None, std.json.encode(title))
             }
         }
         .WindowDamaged { surface, damage_seq } => {
             if d.window_of_surface(surface) is .Some(at) {
                 d.windows[at].last_damage_ms = now
-                let window = d.windows[at]
+                d.windows[at].unrecorded_damage = .Some(damage_seq)
+                let window = d.windows[at].clone()
                 d.fit_tile(window)
-                d.record_event("damage", window.win_id, .Some(damage_seq), "{}")?
             }
         }
         .External { event: ready } => d.on_rpc_ready(ready)
@@ -308,7 +385,7 @@ priv fn ArgosDaemon.window_of_surface(d: ArgosDaemon, surface: bwl.SurfaceId) ->
 
 priv fn ArgosDaemon.window(d: ArgosDaemon, win_id: u64) -> ManagedWindow fails { ArgosError } {
     let .Some(at) = d.windows.find_index({ w => w.win_id.raw == win_id }) else { fail .WindowNotFound { win_id } }
-    d.windows[at]
+    d.windows[at].clone()
 }
 
 priv fn ArgosDaemon.map_window(mut d: ArgosDaemon, surface: bwl.SurfaceId, now: u64)
@@ -317,26 +394,31 @@ priv fn ArgosDaemon.map_window(mut d: ArgosDaemon, surface: bwl.SurfaceId, now: 
 {
     // The client may have gone within the same turn; its unmapping is a later event.
     let .Some(snapshot) = d.compositor.window_snapshot(surface) else { return }
-    let window = ManagedWindow { win_id: WinId { raw: d.next_win_id }, surface, last_damage_ms: now, viewer_origin: .None }
+    let window = ManagedWindow {
+        win_id: WinId { raw: d.next_win_id },
+        surface,
+        last_damage_ms: now,
+        viewer_origin: .None,
+        handoff_reason: .None,
+        unrecorded_damage: .None,
+        damage_record_due_ms: 0,
+    }
     d.next_win_id += 1
-    d.windows.push(window)
+    d.windows.push(window.clone())
     let parent = d.parent_of(snapshot)
     let group = snapshot.client_id.raw.to_u32()
     d.layout.insert_window(window.win_id, snapshot.width.to_f64(), snapshot.height.to_f64(), parent, group)
     let info = d.window_info(window)?
-    d.record_event("window_mapped", window.win_id, .Some(info.damage_seq), std.json.encode(info))?
+    d.record_event("window_mapped", window.win_id, .Some(info.damage_seq), std.json.encode(info))
 }
 
-priv fn ArgosDaemon.unmap_window(mut d: ArgosDaemon, surface: bwl.SurfaceId)
-    needs { std.sys.Fs, std.sys.Clock }
-    fails { ArgosError }
-{
+priv fn ArgosDaemon.unmap_window(mut d: ArgosDaemon, surface: bwl.SurfaceId) needs { std.sys.Fs, std.sys.Clock } {
     let .Some(at) = d.window_of_surface(surface) else { return }
     let win_id = d.windows[at].win_id
     d.windows.retain({ w => w.win_id != win_id })
     d.layout.remove_window(win_id)
     d.takeover.apply_control(HumanControlParams { win_id: .Some(win_id.raw), active: false })
-    d.record_event("window_unmapped", win_id, .None, "{}")?
+    d.record_event("window_unmapped", win_id, .None, "{}")
 }
 
 /// Gives the tile of `w` the window's current size.
@@ -372,16 +454,50 @@ priv fn ArgosDaemon.window_info(d: ArgosDaemon, w: ManagedWindow) -> WindowInfo 
         damage_seq: snapshot.damage_seq,
         mapped: snapshot.mapped,
         human_control: d.takeover.is_locked(w.win_id),
+        handoff_reason: w.handoff_reason.clone(),
         popup_count: snapshot.popup_count,
         subsurface_count: snapshot.subsurface_count,
     }
 }
 
-/// Appends `record` to the journal file. The recorder keeps only the numbering, so memory does not
-/// grow with the session.
-priv fn ArgosDaemon.persist(mut d: ArgosDaemon, record: JournalRecord) needs { std.sys.Fs } fails { ArgosError } {
+/// Queues `record` for the journal file. The recorder keeps only the numbering, so memory does not grow
+/// with the session.
+priv fn ArgosDaemon.persist(mut d: ArgosDaemon, record: JournalRecord) needs { std.sys.Fs, std.sys.Clock } {
     d.journal.records.clear()
-    append_journal_file(d.config.paths.journal_path, record)?
+    if d.journal_buffer.is_empty() {
+        d.journal_due_ms = monotonic_ms() + JOURNAL_FLUSH_MS
+    }
+    d.journal_buffer.push(encode_journal_line(record))
+    d.journal_buffer.push("\n")
+    if d.journal_buffer.len() >= JOURNAL_FLUSH_BYTES {
+        let _ = d.flush_journal()
+    }
+}
+
+/// Writes the queued journal records, and returns how many batches could not be written since the session
+/// started. Those are dropped, so that a full disk costs neither the session nor its memory.
+pub fn ArgosDaemon.flush_journal(mut d: ArgosDaemon) -> u64 needs { std.sys.Fs } {
+    if !d.journal_buffer.is_empty() {
+        let lines = std.mem.replace(mut d.journal_buffer, "")
+        if (try append_journal_text(d.config.paths.journal_path, lines)).is_err() {
+            d.journal_failures += 1
+        }
+    }
+    d.journal_failures
+}
+
+/// Records the latest damage of every window whose last record is old enough, or of all windows.
+priv fn ArgosDaemon.record_damage(mut d: ArgosDaemon, all: bool) needs { std.sys.Fs, std.sys.Clock } {
+    let now = monotonic_ms()
+    for at in 0..d.windows.len() {
+        let .Some(seq) = d.windows[at].unrecorded_damage else { continue }
+        if !all && now < d.windows[at].damage_record_due_ms {
+            continue
+        }
+        d.windows[at].unrecorded_damage = .None
+        d.record_event("damage", d.windows[at].win_id, .Some(seq), "{}")
+        d.windows[at].damage_record_due_ms = monotonic_ms() + DAMAGE_RECORD_MS
+    }
 }
 
 priv fn ArgosDaemon.elapsed_ms(d: ArgosDaemon) -> u64 needs { std.sys.Clock } {
@@ -390,43 +506,53 @@ priv fn ArgosDaemon.elapsed_ms(d: ArgosDaemon) -> u64 needs { std.sys.Clock } {
 
 priv fn ArgosDaemon.record_event(mut d: ArgosDaemon, kind: str, win_id: WinId, damage_seq: Option<u64>, detail_json: str)
     needs { std.sys.Fs, std.sys.Clock }
-    fails { ArgosError }
 {
     if !d.config.record_journal {
         return
     }
     let elapsed = d.elapsed_ms()
     let record = d.journal.record_event(elapsed, kind, .Some(win_id.raw), damage_seq, detail_json)
-    d.persist(record)?
+    d.persist(record)
+}
+
+/// The params of `req` as the journal holds them: without the text that `type` was told to keep secret.
+priv fn journaled_params(req: jsonrpc.Request) -> str {
+    if req.method == "type" {
+        let p: TypeParams = std.json.decode(req.params ?? "") catch { std.json.Bad { .. } => return "{}" }
+        if p.redact {
+            return std.json.encode(TypeParams { win_id: p.win_id, text: REDACTED_TEXT, redact: true })
+        }
+    }
+    (req.params ?? "{}").clone()
 }
 
 /// Records a request that succeeded, or a wait that began, and the keyframe a full capture makes.
 priv fn ArgosDaemon.record_request(mut d: ArgosDaemon, actor: ActorKind, req: jsonrpc.Request, handled: Handled)
     needs { std.sys.Fs, std.sys.Clock }
-    fails { ArgosError }
 {
     if !d.config.record_journal {
         return
     }
     let elapsed = d.elapsed_ms()
-    let action = d.journal.record_action(elapsed, actor, req.method, req.params ?? "{}")
-    d.persist(action)?
+    let action = d.journal.record_action(elapsed, actor, req.method, journaled_params(req))
+    d.persist(action)
     if handled is .Shot { result, keyframe } && keyframe {
         let path = result.out_path ?? ""
         let frame = d.journal.record_keyframe(
             elapsed, result.win_id, result.damage_seq, result.pixel_hash, result.format, path,
         )
-        d.persist(frame)?
+        d.persist(frame)
     }
 }
 
 priv fn ArgosDaemon.on_rpc_ready(mut d: ArgosDaemon, ready: std.sys.PollEvent)
     needs {
-        std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, bwl.SocketIo
+        std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env,
+        bwl.ScmSys, bwl.SocketIo
     }
 {
-    if ready.token.raw == RPC_LISTENER_TOKEN {
-        d.accept_clients()
+    if ready.token.raw is AGENT_LISTENER_TOKEN | ADMIN_LISTENER_TOKEN {
+        d.accept_clients(ready.token.raw == ADMIN_LISTENER_TOKEN)
         return
     }
     let .Some(at) = d.clients.find_index({ c => c.token == ready.token.raw }) else { return }
@@ -438,10 +564,15 @@ priv fn ArgosDaemon.on_rpc_ready(mut d: ArgosDaemon, ready: std.sys.PollEvent)
     d.serve_client(fd)
 }
 
-/// Accepts every connection that is waiting. One that cannot be watched is closed.
-priv fn ArgosDaemon.accept_clients(mut d: ArgosDaemon) needs { std.sys.Poll, std.sys.Unix, std.sys.Net } {
+/// Accepts every connection that waits on the admin socket, or on the agents'. One that cannot be watched
+/// is closed.
+priv fn ArgosDaemon.accept_clients(mut d: ArgosDaemon, is_admin: bool) needs { std.sys.Poll, std.sys.Unix, std.sys.Net } {
     loop {
-        let accepted = try std.sys.Unix.accept(d.listener)
+        let accepted = if is_admin {
+            try std.sys.Unix.accept(d.admin_listener)
+        } else {
+            try std.sys.Unix.accept(d.agent_listener)
+        }
         let peer = match move accepted {
             .Ok(fd) => move fd
             .Err(_) => return
@@ -466,6 +597,7 @@ priv fn ArgosDaemon.accept_clients(mut d: ArgosDaemon) needs { std.sys.Poll, std
             sent: 0,
             eof: false,
             watch: .Requests,
+            is_admin,
             viewer: false,
         })
     }
@@ -518,7 +650,9 @@ priv fn take_line(mut c: RpcClient) -> Option<std.bytes.Bytes> {
 /// Sends what is due to the client on `fd` and handles its requests, one at a time: the next one waits
 /// until the socket took the reply to the last, which bounds what a client that never reads can queue.
 priv fn ArgosDaemon.serve_client(mut d: ArgosDaemon, fd: i32)
-    needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, bwl.SocketIo }
+    needs {
+        std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, bwl.ScmSys, bwl.SocketIo
+    }
 {
     let .Some(at) = d.clients.find_index({ c => c.fd == fd }) else { return }
     loop {
@@ -580,7 +714,8 @@ priv fn ArgosDaemon.watch_client(mut d: ArgosDaemon, at: u64, watch: ClientWatch
     (try std.sys.Poll.modify(mut d.poller, fd, token, interest)).is_ok()
 }
 
-/// Closes the connection on `fd` and forgets its waits. A viewer is detached, as by `viewer_detach`.
+/// Closes the connection on `fd`, forgets its waits and ends its handoffs. A viewer is detached, as by
+/// `viewer_detach`.
 priv fn ArgosDaemon.drop_client(mut d: ArgosDaemon, fd: i32)
     needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock }
 {
@@ -589,18 +724,70 @@ priv fn ArgosDaemon.drop_client(mut d: ArgosDaemon, fd: i32)
     std.sys.Poll.deregister(mut d.poller, fd) ?? ()
     std.sys.Net.close_quiet(move std.os.from_raw(fd))
     d.clients.retain({ c => c.fd != fd })
+    let handoffs: Vec<WinId> = []
+    for wait in d.waits {
+        if wait.rpc_client_fd == fd && wait.kind is .Handoff { win_id, .. } {
+            handoffs.push(win_id)
+        }
+    }
     d.waits.retain({ w => w.rpc_client_fd != fd })
+    for win_id in handoffs {
+        d.end_unawaited_handoff(win_id)
+    }
     if was_viewer {
         d.update_attached()
         let detach = jsonrpc.Request { id: .Null, method: "viewer_detach", params: .None }
-        // Nobody is left to tell that the journal failed; the next record reports it.
-        d.record_request(.HumanAttach, detach, .Replied) ?? ()
+        d.record_request(.HumanAttach, detach, .Replied)
     }
 }
 
-/// Makes the takeover state follow the attached viewers. Without any, every human lock is released.
+/// Makes the takeover state follow the attached viewers. Without any, every human lock is released but
+/// those of windows an agent handed over, which last until `resume`.
 priv fn ArgosDaemon.update_attached(mut d: ArgosDaemon) {
-    d.takeover.set_attached(d.clients.find_index({ c => c.viewer }).is_some())
+    let attached = d.clients.find_index({ c => c.viewer }).is_some()
+    d.takeover.set_attached(attached)
+    if attached {
+        return
+    }
+    for w in d.windows {
+        if w.handoff_reason is .Some(_) {
+            d.takeover.apply_control(HumanControlParams { win_id: .Some(w.win_id.raw), active: true })
+        }
+    }
+}
+
+/// Gives the window back to agents and lets its `handoff` return.
+priv fn ArgosDaemon.end_handoff(mut d: ArgosDaemon, win_id: WinId) {
+    if d.windows.find_index({ w => w.win_id == win_id }) is .Some(at) {
+        d.windows[at].handoff_reason = .None
+    }
+    d.takeover.apply_control(HumanControlParams { win_id: .Some(win_id.raw), active: false })
+}
+
+/// Ends the handoff of a window when no agent waits for it any longer.
+priv fn ArgosDaemon.end_unawaited_handoff(mut d: ArgosDaemon, win_id: WinId) {
+    let pending = d.windows.any({ w => w.win_id == win_id && w.handoff_reason is .Some(_) })
+    let awaited = d.waits.any({ w => w.kind is .Handoff { win_id: id, .. } && id == win_id })
+    if pending && !awaited {
+        d.end_handoff(win_id)
+    }
+}
+
+/// Refuses what the connection on `fd` may not ask for. Agents never act as the human, and input of the
+/// human needs a viewer, whose end releases its locks.
+priv fn ArgosDaemon.authorize(d: ArgosDaemon, fd: i32, method: str) fails { ArgosError } {
+    let viewer_input = method is "viewer_key" | "viewer_modifiers" | "viewer_pointer"
+    let admin_only = viewer_input
+        || method is "viewer_attach" | "viewer_detach" | "viewer_frame" | "human_control" | "resume" | "shutdown"
+    if !admin_only {
+        return
+    }
+    if !d.clients.any({ c => c.fd == fd && c.is_admin }) {
+        fail .Unauthorized { detail: "'$method' is only served on the admin socket" }
+    }
+    if viewer_input && !d.clients.any({ c => c.fd == fd && c.viewer }) {
+        fail .Unauthorized { detail: "'$method' needs 'viewer_attach' on the same connection" }
+    }
 }
 
 /// Marks whether the client on `fd` is a viewer.
@@ -611,10 +798,11 @@ priv fn ArgosDaemon.set_viewer(mut d: ArgosDaemon, fd: i32, viewer: bool) {
     d.update_attached()
 }
 
-/// Human input is what a viewer sends, on whichever connection.
+/// The human acts through viewers and through what only the admin socket serves.
 priv fn ArgosDaemon.actor_of(d: ArgosDaemon, fd: i32, method: str) -> ActorKind {
     let from_viewer = d.clients.find_index({ c => c.fd == fd && c.viewer }).is_some()
-    if from_viewer || method.starts_with("viewer_") { .HumanAttach } else { .AgentRpc }
+    let human_only = method.starts_with("viewer_") || method is "human_control" | "resume"
+    if from_viewer || human_only { .HumanAttach } else { .AgentRpc }
 }
 
 priv fn ArgosDaemon.control_state(d: ArgosDaemon) -> HumanControlResult {
@@ -624,7 +812,9 @@ priv fn ArgosDaemon.control_state(d: ArgosDaemon) -> HumanControlResult {
 /// Runs one JSON-RPC payload of the client on `fd` and returns its reply: empty for a blank line, for
 /// notifications, and for a wait, which is answered when it ends.
 priv fn ArgosDaemon.handle_payload(mut d: ArgosDaemon, fd: i32, payload: std.bytes.Bytes) -> std.bytes.Bytes
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, bwl.SocketIo }
+    needs {
+        std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, bwl.ScmSys, bwl.SocketIo
+    }
 {
     let out = std.bytes.Bytes.new()
     if payload.is_empty() {
@@ -667,7 +857,9 @@ priv fn ArgosDaemon.handle_live_item(
     move item: jsonrpc.IncomingItem,
     mut out: std.bytes.Bytes,
 )
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, bwl.SocketIo }
+    needs {
+        std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, bwl.ScmSys, bwl.SocketIo
+    }
 {
     match move item {
         .Invalid { id, error } => jsonrpc.encode_error_into(id, error, mut out)
@@ -687,20 +879,24 @@ priv fn ArgosDaemon.run_request(
     req: jsonrpc.Request,
     mut out: std.bytes.Bytes,
 )
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, bwl.SocketIo }
+    needs {
+        std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, bwl.ScmSys, bwl.SocketIo
+    }
 {
     let reply = std.bytes.Bytes.new()
     let outcome: Result<Handled, ArgosError> = try {
-        let handled = d.dispatch(fd, req, mut reply)?
-        if handled is .Waiting { .. } && !may_wait {
+        d.authorize(fd, req.method)?
+        // Refused before it runs, because a handoff that nobody waits for would never end.
+        if !may_wait && req.method is "wait_damage" | "wait_idle" | "wait_window" | "handoff" {
             fail ArgosError.InvalidParams { detail: "'${req.method}' cannot run in a batch or as a notification" }
         }
+        let handled = d.dispatch(fd, req, mut reply)?
         // A replayed shutdown would end the session that replays it, and an attached viewer polls
         // `windows` and `viewer_frame` at its frame rate.
         let actor = d.actor_of(fd, req.method)
         let viewer_poll = actor == .HumanAttach && req.method == "windows"
         if !(handled is .Unknown) && !(req.method is "shutdown" | "viewer_frame") && !viewer_poll {
-            d.record_request(actor, req, handled)?
+            d.record_request(actor, req, handled)
         }
         handled
     }
@@ -723,7 +919,9 @@ priv fn encode_argos_error(id: jsonrpc.Id, e: ArgosError, mut out: std.bytes.Byt
 
 /// Runs `req` of the client on `fd`, writing the response into `out` when it returns `Replied`.
 priv fn ArgosDaemon.dispatch(mut d: ArgosDaemon, fd: i32, req: jsonrpc.Request, mut out: std.bytes.Bytes) -> Handled
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, bwl.SocketIo }
+    needs {
+        std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, bwl.ScmSys, bwl.SocketIo
+    }
     fails { ArgosError }
 {
     match req.method {
@@ -777,7 +975,26 @@ priv fn ArgosDaemon.dispatch(mut d: ArgosDaemon, fd: i32, req: jsonrpc.Request, 
                 d.window(win_id)?
             }
             d.takeover.apply_control(p)
+            for w in mut d.windows {
+                if !d.takeover.is_locked(w.win_id) {
+                    w.handoff_reason = .None
+                }
+            }
             jsonrpc.encode_result_into(req.id, d.control_state(), mut out)
+        }
+        "handoff" => {
+            let p: HandoffParams = decode_params(req)?
+            let win_id = d.window(p.win_id)?.win_id
+            if d.windows.find_index({ w => w.win_id == win_id }) is .Some(at) {
+                d.windows[at].handoff_reason = .Some(p.reason.clone())
+            }
+            d.takeover.apply_control(HumanControlParams { win_id: .Some(p.win_id), active: true })
+            return .Waiting { kind: .Handoff { win_id, reason: p.reason.clone() }, timeout_ms: p.timeout_ms }
+        }
+        "resume" => {
+            let p: ResumeParams = decode_params(req)?
+            d.end_handoff(d.window(p.win_id)?.win_id)
+            jsonrpc.encode_result_into(req.id, d.window_info(d.window(p.win_id)?)?, mut out)
         }
         "viewer_attach" => {
             d.set_viewer(fd, true)
@@ -816,6 +1033,7 @@ priv fn ArgosDaemon.dispatch(mut d: ArgosDaemon, fd: i32, req: jsonrpc.Request, 
                 session: d.config.paths.session.clone(),
                 wayland_display: d.config.paths.wayland_display.clone(),
                 rpc_socket: d.config.paths.rpc_socket.clone(),
+                admin_socket: d.config.paths.admin_socket.clone(),
                 runtime_dir: d.config.paths.runtime_dir.clone(),
                 window_count: d.windows.len(),
                 human_attached: d.takeover.human_attached,
@@ -860,7 +1078,9 @@ priv struct ShutdownResult {
 
 /// Answers every wait whose condition holds, whose window is gone or whose time is up.
 priv fn ArgosDaemon.resolve_waits(mut d: ArgosDaemon)
-    needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, bwl.SocketIo }
+    needs {
+        std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, bwl.ScmSys, bwl.SocketIo
+    }
 {
     if d.waits.is_empty() {
         return
@@ -868,6 +1088,7 @@ priv fn ArgosDaemon.resolve_waits(mut d: ArgosDaemon)
     let now = monotonic_ms()
     let waits: Vec<PendingWait> = std.mem.replace(mut d.waits, [])
     let answered: Vec<i32> = []
+    let expired: Vec<WinId> = []
     for wait in mut waits {
         let reply = std.bytes.Bytes.new()
         match (try d.check_wait(mut wait, now)) {
@@ -876,12 +1097,20 @@ priv fn ArgosDaemon.resolve_waits(mut d: ArgosDaemon)
                 d.waits.push(wait.clone())
                 continue
             }
-            .Err(e) => encode_argos_error(wait.rpc_id, e, mut reply)
+            .Err(e) => {
+                if wait.kind is .Handoff { win_id, .. } {
+                    expired.push(win_id)
+                }
+                encode_argos_error(wait.rpc_id, e, mut reply)
+            }
         }
         if d.clients.find_index({ c => c.fd == wait.rpc_client_fd }) is .Some(at) {
             queue_reply(mut d.clients[at], reply)
             answered.push(wait.rpc_client_fd)
         }
+    }
+    for win_id in expired {
+        d.end_unawaited_handoff(win_id)
     }
     for fd in answered {
         d.serve_client(fd)
@@ -918,6 +1147,13 @@ priv fn ArgosDaemon.check_wait(d: ArgosDaemon, mut wait: PendingWait, now: u64) 
             }
             "wait_window"
         }
+        .Handoff { win_id, .. } => {
+            let window = d.window(win_id.raw)?
+            if window.handoff_reason is .None {
+                return .Some(d.window_info(window)?)
+            }
+            "handoff"
+        }
     }
     if now >= wait.deadline_ms {
         fail .Timeout { op: op.clone() }
@@ -934,7 +1170,10 @@ priv fn compositor_error(win_id: u64, e: bwl.CompositorError) -> ArgosError {
 }
 
 /// Captures one window. Takeover never blocks it: agents may keep watching what the human does.
-priv fn ArgosDaemon.capture_shot(d: ArgosDaemon, p: ShotParams) -> ShotResult needs { std.sys.Fs } fails { ArgosError } {
+priv fn ArgosDaemon.capture_shot(d: ArgosDaemon, p: ShotParams) -> ShotResult
+    needs { std.sys.Fs, bwl.ScmSys }
+    fails { ArgosError }
+{
     check_format(p.format)?
     let window = d.window(p.win_id)?
     let captured = d.compositor.capture_window(window.surface, p.include_popups) catch {
@@ -969,7 +1208,7 @@ priv fn ArgosDaemon.capture_shot(d: ArgosDaemon, p: ShotParams) -> ShotResult ne
 /// Writes the raw pixels of one window to `p.out_path`, replacing the file whole so that a viewer never
 /// reads half a frame.
 priv fn ArgosDaemon.write_viewer_frame(mut d: ArgosDaemon, p: ViewerFrameParams) -> ViewerFrameResult
-    needs { std.sys.Fs }
+    needs { std.sys.Fs, bwl.ScmSys }
     fails { ArgosError }
 {
     if p.out_path.is_empty() {
@@ -996,14 +1235,18 @@ priv fn ArgosDaemon.write_viewer_frame(mut d: ArgosDaemon, p: ViewerFrameParams)
     }
 }
 
-priv fn ArgosDaemon.read_clipboard(d: ArgosDaemon, mime: str) -> ClipboardResult fails { ArgosError } {
+/// The session clipboard, whether `clipboard_set` or an application filled it.
+priv fn ArgosDaemon.read_clipboard(mut d: ArgosDaemon, mime: str) -> ClipboardResult
+    needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, bwl.ScmSys, bwl.SocketIo }
+    fails { ArgosError }
+{
     let available_mimes = d.compositor.clipboard_mimes()
-    let text = match d.compositor.get_clipboard(mime) {
+    let read = d.compositor.read_client_clipboard(mut d.poller, mime, CLIPBOARD_READ_MS) catch {
+        e => fail .BackendError { detail: "cannot read the clipboard: $e" }
+    }
+    let text = match read {
         .Some(data) => std.text.from_utf8_lossy(data.view_of())
         .None if available_mimes.is_empty() => ""
-        .None if available_mimes.contains(mime) => fail .BackendError {
-            detail: "an application owns the clipboard, and bwl.Compositor cannot read from it",
-        }
         .None => fail .InvalidParams { detail: "the clipboard holds no '$mime'" }
     }
     ClipboardResult { mime: mime.clone(), text, available_mimes }
@@ -1120,8 +1363,8 @@ priv fn ArgosDaemon.send_pointer(mut d: ArgosDaemon, w: ManagedWindow, p: Pointe
     fails { ArgosError }
 {
     try {
-        let captured = d.compositor.capture_window(w.surface, true)?
-        let (left, top) = (captured.origin_x.to_f64(), captured.origin_y.to_f64())
+        let bounds = d.compositor.window_bounds(w.surface, true)?
+        let (left, top) = (bounds.origin_x.to_f64(), bounds.origin_y.to_f64())
         let to_x: Option<f64> = .Some((p.to_x ?? p.x) + left)
         let to_y: Option<f64> = .Some((p.to_y ?? p.y) + top)
         let on_surface = PointerParams { x: p.x + left, y: p.y + top, to_x, to_y, ..p.clone() }
@@ -1147,8 +1390,8 @@ priv fn ArgosDaemon.send_viewer_pointer(mut d: ArgosDaemon, p: ViewerPointerPara
         let (left, top) = match window.viewer_origin {
             .Some(origin) => origin
             .None => {
-                let captured = d.compositor.capture_window(surface, true)?
-                (captured.origin_x, captured.origin_y)
+                let bounds = d.compositor.window_bounds(surface, true)?
+                (bounds.origin_x, bounds.origin_y)
             }
         }
         let x = bwl.Fixed.from_f64(p.local_x + left.to_f64())

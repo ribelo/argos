@@ -4,7 +4,7 @@ Package {
     entry: "argos.main"
     src: "."
     deps: [
-        Dep { name: "bwl", source: .Git { url: "file:///home/ribelo/projects/ribelo/bwl", branch: "main" }, allow_ffi: true, caps: [.Env, .Fs, .Net, .Random, .Stdio] }
+        Dep { name: "bwl", source: .Git { url: "file:///home/ribelo/projects/ribelo/bwl", branch: "main" }, allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Random, .Stdio] }
         Dep { name: "jsonrpc", source: .Blood }
         Dep { name: "image", source: .Blood }
     ]

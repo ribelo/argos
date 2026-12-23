@@ -65,7 +65,13 @@ priv fn check_journal_window(win_id: WinId) fails { ArgosError } {
 }
 
 priv fn journal_dispatcher() -> ArgosDispatcher {
-    let meta = ArgosSessionMeta { session: "j", wayland_display: "wayland-j", rpc_socket: "/j.sock", runtime_dir: "/j" }
+    let meta = ArgosSessionMeta {
+        session: "j",
+        wayland_display: "wayland-j",
+        rpc_socket: "/j/agent.sock",
+        admin_socket: "/j/admin.sock",
+        runtime_dir: "/j",
+    }
     ArgosDispatcher { meta, takeover: TakeoverState.new() }
 }
 
@@ -289,6 +295,22 @@ test "export turns a session into awaited argos calls and comments" {
         assert !script.contains(banned)
     }
     assert export_psychoscript([]) == ""
+}
+
+test "redacted text stops an export and a replay, and a human's resume is a comment" {
+    let r = JournalRecorder.new()
+    let _ = r.record_action(0, .AgentRpc, "handoff", r#"{"win_id":7,"reason":"log in"}"#)
+    let _ = r.record_action(1, .HumanAttach, "resume", r#"{"win_id":7}"#)
+    let redacted = std.json.encode(TypeParams { win_id: 7, text: REDACTED_TEXT, redact: true })
+    assert redacted == r#"{"win_id":7,"text":"<redacted>","redact":true}"#
+    let _ = r.record_action(2, .AgentRpc, "type", redacted)
+    assert export_psychoscript(r.records) == """
+        await argos.handoff({"win_id":7,"reason":"log in"});
+        // human: resume {"win_id":7}
+        throw new Error("journal seq 3 typed a text that was redacted");
+
+        """
+    assert replay_faulty("type", redacted) == (-32602, 0)
 }
 
 test "recorded text cannot escape into exported code" {

@@ -18,7 +18,7 @@ pub fn cli_usage() -> str {
       session-info
       windows
       shot WIN_ID [--out PATH] [--format png|webp]
-      type WIN_ID TEXT
+      type WIN_ID TEXT [--redact]
       key WIN_ID KEY [--mods MOD,MOD] [--action tap|down|up]
       click WIN_ID X Y [--button left|right|middle]
       scroll WIN_ID X Y DX DY
@@ -27,11 +27,15 @@ pub fn cli_usage() -> str {
       wait-window [--app-id TEXT] [--title TEXT] [--timeout-ms MS]
       clipboard-get [--mime TYPE]
       clipboard-set TEXT [--mime TYPE]
+      handoff WIN_ID [--reason TEXT] [--timeout-ms MS]
+      resume WIN_ID
       spawn [--no-isolate] [--] PROGRAM [ARG...]
       attach [--win-id ID] [--fps N] [--width W] [--height H] [--display WAYLAND_DISPLAY]
       export-script JOURNAL
 
     Options may stand before or after COMMAND. After -- everything is an operand.
+    stop, resume and attach use the session's admin.sock, all others its agent.sock. --socket names the
+    one the command needs.
     """
 }
 
@@ -85,7 +89,8 @@ priv fn parse_command(mut scan: CliScan, name: str) -> CliCommand fails { ArgosE
         "type" => {
             check_operands(scan, ["WIN_ID", "TEXT"])?
             let win_id = parse_count("WIN_ID", scan.operands[1])?
-            .Type { session, socket, win_id, text: scan.operands[2].clone() }
+            let redact = scan.options.remove("--redact") is .Some(_)
+            .Type { session, socket, win_id, text: scan.operands[2].clone(), redact }
         }
         "key" => {
             check_operands(scan, ["WIN_ID", "KEY"])?
@@ -150,6 +155,17 @@ priv fn parse_command(mut scan: CliScan, name: str) -> CliCommand fails { ArgosE
             let mime = scan.options.remove("--mime") ?? base.mime.clone()
             .ClipboardSet { session, socket, mime, text: base.text.clone() }
         }
+        "handoff" => {
+            check_operands(scan, ["WIN_ID"])?
+            let base = HandoffParams { win_id: parse_count("WIN_ID", scan.operands[1])? }
+            let timeout_ms = take_count(mut scan, "--timeout-ms", base.timeout_ms)?
+            let reason = scan.options.remove("--reason") ?? base.reason.clone()
+            .Handoff { session, socket, win_id: base.win_id, reason, timeout_ms }
+        }
+        "resume" => {
+            check_operands(scan, ["WIN_ID"])?
+            .Resume { session, socket, win_id: parse_count("WIN_ID", scan.operands[1])? }
+        }
         "spawn" => {
             let isolate_browser = scan.options.remove("--no-isolate") is .None
             let argv = scan.operands.slice(1, scan.operands.len())
@@ -192,7 +208,7 @@ priv fn scan_args(args: [str]) -> CliScan fails { ArgosError } {
         if scan.options.contains(name) {
             fail .InvalidParams { detail: "option '$name' is given twice" }
         }
-        if name == "--no-isolate" && inline_value is .None {
+        if name is "--no-isolate" | "--redact" && inline_value is .None {
             scan.options.insert(name, "")
             continue
         }
@@ -234,7 +250,7 @@ priv fn takes_value(name: str) -> bool {
     match name {
         "--session" | "--socket" | "--runtime-dir" | "--out" | "--format" | "--mods" | "--action" => true
         "--button" | "--since-seq" | "--quiet-ms" | "--timeout-ms" | "--app-id" | "--title" | "--mime" => true
-        "--win-id" | "--fps" | "--width" | "--height" | "--display" => true
+        "--win-id" | "--fps" | "--width" | "--height" | "--display" | "--reason" => true
         _ => false
     }
 }
@@ -323,16 +339,29 @@ priv fn take_choice(mut scan: CliScan, option: str, fallback: str, choices: [str
     fail .InvalidParams { detail: "$option does not accept '$value'" }
 }
 
-/// Returns the control socket of `session`: `socket_override` when given, else `argos/<session>/rpc.sock`
+/// Returns the agents' control socket of `session`: `socket` when given, else `argos/<session>/agent.sock`
 /// under `$XDG_RUNTIME_DIR`, or under `$TMPDIR` when that is unset or empty.
-pub fn resolve_rpc_socket(session: str, socket_override: Option<str>) -> str needs { std.sys.Env } fails { ArgosError } {
-    if socket_override is .Some(path) {
-        return path.clone()
+pub fn resolve_rpc_socket(session: str, socket: Option<str>) -> str needs { std.sys.Env } fails { ArgosError } {
+    match socket {
+        .Some(path) => path.clone()
+        .None => default_session_paths(session)?.rpc_socket.clone()
     }
+}
+
+/// Like [[resolve_rpc_socket]], for the human's control socket `admin.sock`.
+pub fn resolve_admin_socket(session: str, socket: Option<str>) -> str needs { std.sys.Env } fails { ArgosError } {
+    match socket {
+        .Some(path) => path.clone()
+        .None => default_session_paths(session)?.admin_socket.clone()
+    }
+}
+
+/// The paths of `session` when no option says where it lives.
+priv fn default_session_paths(session: str) -> SessionPaths needs { std.sys.Env } fails { ArgosError } {
     for name in ["XDG_RUNTIME_DIR", "TMPDIR"] {
         if std.sys.Env.var(name) is .Some(root) {
             if !root.is_empty() {
-                return SessionPaths.resolve(session, std.path.join(root, "argos"))?.rpc_socket
+                return SessionPaths.resolve(session, std.path.join(root, "argos"))?
             }
         }
     }
@@ -351,7 +380,9 @@ pub fn build_cli_rpc_request(cmd: CliCommand) -> Option<(str, str)> fails { Argo
             let params = ShotParams { win_id, format: format.clone(), out_path: out_path.clone() }
             .Some(("shot", std.json.encode(params)))
         }
-        .Type { win_id, text, .. } => .Some(("type", std.json.encode(TypeParams { win_id, text: text.clone() })))
+        .Type { win_id, text, redact, .. } => {
+            .Some(("type", std.json.encode(TypeParams { win_id, text: text.clone(), redact })))
+        }
         .Key { win_id, key, mods, action, .. } => {
             let params = KeyParams { win_id, key: key.clone(), mods: mods.clone(), action: action.clone() }
             .Some(("key", std.json.encode(params)))
@@ -379,6 +410,10 @@ pub fn build_cli_rpc_request(cmd: CliCommand) -> Option<(str, str)> fails { Argo
             let params = ClipboardSetParams { mime: mime.clone(), text: text.clone() }
             .Some(("clipboard_set", std.json.encode(params)))
         }
+        .Handoff { win_id, reason, timeout_ms, .. } => {
+            .Some(("handoff", std.json.encode(HandoffParams { win_id, reason: reason.clone(), timeout_ms })))
+        }
+        .Resume { win_id, .. } => .Some(("resume", std.json.encode(ResumeParams { win_id })))
         .Spawn { isolate_browser, argv, .. } => {
             check_argv(argv)?
             .Some(("spawn", std.json.encode(SpawnParams { argv: argv.clone(), isolate_browser })))

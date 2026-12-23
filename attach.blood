@@ -24,6 +24,8 @@ priv linear struct ViewerLink {
     ready: Vec<std.sys.PollEvent>
     rx: std.bytes.Bytes
     next_id: i64
+    /// The keys the human holds down, each with the ID of its window.
+    held_keys: Vec<(u64, u32)>
 }
 
 /// What the viewer shows.
@@ -42,7 +44,7 @@ priv struct ViewerScene {
     drawn: Option<(Camera, u32, u32)>
 }
 
-/// Shows the session behind `config.rpc_socket` until the human detaches, the window closes, or SIGINT or
+/// Shows the session whose admin socket is `config.rpc_socket` until the human detaches, the window closes, or SIGINT or
 /// SIGTERM arrives. The daemon and its applications go on running.
 ///
 /// Fails `WindowNotFound` when `config.initial_win_id` is not mapped, and `BackendError` when the
@@ -128,6 +130,7 @@ priv fn show_canvas(
                         link.send_modifiers(win_id.raw, depressed, latched, locked, group)?
                     }
                 }
+                .KeyboardLeave => scene.on_keyboard_leave(mut link)?
                 _ => scene.on_input(event, mut commands)
             }
             if link.run_commands(mut commands)? {
@@ -220,7 +223,7 @@ priv fn ViewerLink.connect(rpc_socket: str) -> ViewerLink
     } catch {
         e => fail io_error("watch '$rpc_socket'", e)
     }
-    ViewerLink { sock: move sock, poller: move poller, ready: [], rx: std.bytes.Bytes.new(), next_id: 1 }
+    ViewerLink { sock: move sock, poller: move poller, ready: [], rx: std.bytes.Bytes.new(), next_id: 1, held_keys: [] }
 }
 
 priv fn ViewerLink.close(move link: ViewerLink) needs { std.sys.Net, std.sys.Poll } {
@@ -314,6 +317,17 @@ priv fn ViewerLink.send_modifiers(mut link: ViewerLink, win_id: u64, depressed: 
     link.send_input(win_id, "viewer_modifiers", std.json.encode(params))?
 }
 
+/// Releases every key and modifier the human holds in one window.
+priv fn ViewerLink.release_keyboard(mut link: ViewerLink, win_id: u64)
+    needs { std.sys.Clock, std.sys.Poll, std.sys.Net }
+    fails { ArgosError }
+{
+    for (held_in, key) in std.mem.replace(mut link.held_keys, []) {
+        link.send_input(held_in, "viewer_key", std.json.encode(ViewerKeyParams { win_id: held_in, key, pressed: false }))?
+    }
+    link.send_modifiers(win_id, 0, 0, 0, 0)?
+}
+
 /// Carries out and clears `commands`. Returns whether `Detach` was among them.
 priv fn ViewerLink.run_commands(mut link: ViewerLink, mut commands: Vec<AttachCommand>) -> bool
     needs { std.sys.Clock, std.sys.Poll, std.sys.Net }
@@ -324,14 +338,18 @@ priv fn ViewerLink.run_commands(mut link: ViewerLink, mut commands: Vec<AttachCo
         match command {
             .SetHumanControl { win_id, active } => {
                 if !active && win_id is .Some(id) {
-                    // Before the lock goes, so that no agent input meets the human's modifiers.
-                    link.send_modifiers(id, 0, 0, 0, 0)?
+                    // Before the lock goes, so that no agent input meets the human's keys.
+                    link.release_keyboard(id)?
                 }
                 link.send_input(win_id ?? 0, "human_control", std.json.encode(HumanControlParams { win_id, active }))?
             }
             .ForwardKey { win_id, key, pressed } => {
                 let params = ViewerKeyParams { win_id: win_id.raw, key, pressed }
                 link.send_input(win_id.raw, "viewer_key", std.json.encode(params))?
+                link.held_keys.retain({ held => held != (win_id.raw, key) })
+                if pressed {
+                    link.held_keys.push((win_id.raw, key))
+                }
             }
             .ForwardPointerMove { win_id, local_x, local_y } => {
                 link.send_pointer(ViewerPointerParams { win_id: win_id.raw, kind: "move", local_x, local_y })?
@@ -366,7 +384,18 @@ priv fn ViewerScene.on_input(mut s: ViewerScene, event: bwl.ClientEvent, mut out
         }
         .PointerButton { button, pressed, .. } => s.ctrl.on_pointer_button(button, pressed, s.layout, mut out)
         .PointerScroll { dx, dy, .. } => s.ctrl.on_pointer_scroll(dx.to_f64(), dy.to_f64(), s.layout, mut out)
-        .PointerLeave | .Configured { .. } | .Modifiers { .. } | .FrameDone { .. } => ()
+        .PointerLeave | .KeyboardLeave | .Configured { .. } | .Modifiers { .. } | .FrameDone { .. } => ()
+    }
+}
+
+/// Lets go of what the human holds down, because the host reports no release from here on.
+priv fn ViewerScene.on_keyboard_leave(mut s: ViewerScene, mut link: ViewerLink)
+    needs { std.sys.Clock, std.sys.Poll, std.sys.Net }
+    fails { ArgosError }
+{
+    s.ctrl.on_modifiers(0)
+    if s.ctrl.mode is .Takeover { win_id } {
+        link.release_keyboard(win_id.raw)?
     }
 }
 

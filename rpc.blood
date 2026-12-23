@@ -112,6 +112,7 @@ pub struct ArgosSessionMeta {
     pub session: str
     pub wayland_display: str
     pub rpc_socket: str
+    pub admin_socket: str
     pub runtime_dir: str
 }
 
@@ -203,6 +204,7 @@ priv fn error_message(e: ArgosError) -> str {
         .InvalidParams { detail } => "invalid params: $detail"
         .BackendError { detail } => "backend error: $detail"
         .SpawnFailed { detail } => "spawn failed: $detail"
+        .Unauthorized { detail } => "unauthorized: $detail"
     }
 }
 
@@ -264,6 +266,7 @@ priv fn dispatch(mut d: ArgosDispatcher, req: jsonrpc.Request, mut out: std.byte
                 session: d.meta.session.clone(),
                 wayland_display: d.meta.wayland_display.clone(),
                 rpc_socket: d.meta.rpc_socket.clone(),
+                admin_socket: d.meta.admin_socket.clone(),
                 runtime_dir: d.meta.runtime_dir.clone(),
                 window_count: WindowBackend.list_windows()?.len(),
                 human_attached: d.takeover.human_attached,

@@ -1,6 +1,9 @@
 /// Session journal codec, file storage, deterministic replay and PsychoScript export.
 namespace argos
 
+/// What the journal holds instead of the text of a `type` with `redact`.
+priv const REDACTED_TEXT: str = "<redacted>"
+
 /// Encodes `record` as one JSON line without a trailing newline.
 pub fn encode_journal_line(record: JournalRecord) -> str {
     std.json.encode(record)
@@ -138,9 +141,23 @@ pub fn write_journal_file(path: str, records: [JournalRecord]) needs { std.sys.F
 pub fn append_journal_file(path: str, record: JournalRecord) needs { std.sys.Fs } fails { ArgosError } {
     let line = encode_journal_line(record)
     line.push("\n")
+    append_journal_text(path, line)?
+}
+
+/// Appends whole `lines` to the journal at `path`, creating the file when missing. A write that fails
+/// halfway is undone, so that a later one never continues a broken line.
+priv fn append_journal_text(path: str, lines: str) needs { std.sys.Fs } fails { ArgosError } {
     try {
         let fd = std.sys.Fs.open(path, .Append)?
-        let wrote: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, std.bytes.of_str(line))
+        let wrote: Result<(), std.sys.IoError> = try {
+            let before = std.sys.Fs.size(fd)?
+            std.sys.Fs.write_all(fd, std.bytes.of_str(lines)) catch {
+                e => {
+                    std.sys.Fs.truncate(fd, before) ?? ()
+                    fail e
+                }
+            }
+        }
         std.sys.Fs.close(move fd)?
         wrote?
     } catch {
@@ -197,7 +214,7 @@ priv fn replay_call(mut dispatcher: ArgosDispatcher, seq: u64, method: str, para
 
 /// Replays every recorded action in order and stops at the first one that fails.
 ///
-/// With `verify_keyframes`, each keyframe captures its window and compares pixel hashes: a difference is
+/// A redacted `type` fails `InvalidParams`, because its text is not in the journal. With `verify_keyframes`, each keyframe captures its window and compares pixel hashes: a difference is
 /// counted, but a window that cannot be captured fails `BackendError`. Events are not compared.
 pub fn replay_journal(records: [JournalRecord], mut dispatcher: ArgosDispatcher, verify_keyframes: bool) -> ReplayReport
     needs { WindowBackend, ProcessSpawner, std.sys.Fs }
@@ -207,6 +224,9 @@ pub fn replay_journal(records: [JournalRecord], mut dispatcher: ArgosDispatcher,
     for record in records {
         match record.entry {
             .Action { method, params_json } => {
+                if is_redacted(method, params_json) {
+                    fail .InvalidParams { detail: "journal seq ${record.seq} typed a text that was redacted" }
+                }
                 let _ = replay_call(mut dispatcher, record.seq, method, params_json)?
                 report.actions_replayed += 1
                 if method is "wait_damage" | "wait_idle" | "wait_window" {
@@ -239,8 +259,19 @@ priv fn is_script_method(method: str) -> bool {
     match method {
         "windows" | "shot" | "type" | "key" | "pointer" => true
         "wait_damage" | "wait_idle" | "wait_window" => true
-        "clipboard_get" | "clipboard_set" | "spawn" | "human_control" | "session_info" => true
+        "clipboard_get" | "clipboard_set" | "spawn" | "human_control" | "session_info" | "handoff" => true
         _ => false
+    }
+}
+
+/// Whether the journal holds only a placeholder for what the action typed.
+priv fn is_redacted(method: str, params_json: str) -> bool {
+    if method != "type" {
+        return false
+    }
+    match (try std.json.decode<TypeParams>(params_json)) {
+        .Ok(p) => p.redact
+        .Err(_) => false
     }
 }
 
@@ -256,14 +287,19 @@ priv fn push_comment(mut out: str, text: str) {
 /// action, and comments for events and keyframes.
 ///
 /// Recorded strings never become code. An action that is not a known `argos.*` tool, or whose params are
-/// not a JSON object or array, becomes a `throw`, so the script stops there instead of skipping it.
+/// not a JSON object or array, or whose text was redacted, becomes a `throw`, so the script stops there
+/// instead of skipping it. A human's `resume` is a comment, since the `argos.handoff` before it waits for one.
 pub fn export_psychoscript(records: [JournalRecord]) -> str {
     let out = ""
     for record in records {
         match record.entry {
             .Action { method, params_json } => {
                 let valid: Result<(), jsonrpc.Error> = try jsonrpc.validate_params_bytes(params_json)
-                if is_script_method(method) && valid.is_ok() {
+                if is_redacted(method, params_json) {
+                    out.push("throw new Error(\"journal seq ${record.seq} typed a text that was redacted\");\n")
+                } else if method == "resume" {
+                    push_comment(mut out, "human: resume $params_json")
+                } else if is_script_method(method) && valid.is_ok() {
                     out.push("await argos.$method($params_json);\n")
                 } else {
                     out.push("throw new Error(\"journal seq ${record.seq} is not an exportable argos action\");\n")

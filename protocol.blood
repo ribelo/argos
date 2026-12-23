@@ -10,6 +10,7 @@ pub enum ArgosError {
     InvalidParams { detail: str }
     BackendError { detail: str }
     SpawnFailed { detail: str }
+    Unauthorized { detail: str }
 }
 
 /// Maps `ArgosError` to a JSON-RPC 2.0 application error code (`-32000..-32099`).
@@ -21,6 +22,7 @@ pub fn ArgosError.rpc_code(e: ArgosError) -> i64 {
         .Timeout { .. } => -32003
         .SpawnFailed { .. } => -32004
         .BackendError { .. } => -32005
+        .Unauthorized { .. } => -32006
     }
 }
 
@@ -39,6 +41,7 @@ pub struct WindowInfo {
     pub damage_seq: u64
     pub mapped: bool
     pub human_control: bool
+    pub handoff_reason: Option<str> = .None
     pub popup_count: u32
     pub subsurface_count: u32
 }
@@ -84,6 +87,8 @@ pub struct ShotResult {
 pub struct TypeParams {
     pub win_id: u64
     pub text: str
+    /// When true, the session journal records `"<redacted>"` instead of plaintext (for passwords/secrets).
+    pub redact: bool = false
 }
 
 /// Parameters for `key`: single key event or chord (`"tap"`, `"down"`, `"up"`).
@@ -178,12 +183,28 @@ pub struct HumanControlParams {
     pub active: bool
 }
 
+/// Parameters for `handoff`: agent requests human intervention on `win_id` (e.g. login/CAPTCHA)
+/// and blocks until `resume` on the admin socket or `timeout_ms` elapses.
+@derive(std.Json, std.Eq, std.Show)
+pub struct HandoffParams {
+    pub win_id: u64
+    pub reason: str = ""
+    pub timeout_ms: u64 = 300_000
+}
+
+/// Parameters for `resume`: human completes a pending handoff on `win_id` and wakes waiting agents.
+@derive(Copy, std.Json, std.Eq, std.Show)
+pub struct ResumeParams {
+    pub win_id: u64
+}
+
 /// Session summary returned by `session_info`.
 @derive(std.Json, std.Eq, std.Show)
 pub struct SessionInfoResult {
     pub session: str
     pub wayland_display: str
     pub rpc_socket: str
+    pub admin_socket: str = ""
     pub runtime_dir: str
     pub window_count: u64
     pub human_attached: bool

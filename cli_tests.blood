@@ -33,9 +33,14 @@ test "window commands parse with protocol defaults and overrides" {
     assert parse_words("shot --format webp 7 --out /a.webp")?
         == .Shot { session: "default", socket: .None, win_id: 7, out_path: .Some("/a.webp"), format: "webp" }
     assert parse_cli_args(["type", "7", "Zażółć gęślą jaźń"])?
-        == .Type { session: "default", socket: .None, win_id: 7, text: "Zażółć gęślą jaźń" }
+        == .Type { session: "default", socket: .None, win_id: 7, text: "Zażółć gęślą jaźń", redact: false }
     assert parse_cli_args(["type", "7", "--", "--mods"])?
-        == .Type { session: "default", socket: .None, win_id: 7, text: "--mods" }
+        == .Type { session: "default", socket: .None, win_id: 7, text: "--mods", redact: false }
+    for line in ["type 7 pw --redact", "--redact type 7 pw", "type --redact 7 pw"] {
+        assert parse_words(line)? == .Type { session: "default", socket: .None, win_id: 7, text: "pw", redact: true }
+    }
+    assert parse_words("type 7 -- --redact")?
+        == .Type { session: "default", socket: .None, win_id: 7, text: "--redact", redact: false }
     assert parse_words("key 7 Return")?
         == .Key { session: "default", socket: .None, win_id: 7, key: "Return", mods: [], action: "tap" }
     assert parse_words("key 7 t --mods Ctrl,Shift --action down")?
@@ -61,6 +66,24 @@ test "wait commands parse with protocol defaults and overrides" {
         == .WaitWindow { session: "default", socket: .None, app_id: .None, title: .None, timeout_ms: 10000 }
     assert parse_words("wait-window --app-id foot --title Żółw --timeout-ms 1")?
         == .WaitWindow { session: "default", socket: .None, app_id: .Some("foot"), title: .Some("Żółw"), timeout_ms: 1 }
+}
+
+test "handoff and resume parse and map to requests that decode as protocol params" {
+    let plain = parse_words("handoff 7")?
+    assert plain == .Handoff { session: "default", socket: .None, win_id: 7, reason: "", timeout_ms: 300_000 }
+    let (_, plain_params) = request_of(plain)?
+    assert std.json.decode<HandoffParams>(plain_params)? == HandoffParams { win_id: 7 }
+
+    let full = parse_cli_args(["--session", "s1", "handoff", "7", "--reason", "solve captcha", "--timeout-ms", "9"])?
+    assert full == .Handoff { session: "s1", socket: .None, win_id: 7, reason: "solve captcha", timeout_ms: 9 }
+    let (handoff, handoff_params) = request_of(full)?
+    assert handoff == "handoff"
+    assert std.json.decode<HandoffParams>(handoff_params)?
+        == HandoffParams { win_id: 7, reason: "solve captcha", timeout_ms: 9 }
+
+    let done = parse_words("resume 7 --socket /a.sock")?
+    assert done == .Resume { session: "default", socket: .Some("/a.sock"), win_id: 7 }
+    assert request_of(done)? == ("resume", r#"{"win_id":7}"#)
 }
 
 test "clipboard and spawn commands parse" {
@@ -116,7 +139,7 @@ test "attach parses with viewer defaults and overrides" {
 }
 
 test "invalid arguments fail with a message that names them" {
-    let cases: [(str, str); 35] = [
+    let cases: [(str, str); 40] = [
         ("--session s1", "missing command"),
         ("frobnicate", "unknown command 'frobnicate'"),
         ("windows --verbose", "unknown option '--verbose'"),
@@ -136,6 +159,11 @@ test "invalid arguments fail with a message that names them" {
         ("shot 1 --format gif", "--format does not accept 'gif'"),
         ("type 1", "'type' needs TEXT"),
         ("key 1", "'key' needs KEY"),
+        ("type 1 a --redact=yes", "unknown option '--redact=yes'"),
+        ("key 1 a --redact", "option '--redact' does not apply to 'key'"),
+        ("handoff", "'handoff' needs WIN_ID"),
+        ("handoff 1 --reason", "option '--reason' needs a value"),
+        ("resume 1 --reason x", "option '--reason' does not apply to 'resume'"),
         ("key 1 a --mods Ctrl,,Alt", "--mods has an empty name in 'Ctrl,,Alt'"),
         ("key 1 a --action hold", "--action does not accept 'hold'"),
         ("click 1 2", "'click' needs Y"),
@@ -170,7 +198,7 @@ test "usage lists every command once" {
     let wrong: Vec<str> = []
     for name in [
         "start", "stop", "session-info", "windows", "shot", "type", "key", "click", "scroll", "wait-damage",
-        "wait-idle", "wait-window", "clipboard-get", "clipboard-set", "spawn", "attach", "export-script",
+        "wait-idle", "wait-window", "clipboard-get", "clipboard-set", "handoff", "resume", "spawn", "attach", "export-script",
     ] {
         let count: u64 = 0
         for line in usage.lines() {
@@ -202,6 +230,8 @@ test "daemon commands map to requests that decode as protocol params" {
     assert typed == "type"
     assert !typed_params.contains("\n")
     assert std.json.decode<TypeParams>(typed_params)? == TypeParams { win_id: 7, text }
+    let (_, secret_params) = request_of(parse_words("type 7 pw --redact")?)?
+    assert std.json.decode<TypeParams>(secret_params)? == TypeParams { win_id: 7, text: "pw", redact: true }
 
     let (key, key_params) = request_of(parse_words("key 7 t --mods Ctrl,Shift --action up")?)?
     assert key == "key"
@@ -255,24 +285,28 @@ test "requests JSON-RPC cannot carry are refused" {
     assert (try build_cli_rpc_request(spawn)) is .Err(.InvalidParams { .. })
 }
 
-/// Resolves `session` in an environment holding only `vars`; `""` when it fails.
-priv fn resolve_with(vars: [(str, str)], session: str, socket: Option<str>) -> str fails { std.Malformed } {
+/// Resolves the agent and the admin socket of `session` in an environment holding only `vars`; `""` for one
+/// that fails.
+priv fn resolve_with(vars: [(str, str)], session: str, socket: Option<str>) -> (str, str) fails { std.Malformed } {
     let env = std.sys.EnvMap.empty()
     for (key, value) in vars {
         env = (move env).set(key, value)?
     }
     provide { std.sys.Env.Fixed(move env) } {
-        (try resolve_rpc_socket(session, socket)).ok() ?? ""
+        let agent = (try resolve_rpc_socket(session, socket)).ok() ?? ""
+        (agent, (try resolve_admin_socket(session, socket)).ok() ?? "")
     }
 }
 
-test "the control socket resolves from the override, then XDG_RUNTIME_DIR, then TMPDIR" {
+test "the control sockets resolve from the override, then XDG_RUNTIME_DIR, then TMPDIR" {
     let both: [(str, str); 2] = [("XDG_RUNTIME_DIR", "/run/user/1000"), ("TMPDIR", "/t")]
-    assert resolve_with(both, "s1", .Some("/x.sock"))? == "/x.sock"
-    assert resolve_with(both, "s1", .None)? == "/run/user/1000/argos/s1/rpc.sock"
-    assert resolve_with([("XDG_RUNTIME_DIR", ""), ("TMPDIR", "/t")], "s1", .None)? == "/t/argos/s1/rpc.sock"
-    assert resolve_with([], "s1", .None)? == ""
-    assert resolve_with(both, "../s1", .None)? == ""
+    assert resolve_with(both, "s1", .Some("/x.sock"))? == ("/x.sock", "/x.sock")
+    assert resolve_with(both, "s1", .None)?
+        == ("/run/user/1000/argos/s1/agent.sock", "/run/user/1000/argos/s1/admin.sock")
+    assert resolve_with([("XDG_RUNTIME_DIR", ""), ("TMPDIR", "/t")], "s1", .None)?
+        == ("/t/argos/s1/agent.sock", "/t/argos/s1/admin.sock")
+    assert resolve_with([], "s1", .None)? == ("", "")
+    assert resolve_with(both, "../s1", .None)? == ("", "")
 }
 
 /// Accepts one connection, reads one request line and answers with `chunks`; returns the request.
@@ -301,7 +335,7 @@ priv fn round_trip(request: str, chunks: [str]) -> (str, Result<str, ArgosError>
 {
     let dir = std.r#test.TempDir.with_prefix("cli")?
     defer std.r#test.TempDir.close_quiet(move dir)
-    let path = dir.join("rpc.sock")?
+    let path = dir.join("agent.sock")?
     let listener = std.sys.Unix.listen(path, 1)?
     defer std.sys.Net.close_quiet(move listener)
     scope {
@@ -339,8 +373,8 @@ test "send_rpc_line exchanges one line over a live Unix socket" {
 
 test "send_rpc_line reports an unreachable daemon and a multi-line request" {
     provide { std.sys.Unix.Live, std.sys.Net.Live } {
-        assert (try send_rpc_line("/nonexistent/rpc.sock", "{}"))
-            == .Err(.BackendError { detail: "argos socket '/nonexistent/rpc.sock': No such file or directory" })
-        assert (try send_rpc_line("/nonexistent/rpc.sock", "{\n}")) is .Err(.InvalidParams { .. })
+        assert (try send_rpc_line("/nonexistent/agent.sock", "{}"))
+            == .Err(.BackendError { detail: "argos socket '/nonexistent/agent.sock': No such file or directory" })
+        assert (try send_rpc_line("/nonexistent/agent.sock", "{\n}")) is .Err(.InvalidParams { .. })
     }
 }

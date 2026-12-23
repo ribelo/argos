@@ -100,7 +100,8 @@ priv fn test_dispatcher() -> ArgosDispatcher {
     let meta = ArgosSessionMeta {
         session: "s1",
         wayland_display: "wayland-argos-s1",
-        rpc_socket: "/run/argos/s1/rpc.sock",
+        rpc_socket: "/run/argos/s1/agent.sock",
+        admin_socket: "/run/argos/s1/admin.sock",
         runtime_dir: "/run/argos/s1",
     }
     ArgosDispatcher { meta, takeover: TakeoverState.new() }
@@ -324,7 +325,8 @@ test "clipboard, spawn and session_info reach their services" {
         assert info == SessionInfoResult {
             session: "s1",
             wayland_display: "wayland-argos-s1",
-            rpc_socket: "/run/argos/s1/rpc.sock",
+            rpc_socket: "/run/argos/s1/agent.sock",
+            admin_socket: "/run/argos/s1/admin.sock",
             runtime_dir: "/run/argos/s1",
             window_count: 2,
             human_attached: true,
