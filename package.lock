@@ -5,8 +5,10 @@ Lock {
       url: "file:///home/ribelo/projects/ribelo/bwl"
       version: "0.1.0"
       ref: "refs/heads/main"
-      commit: "09379cd65f0a0f9751afcfba0d7096c13891923a"
-      hash: "blake3:5457c72c203f85fab7ac840b2db4462b2e8142801ed809922ecdf28e32966a20"
+      commit: "4b5e6933d496883f1c9891f3d4ff0ffbcf497bd8"
+      hash: "blake3:c6a1aa44b1fc36503feb351f03d4f1d91855c634f2c761aa4b376aeddcb1d347"
+      deps: ["xml"]
+      caps: [.Env, .Fs, .Net, .Random, .Stdio]
       allow_ffi: true
     }
     LockedDep {
@@ -36,6 +38,15 @@ Lock {
       hash: "blake3:bb86ae2aaf9c1f2d3bfd1e104877c48ea7acab8fa62a836935cc54aeada63147"
       path: "pkg/verify"
       test_only: true
+    }
+    LockedDep {
+      name: "xml"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.19"
+      commit: "2d107f137191b2c89b36998034017627a48fbf34"
+      hash: "blake3:b86796b6f9c655dae5ee65b8ef511ff425570598eddcc361360a1bfda1f9eab5"
+      path: "pkg/xml"
     }
   ]
 }
