@@ -1,0 +1,400 @@
+/// Software rasterizer of the 2D infinite canvas, and the input routing of the `argos attach` viewer.
+///
+/// Pure Blood: frames and layout go in, pixels and [[AttachCommand]]s come out. Contracts live in
+/// `attach_types.blood`.
+namespace argos
+
+/// Linux evdev button codes.
+pub const BTN_LEFT: u32 = 272
+pub const BTN_RIGHT: u32 = 273
+pub const BTN_MIDDLE: u32 = 274
+
+/// Linux evdev key codes.
+pub const KEY_ESC: u32 = 1
+pub const KEY_0: u32 = 11
+pub const KEY_MINUS: u32 = 12
+pub const KEY_EQUAL: u32 = 13
+pub const KEY_Q: u32 = 16
+
+/// Modifier bits of `wl_keyboard.modifiers` under the usual xkb keymaps.
+pub const MOD_SHIFT: u32 = 1
+pub const MOD_CTRL: u32 = 4
+pub const MOD_ALT: u32 = 8
+pub const MOD_SUPER: u32 = 64
+
+/// The left and right evdev keys that hold each modifier bit.
+priv const MODIFIER_KEYS: [(u32, u32); 8] = [
+    (MOD_SHIFT, 42),
+    (MOD_SHIFT, 54),
+    (MOD_CTRL, 29),
+    (MOD_CTRL, 97),
+    (MOD_ALT, 56),
+    (MOD_ALT, 100),
+    (MOD_SUPER, 125),
+    (MOD_SUPER, 126),
+]
+
+/// Screen pixels kept free around the tiles when the camera fits the whole canvas.
+priv const FIT_MARGIN: f64 = 32.0
+
+/// Zoom exponent per scroll unit: one wheel notch, 10 or 15 units, zooms by 11 or 16 percent.
+priv const SCROLL_ZOOM_RATE: f64 = 0.01
+
+/// Zoom factor of one `Ctrl+=` or `Ctrl+-` press.
+priv const KEY_ZOOM_STEP: f64 = 1.25
+
+/// A tile projected to whole screen pixels, unclipped, so its edges may be far outside the viewport.
+@derive(Copy)
+priv struct ScreenRect {
+    left: f64
+    top: f64
+    right: f64
+    bottom: f64
+}
+
+/// Pixels `[left, right)` x `[top, bottom)` inside the viewport; empty when an end is not past its start.
+@derive(Copy)
+priv struct PixelSpan {
+    left: u64
+    top: u64
+    right: u64
+    bottom: u64
+}
+
+/// Straight RGBA8 pixels being drawn; every pixel stays opaque.
+priv struct Raster {
+    width: u64
+    height: u64
+    rgba: Vec<u8>
+}
+
+/// An opaque color as the little-endian word of its RGBA8 bytes.
+priv fn opaque_rgba(r: u8, g: u8, b: u8) -> u32 {
+    r.to_u32() | g.to_u32() << 8 | b.to_u32() << 16 | 0xff00_0000
+}
+
+/// The nearest whole pixel. Halves always round up, so a whole-pixel tile keeps its size anywhere.
+priv fn snap(v: f64) -> f64 { std.f64.floor(v + 0.5) }
+
+priv fn project(cam: Camera, r: CanvasRect, vw: f64, vh: f64) -> ScreenRect {
+    let (left, top) = cam.world_to_screen(r.x, r.y, vw, vh)
+    let (right, bottom) = cam.world_to_screen(r.x + r.w, r.y + r.h, vw, vh)
+    ScreenRect { left: snap(left), top: snap(top), right: snap(right), bottom: snap(bottom) }
+}
+
+/// The part of `r` inside the raster. A NaN edge becomes an edge of the raster.
+priv fn Raster.clip(raster: Raster, r: ScreenRect) -> PixelSpan {
+    let w = raster.width.to_f64()
+    let h = raster.height.to_f64()
+    PixelSpan {
+        left: std.f64.max(r.left, 0.0).to_u64(),
+        top: std.f64.max(r.top, 0.0).to_u64(),
+        right: std.f64.min(r.right, w).to_u64(),
+        bottom: std.f64.min(r.bottom, h).to_u64(),
+    }
+}
+
+priv fn PixelSpan.is_empty(s: PixelSpan) -> bool { s.left >= s.right || s.top >= s.bottom }
+
+/// Fills the visible part of `r` with one opaque color.
+priv fn Raster.fill(mut raster: Raster, r: ScreenRect, color: u32) {
+    let span = raster.clip(r)
+    if span.is_empty() { return }
+    let stride = raster.width * 4
+    let first = span.top * stride + span.left * 4
+    let count = (span.right - span.left) * 4
+    for x in 0..span.right - span.left {
+        raster.rgba.put_u32_le(first + x * 4, color)
+    }
+    for y in 1..span.bottom - span.top {
+        raster.rgba.copy_within(first + y * stride, first, count)
+    }
+}
+
+/// Draws a `px` wide frame just outside `r`, leaving its inside untouched.
+priv fn Raster.stroke_around(mut raster: Raster, r: ScreenRect, px: f64, color: u32) {
+    let outer = ScreenRect { left: r.left - px, top: r.top - px, right: r.right + px, bottom: r.bottom + px }
+    if raster.clip(outer).is_empty() { return }
+    raster.fill(ScreenRect { bottom: r.top, ..outer }, color)
+    raster.fill(ScreenRect { top: r.bottom, ..outer }, color)
+    raster.fill(ScreenRect { top: r.top, right: r.left, bottom: r.bottom, ..outer }, color)
+    raster.fill(ScreenRect { left: r.right, top: r.top, bottom: r.bottom, ..outer }, color)
+}
+
+/// The source index shown at the center of screen pixel `at`, for `len` source pixels from `start` on.
+priv fn sample_index(at: u64, start: f64, step: f64, len: u64) -> u64 {
+    std.num.min(((at.to_f64() + 0.5 - start) * step).to_u64(), len - 1)
+}
+
+/// Whether every RGBA8 pixel of `rgba` has full alpha.
+priv fn all_opaque(rgba: [u8]) -> bool {
+    let bits: u32 = 0xffff_ffff
+    for i in 0..rgba.len() / 4 {
+        bits &= std.bytes.load_u32_le(rgba, i * 4)
+    }
+    bits >= 0xff00_0000
+}
+
+/// One channel of `src` with alpha `a` over an opaque `dst`, rounded to nearest.
+priv fn blend_channel(src: u32, dst: u32, a: u32) -> u32 { (src * a + dst * (255 - a) + 127) / 255 }
+
+/// A straight-alpha pixel over an opaque one.
+priv fn blend_over(src: u32, dst: u32) -> u32 {
+    let a = src >> 24
+    if a == 255 { return src }
+    if a == 0 { return dst }
+    let r = blend_channel(src & 255, dst & 255, a)
+    let g = blend_channel(src >> 8 & 255, dst >> 8 & 255, a)
+    let b = blend_channel(src >> 16 & 255, dst >> 16 & 255, a)
+    r | g << 8 | b << 16 | 0xff00_0000
+}
+
+/// Scales `frame` onto `r`, nearest neighbor. A frame that is empty or holds fewer bytes than its size
+/// says draws nothing.
+priv fn Raster.draw_frame(mut raster: Raster, r: ScreenRect, frame: CapturedFrame) {
+    let span = raster.clip(r)
+    if span.is_empty() { return }
+    let sw = frame.width.to_u64()
+    let sh = frame.height.to_u64()
+    if sw == 0 || sh == 0 || sw * sh > frame.rgba.len() / 4 { return }
+    let step_x = sw.to_f64() / (r.right - r.left)
+    let step_y = sh.to_f64() / (r.bottom - r.top)
+    let columns: Vec<u64> = Vec.with_capacity(span.right - span.left)
+    for x in span.left..span.right {
+        columns.push(sample_index(x, r.left, step_x, sw) * 4)
+    }
+    let count = columns.len() * 4
+    for y in span.top..span.bottom {
+        let row = sample_index(y, r.top, step_y, sh) * sw * 4
+        let at = (y * raster.width + span.left) * 4
+        // At 1:1 the visible columns are one run of source pixels.
+        let from = row + columns[0]
+        if step_x == 1.0 && all_opaque(frame.rgba[from..from + count]) {
+            raster.rgba.copy_from_slice(at, frame.rgba, from, count)
+        } else {
+            for i in 0..columns.len() {
+                let src = std.bytes.load_u32_le(frame.rgba, row + columns[i])
+                let to = at + i * 4
+                raster.rgba.put_u32_le(to, blend_over(src, std.bytes.load_u32_le(raster.rgba, to)))
+            }
+        }
+    }
+}
+
+/// Draws the canvas seen through `cam` as an opaque `viewport_w` by `viewport_h` frame whose
+/// `damage_seq` is zero.
+///
+/// Each tile's frame is stretched to its rectangle, with nearest-neighbor sampling, and is copied
+/// unchanged at zoom one. Borders lie outside their tiles and under every tile's pixels, so a border
+/// wider than a zoomed-out gap never hides content. Human control outranks focus for the color.
+pub fn render_canvas(viewport_w: u32, viewport_h: u32, cam: Camera, tiles: [CanvasTileFrame], theme: CanvasTheme) -> CapturedFrame {
+    let width = viewport_w.to_u64()
+    let height = viewport_h.to_u64()
+    let vw = viewport_w.to_f64()
+    let vh = viewport_h.to_f64()
+    let raster = Raster { width, height, rgba: std.Vec.zeroed_u8(width * height * 4) }
+    raster.fill(ScreenRect { left: 0.0, top: 0.0, right: vw, bottom: vh }, opaque_rgba(theme.bg_r, theme.bg_g, theme.bg_b))
+    let inactive = opaque_rgba(theme.border_r, theme.border_g, theme.border_b)
+    let active = opaque_rgba(theme.active_r, theme.active_g, theme.active_b)
+    let takeover = opaque_rgba(theme.takeover_r, theme.takeover_g, theme.takeover_b)
+    for tile in tiles {
+        let color = if tile.human_control { takeover } else if tile.focused { active } else { inactive }
+        raster.stroke_around(project(cam, tile.rect, vw, vh), theme.border_px.to_f64(), color)
+    }
+    for tile in tiles {
+        raster.draw_frame(project(cam, tile.rect, vw, vh), tile.frame)
+    }
+    let Raster { rgba, .. } = move raster
+    CapturedFrame { width: viewport_w, height: viewport_h, damage_seq: 0, rgba }
+}
+
+priv fn overview_camera(layout: CanvasLayout, w: u32, h: u32) -> Camera {
+    layout.fit_camera(w.to_f64(), h.to_f64(), FIT_MARGIN)
+}
+
+/// Starts in takeover of `initial_target` at zoom one, or in an overview of the whole canvas when there
+/// is no target or it is not on the canvas. No command is emitted: when `mode` starts as
+/// `Takeover`, the caller acquires that window's human control itself.
+pub fn AttachController.new(viewport_w: u32, viewport_h: u32, initial_target: Option<WinId>, layout: CanvasLayout) -> AttachController {
+    let ctrl = AttachController {
+        mode: .Overview,
+        camera: overview_camera(layout, viewport_w, viewport_h),
+        viewport_w,
+        viewport_h,
+        pointer_x: 0.0,
+        pointer_y: 0.0,
+        panning: false,
+        mods_depressed: 0,
+    }
+    if initial_target is .Some(win_id) && layout.focus_camera(win_id) is .Some(camera) {
+        ctrl.mode = .Takeover { win_id }
+        ctrl.camera = camera
+    }
+    ctrl
+}
+
+priv fn AttachController.holds(ctrl: AttachController, mods: u32) -> bool { ctrl.mods_depressed & mods != 0 }
+
+/// The pointer in the coordinates of `win_id`, which may lie outside it.
+priv fn AttachController.pointer_in(ctrl: AttachController, win_id: WinId, layout: CanvasLayout) -> Option<CanvasHit> {
+    let .Some(r) = layout.window_rect(win_id) else { return .None }
+    let (wx, wy) = ctrl.camera.screen_to_world(ctrl.pointer_x, ctrl.pointer_y, ctrl.viewport_w.to_f64(), ctrl.viewport_h.to_f64())
+    .Some(CanvasHit { win_id, local_x: wx - r.x, local_y: wy - r.y })
+}
+
+/// The tile under the pointer.
+priv fn AttachController.hovered(ctrl: AttachController, layout: CanvasLayout) -> Option<CanvasHit> {
+    layout.hit_test_screen(
+        ctrl.camera,
+        ctrl.pointer_x,
+        ctrl.pointer_y,
+        ctrl.viewport_w.to_f64(),
+        ctrl.viewport_h.to_f64(),
+    )
+}
+
+/// The tile under the pointer when it is `win_id`.
+priv fn AttachController.hovered_in(ctrl: AttachController, win_id: WinId, layout: CanvasLayout) -> Option<CanvasHit> {
+    let .Some(hit) = ctrl.hovered(layout) else { return .None }
+    if hit.win_id == win_id { .Some(hit) } else { .None }
+}
+
+/// Ends a takeover, if any. The window first gets the release of every modifier still held, because
+/// the real releases will no longer reach it.
+priv fn AttachController.release_window(mut ctrl: AttachController, mut out: Vec<AttachCommand>) {
+    let AttachMode.Takeover { win_id } = ctrl.mode else { return }
+    for (bit, key) in MODIFIER_KEYS {
+        if ctrl.holds(bit) { out.push(.ForwardKey { win_id, key, pressed: false }) }
+    }
+    out.push(.SetHumanControl { win_id: .Some(win_id.raw), active: false })
+    ctrl.mode = .Overview
+}
+
+/// Moves human control to `win_id` and shows it at zoom one.
+priv fn AttachController.take_over(mut ctrl: AttachController, win_id: WinId, layout: CanvasLayout, mut out: Vec<AttachCommand>) {
+    let .Some(camera) = layout.focus_camera(win_id) else { return }
+    ctrl.release_window(mut out)
+    ctrl.mode = .Takeover { win_id }
+    ctrl.camera = camera
+    out.push(.SetHumanControl { win_id: .Some(win_id.raw), active: true })
+}
+
+priv fn AttachController.return_to_overview(mut ctrl: AttachController, layout: CanvasLayout, mut out: Vec<AttachCommand>) {
+    ctrl.release_window(mut out)
+    ctrl.camera = overview_camera(layout, ctrl.viewport_w, ctrl.viewport_h)
+}
+
+/// Adopts a new viewport size. An overview that still showed the whole canvas is fitted again; any
+/// other camera keeps its center and zoom.
+pub fn AttachController.on_resize(mut ctrl: AttachController, w: u32, h: u32, layout: CanvasLayout) {
+    let fitted = ctrl.mode is .Overview && ctrl.camera == overview_camera(layout, ctrl.viewport_w, ctrl.viewport_h)
+    ctrl.viewport_w = w
+    ctrl.viewport_h = h
+    if fitted { ctrl.camera = overview_camera(layout, w, h) }
+}
+
+/// Records the depressed modifier mask.
+pub fn AttachController.on_modifiers(mut ctrl: AttachController, depressed: u32) { ctrl.mods_depressed = depressed }
+
+/// Moves the pointer to `(sx, sy)`: drags the canvas while panning, else forwards the motion when it is
+/// inside the taken-over window.
+pub fn AttachController.on_pointer_move(mut ctrl: AttachController, sx: f64, sy: f64, layout: CanvasLayout, mut out: Vec<AttachCommand>) {
+    if ctrl.panning { ctrl.camera = ctrl.camera.pan(sx - ctrl.pointer_x, sy - ctrl.pointer_y) }
+    ctrl.pointer_x = sx
+    ctrl.pointer_y = sy
+    if ctrl.panning { return }
+    if ctrl.mode is .Takeover { win_id } && ctrl.hovered_in(win_id, layout) is .Some(hit) {
+        out.push(.ForwardPointerMove { win_id, local_x: hit.local_x, local_y: hit.local_y })
+    }
+}
+
+/// Presses or releases a pointer button at the last pointer position.
+///
+/// In overview, middle drag and Ctrl or Alt with left drag pan, and a left click takes a window over.
+/// In takeover, presses inside the window go to it. A left press outside takes over the window there,
+/// or returns to overview on the backdrop. Releases always go to the taken-over window, even from
+/// outside it, so a drag that ends outside leaves no button held.
+pub fn AttachController.on_pointer_button(mut ctrl: AttachController, button: u32, pressed: bool, layout: CanvasLayout, mut out: Vec<AttachCommand>) {
+    if ctrl.panning {
+        if !pressed && (button == BTN_MIDDLE || button == BTN_LEFT) { ctrl.panning = false }
+        return
+    }
+    match ctrl.mode {
+        .Overview => {
+            if !pressed { return }
+            if button == BTN_MIDDLE || button == BTN_LEFT && ctrl.holds(MOD_CTRL | MOD_ALT) {
+                ctrl.panning = true
+            } else if button == BTN_LEFT && ctrl.hovered(layout) is .Some(hit) {
+                ctrl.take_over(hit.win_id, layout, mut out)
+            }
+        }
+        .Takeover { win_id } => {
+            let at = if pressed { ctrl.hovered_in(win_id, layout) } else { ctrl.pointer_in(win_id, layout) }
+            if at is .Some(p) {
+                out.push(.ForwardPointerButton { win_id, local_x: p.local_x, local_y: p.local_y, button, pressed })
+            } else if pressed && button == BTN_LEFT {
+                if ctrl.hovered(layout) is .Some(hit) {
+                    ctrl.take_over(hit.win_id, layout, mut out)
+                } else {
+                    ctrl.return_to_overview(layout, mut out)
+                }
+            }
+        }
+    }
+}
+
+/// Scrolls at the last pointer position: zooms there in overview or with Ctrl held, else goes to the
+/// taken-over window when the pointer is inside it. Scrolling up zooms in.
+pub fn AttachController.on_pointer_scroll(mut ctrl: AttachController, dx: f64, dy: f64, layout: CanvasLayout, mut out: Vec<AttachCommand>) {
+    if ctrl.mode is .Takeover { win_id } && !ctrl.holds(MOD_CTRL) {
+        if ctrl.hovered_in(win_id, layout) is .Some(hit) {
+            out.push(.ForwardPointerScroll { win_id, local_x: hit.local_x, local_y: hit.local_y, dx, dy })
+        }
+        return
+    }
+    ctrl.camera = ctrl.camera.zoom_at(
+        std.f64.exp(0.0 - dy * SCROLL_ZOOM_RATE),
+        ctrl.pointer_x,
+        ctrl.pointer_y,
+        ctrl.viewport_w.to_f64(),
+        ctrl.viewport_h.to_f64(),
+    )
+}
+
+/// Zooms about the middle of the viewport.
+priv fn AttachController.zoom_centered(mut ctrl: AttachController, factor: f64) {
+    let vw = ctrl.viewport_w.to_f64()
+    let vh = ctrl.viewport_h.to_f64()
+    ctrl.camera = ctrl.camera.zoom_at(factor, vw * 0.5, vh * 0.5, vw, vh)
+}
+
+/// Handles an evdev key.
+///
+/// In takeover every key goes to the window except the press of Ctrl+Shift+Escape or Ctrl+Alt+Escape,
+/// which returns to overview. In overview, Escape detaches, Ctrl+0 fits the canvas, and Ctrl+= and
+/// Ctrl+- zoom.
+pub fn AttachController.on_key(mut ctrl: AttachController, key: u32, pressed: bool, layout: CanvasLayout, mut out: Vec<AttachCommand>) {
+    if ctrl.mode is .Takeover { win_id } {
+        if key == KEY_ESC && pressed && ctrl.holds(MOD_CTRL) && ctrl.holds(MOD_SHIFT | MOD_ALT) {
+            ctrl.return_to_overview(layout, mut out)
+        } else {
+            out.push(.ForwardKey { win_id, key, pressed })
+        }
+        return
+    }
+    if !pressed { return }
+    if key == KEY_ESC {
+        ctrl.on_detach(mut out)
+    } else if ctrl.holds(MOD_CTRL) {
+        if key == KEY_0 { ctrl.camera = overview_camera(layout, ctrl.viewport_w, ctrl.viewport_h) }
+        if key == KEY_EQUAL { ctrl.zoom_centered(KEY_ZOOM_STEP) }
+        if key == KEY_MINUS { ctrl.zoom_centered(1.0 / KEY_ZOOM_STEP) }
+    }
+}
+
+/// Releases any taken-over window and emits `Detach`.
+pub fn AttachController.on_detach(mut ctrl: AttachController, mut out: Vec<AttachCommand>) {
+    ctrl.panning = false
+    ctrl.release_window(mut out)
+    out.push(.Detach)
+}
