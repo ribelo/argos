@@ -22,10 +22,10 @@ BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 nix develop --accept-flake-config -c blood t
 - `bwl` owns Wayland wire transport, protocol bindings, surface/shm/seat state machines, and software/GPU compositing.
 - `argos` keeps its spatial canvas layout, focus policy, and god-mode agent JSON-RPC control strictly separated behind Blood `service` boundaries so a future `vein` (niri-style scrollable tiling compositor) reuses the canvas/strip layout, scene graph, and `bwl` core without rewriting.
 
-### 2. Infinite non-overlapping tiled canvas
-- Every mapped window occupies a unique, non-overlapping logical rectangle at its own virtual size on an infinite tiled canvas (no window ever occludes another).
+### 2. 2D infinite non-overlapping tiled canvas
+- Every mapped window occupies a unique, non-overlapping logical rectangle at its own virtual size on a **2D infinite tiled canvas** (no window ever occludes another; X and Y axes pan freely, mapping naturally to columns and workspaces/rows for future `vein`).
 - From an agent's perspective, window placement and viewport camera are irrelevant: every capture and input command targets a stable `win_id` in window-local coordinates.
-- From a human viewer's perspective (`attach`), the infinite canvas provides a live pan-and-zoom overview of all agent windows tiled cleanly, plus 1:1 zoom into any window for interactive takeover.
+- From a human viewer's perspective (`attach`), the 2D infinite canvas provides a live pan-and-zoom overview in both axes of all agent windows tiled cleanly, plus 1:1 zoom into any window for interactive takeover.
 
 ### 3. Focus spoofing and rendering liveness
 - Under `argos`'s default `PerClientSpoofed` focus policy, every mapped `xdg_toplevel` stays permanently `ACTIVATED`, and each client receives independent synthetic `wl_keyboard.enter`, `zwp_text_input_v3.enter`, and `wl_pointer.enter` state on the advertised `wl_seat` so multiple Chrome/Electron/GTK/Qt windows believe they are simultaneously focused and accept concurrent input.
