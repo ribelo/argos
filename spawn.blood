@@ -1,0 +1,208 @@
+/// Isolated process spawning for one `argos` session: browser and D-Bus argv, session environment,
+/// and the process groups the session owns.
+namespace argos
+
+/// Host variables that would connect a child to the host desktop instead of the session.
+/// `WAYLAND_SOCKET` takes precedence over `WAYLAND_DISPLAY` in libwayland.
+priv const HOST_ENV_KEYS: [str; 4] = ["DISPLAY", "WAYLAND_SOCKET", "DBUS_SESSION_BUS_ADDRESS", "ELECTRON_RUN_AS_NODE"]
+
+/// Builds the argv that runs `argv` isolated, and the browser profile it uses.
+///
+/// For a Chromium-like program every isolation switch appears exactly once, right after the
+/// program. A caller's own spelling of one of them is replaced, so it can neither duplicate a
+/// switch nor point the browser at a host profile. Arguments after `--` are kept verbatim.
+pub fn build_isolated_argv(
+    argv: [str],
+    isolate_browser: bool,
+    profile_dir: str,
+    use_dbus_run_session: bool,
+) -> (Vec<str>, Option<str>) fails { ArgosError } {
+    if argv.len() == 0 || argv[0].is_empty() {
+        fail .InvalidParams { detail: "argv must name a program" }
+    }
+    let isolated = isolate_browser && is_chromium_like(argv[0])
+    let flags: Vec<str> = if isolated { browser_flags(profile_dir) } else { [] }
+
+    let out: Vec<str> = []
+    if use_dbus_run_session {
+        out.push("dbus-run-session")
+        out.push("--")
+    }
+    out.push(argv[0].clone())
+    for flag in flags {
+        out.push(flag.clone())
+    }
+    let positional = false
+    for i in 1..argv.len() {
+        let arg = argv[i]
+        if arg == "--" {
+            positional = true
+        }
+        if positional || !sets_same_switch(flags.view_of(), arg) {
+            out.push(arg.clone())
+        }
+    }
+    (out, if isolated { .Some(profile_dir.clone()) } else { .None })
+}
+
+priv fn browser_flags(profile_dir: str) -> Vec<str> {
+    [
+        "--user-data-dir=$profile_dir",
+        "--ozone-platform=wayland",
+        "--password-store=basic",
+        "--disable-gpu",
+        "--no-first-run",
+        "--no-default-browser-check",
+    ]
+}
+
+/// Whether `arg` sets a switch that `flags` already sets, with any value.
+priv fn sets_same_switch(flags: [str], arg: str) -> bool {
+    let name = switch_name(arg)
+    if name.is_empty() {
+        return false
+    }
+    for flag in flags {
+        if switch_name(flag) == name {
+            return true
+        }
+    }
+    false
+}
+
+/// Name of a Chromium switch, which may start with `--` or `-`; empty when `arg` is not a switch.
+priv fn switch_name(arg: str) -> str {
+    let start: u64 = if arg.starts_with("--") { 2 } else if arg.starts_with("-") { 1 } else { return "" }
+    for i in start..arg.len() {
+        if arg.byte(i) == '=' {
+            return arg[start..i].clone()
+        }
+    }
+    arg[start..arg.len()].clone()
+}
+
+/// Variables that point Wayland toolkits at the session's compositor.
+pub fn build_session_env(paths: SessionPaths) -> Vec<(str, str)> {
+    [
+        ("WAYLAND_DISPLAY", paths.wayland_display.clone()),
+        ("XDG_RUNTIME_DIR", paths.runtime_dir.clone()),
+        ("GDK_BACKEND", "wayland"),
+        ("QT_QPA_PLATFORM", "wayland"),
+        ("SDL_VIDEODRIVER", "wayland"),
+        ("NIXOS_OZONE_WL", "1"),
+        ("MOZ_ENABLE_WAYLAND", "1"),
+    ]
+}
+
+/// Spawns and owns a session's child processes. Each child leads its own process group.
+/// Linear through its children: `LiveSpawner.close` consumes it.
+pub struct LiveSpawner {
+    priv paths: SessionPaths
+    priv next_profile: u64
+    priv use_dbus_run_session: bool
+    priv children: Vec<std.sys.IoChild>
+}
+
+pub fn LiveSpawner.new(paths: SessionPaths, use_dbus_run_session: bool) -> LiveSpawner {
+    LiveSpawner {
+        paths: paths.clone(),
+        next_profile: 0,
+        use_dbus_run_session,
+        children: Vec.new_linear<std.sys.IoChild>(),
+    }
+}
+
+/// Starts `params.argv` inside the session with its standard streams on the null device.
+/// `pid` is the process-group leader, which is `dbus-run-session` when that wrapper is used.
+pub fn LiveSpawner.spawn_app(mut s: LiveSpawner, params: SpawnParams) -> SpawnResult
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env }
+    fails { ArgosError }
+{
+    let candidate = std.path.join(s.paths.profiles_dir, "browser-${s.next_profile}")
+    let (argv, profile_dir) = build_isolated_argv(
+        params.argv.view_of(),
+        params.isolate_browser,
+        candidate,
+        s.use_dbus_run_session,
+    )?
+    let cmd = std.sys.argv_command(argv)
+    cmd.env = .Some(child_env(std.sys.Env.vars().view_of(), s.paths))
+    if params.cwd is .Some(cwd) {
+        std.sys.in_dir(mut cmd, cwd)
+    }
+    if profile_dir is .Some(dir) {
+        s.next_profile += 1
+        std.sys.Fs.make_dir_all(dir) catch {
+            e => fail .SpawnFailed { detail: "cannot create browser profile: $e" }
+        }
+    }
+    let options = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let child = std.sys.spawn_io(cmd, options) catch {
+        e => fail .SpawnFailed { detail: "cannot start '${params.argv[0]}': $e" }
+    }
+    let pid = child.pid().to_i32()
+    s.children.push_linear(move child)
+    SpawnResult { pid, profile_dir }
+}
+
+/// `host_env` without host desktop variables, plus the session's own, as `KEY=VALUE`.
+priv fn child_env(host_env: [(str, str)], paths: SessionPaths) -> Vec<str> {
+    let session = build_session_env(paths)
+    let replaced: Vec<str> = []
+    for key in HOST_ENV_KEYS {
+        replaced.push(key.clone())
+    }
+    for (key, _) in session {
+        replaced.push(key.clone())
+    }
+    let out: Vec<str> = []
+    for (key, value) in host_env {
+        if !replaced.contains(key) {
+            out.push("$key=$value")
+        }
+    }
+    for (key, value) in session {
+        out.push("$key=$value")
+    }
+    out
+}
+
+/// Reaps children that have exited, killing whatever is left of their process groups.
+/// A child whose status cannot be read stays tracked for `terminate_all`.
+pub fn LiveSpawner.reap_exited(mut s: LiveSpawner) needs { std.sys.Process } {
+    let tracked = std.mem.replace(mut s.children, Vec.new_linear<std.sys.IoChild>())
+    for child in move tracked {
+        let exited = (child.try_wait() catch { std.sys.IoError { .. } => .None }).is_some()
+        if exited {
+            std.sys.IoChild.abort(move child)
+        } else {
+            s.children.push_linear(move child)
+        }
+    }
+}
+
+/// Kills every tracked process group and reaps its leader. The spawner stays usable.
+pub fn LiveSpawner.terminate_all(mut s: LiveSpawner) needs { std.sys.Process } {
+    abort_children(std.mem.replace(mut s.children, Vec.new_linear<std.sys.IoChild>()))
+}
+
+/// Terminates every child and consumes the spawner.
+pub fn LiveSpawner.close(move s: LiveSpawner) needs { std.sys.Process } {
+    let LiveSpawner { children, .. } = move s
+    abort_children(move children)
+}
+
+priv fn abort_children(move children: Vec<std.sys.IoChild>) needs { std.sys.Process } {
+    Vec.drain_with(move children) { move child => std.sys.IoChild.abort(move child) }
+}
+
+/// Number of children not yet reaped by `reap_exited` or `terminate_all`.
+pub fn LiveSpawner.active_count(s: LiveSpawner) -> u64 {
+    s.children.len()
+}

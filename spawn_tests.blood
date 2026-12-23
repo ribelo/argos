@@ -1,0 +1,226 @@
+namespace argos
+
+priv const TEST_CHROME: str = "/nix/store/abc123-google-chrome-140/bin/google-chrome-stable"
+
+priv fn test_isolation_flags(profile: str) -> Vec<str> {
+    [
+        "--user-data-dir=$profile",
+        "--ozone-platform=wayland",
+        "--password-store=basic",
+        "--disable-gpu",
+        "--no-first-run",
+        "--no-default-browser-check",
+    ]
+}
+
+priv fn test_sh(script: str) -> SpawnParams {
+    SpawnParams { argv: ["sh", "-c", script.clone()] }
+}
+
+/// Whether `pid` no longer exists; an unreaped zombie still exists.
+priv fn test_pid_gone(pid: i32) -> bool needs { std.sys.Process } {
+    try {
+        std.sys.Process.kill(pid.to_u64(), 0)?
+        false
+    } catch {
+        std.os.Errno { code } => code == std.os.ESRCH
+    }
+}
+
+/// Polls `path` for up to five seconds until it holds a complete line.
+priv fn test_wait_line(path: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0..500 {
+        let text = std.sys.Fs.read_text(path) catch { _ => "" }
+        if text.ends_with("\n") {
+            return text
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    ""
+}
+
+test "browser argv gains every isolation switch behind dbus-run-session" {
+    let (argv, profile) = build_isolated_argv([TEST_CHROME, "https://example.com"], true, "/s/browser-0", true)?
+    let want: Vec<str> = ["dbus-run-session", "--", TEST_CHROME]
+    for flag in test_isolation_flags("/s/browser-0") {
+        want.push(flag.clone())
+    }
+    want.push("https://example.com")
+    assert argv == want
+    assert profile == .Some("/s/browser-0")
+}
+
+test "caller-supplied isolation switches are neither duplicated nor able to escape the session" {
+    let (argv, profile) = build_isolated_argv(
+        [
+            TEST_CHROME,
+            "--disable-gpu",
+            "--user-data-dir=/home/me/.config/google-chrome",
+            "-password-store=gnome",
+            "--disable-gpu-sandbox",
+            "--app=https://a.test/?x=1",
+            "--",
+            "--disable-gpu",
+        ],
+        true,
+        "/s/browser-1",
+        false,
+    )?
+    let want: Vec<str> = [TEST_CHROME]
+    for flag in test_isolation_flags("/s/browser-1") {
+        want.push(flag.clone())
+    }
+    want.push("--disable-gpu-sandbox")
+    want.push("--app=https://a.test/?x=1")
+    want.push("--")
+    want.push("--disable-gpu")
+    assert argv == want
+    assert profile == .Some("/s/browser-1")
+}
+
+test "non-browsers and opted-out browsers pass through untouched" {
+    let (foot, foot_profile) = build_isolated_argv(["foot", "--title=x", "sh"], true, "/s/browser-0", false)?
+    let want_foot: Vec<str> = ["foot", "--title=x", "sh"]
+    assert foot == want_foot
+    assert foot_profile == .None
+
+    let (wrapped, wrapped_profile) = build_isolated_argv(["foot"], true, "/s/browser-0", true)?
+    let want_wrapped: Vec<str> = ["dbus-run-session", "--", "foot"]
+    assert wrapped == want_wrapped
+    assert wrapped_profile == .None
+
+    let (chrome, chrome_profile) = build_isolated_argv([TEST_CHROME, "--disable-gpu"], false, "/s/browser-0", false)?
+    let want_chrome: Vec<str> = [TEST_CHROME, "--disable-gpu"]
+    assert chrome == want_chrome
+    assert chrome_profile == .None
+}
+
+test "argv without a program is rejected" {
+    let empty: Vec<str> = []
+    assert (try build_isolated_argv(empty.view_of(), true, "/s/p", true)) is .Err(.InvalidParams { .. })
+    assert (try build_isolated_argv(["", "x"], true, "/s/p", true)) is .Err(.InvalidParams { .. })
+}
+
+test "session environment points toolkits at the session's Wayland socket" {
+    let paths = SessionPaths.resolve("alpha", "/run/user/1000/argos")?
+    let want: Vec<(str, str)> = [
+        ("WAYLAND_DISPLAY", "wayland-0"),
+        ("XDG_RUNTIME_DIR", "/run/user/1000/argos/alpha"),
+        ("GDK_BACKEND", "wayland"),
+        ("QT_QPA_PLATFORM", "wayland"),
+        ("SDL_VIDEODRIVER", "wayland"),
+        ("NIXOS_OZONE_WL", "1"),
+        ("MOZ_ENABLE_WAYLAND", "1"),
+    ]
+    assert build_session_env(paths) == want
+}
+
+test "child environment drops host desktop variables and keeps the rest" {
+    let paths = SessionPaths.resolve("alpha", "/r")?
+    let host: Vec<(str, str)> = [
+        ("PATH", "/bin"),
+        ("DISPLAY", ":0"),
+        ("WAYLAND_DISPLAY", "wayland-1"),
+        ("WAYLAND_SOCKET", "7"),
+        ("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus"),
+        ("ELECTRON_RUN_AS_NODE", "1"),
+        ("XDG_RUNTIME_DIR", "/run/user/1000"),
+        ("LANG", "C"),
+    ]
+    let want: Vec<str> = [
+        "PATH=/bin",
+        "LANG=C",
+        "WAYLAND_DISPLAY=wayland-0",
+        "XDG_RUNTIME_DIR=/r/alpha",
+        "GDK_BACKEND=wayland",
+        "QT_QPA_PLATFORM=wayland",
+        "SDL_VIDEODRIVER=wayland",
+        "NIXOS_OZONE_WL=1",
+        "MOZ_ENABLE_WAYLAND=1",
+    ]
+    assert child_env(host.view_of(), paths) == want
+}
+
+test "spawned children see the session, their cwd, and die with their descendants" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("argos-spawn")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let paths = SessionPaths.resolve("live", root)?
+        let spawner = LiveSpawner.new(paths, false)
+        defer LiveSpawner.close(move spawner)
+
+        let env_app = test_sh("echo \"$$WAYLAND_DISPLAY $$XDG_RUNTIME_DIR $$(pwd -P)\" > env.txt")
+        env_app.cwd = .Some(root.clone())
+        let done = spawner.spawn_app(env_app)?
+        assert test_wait_line(std.path.join(root, "env.txt")) == "wayland-0 $root/live $root\n"
+        for _ in 0..500 {
+            spawner.reap_exited()
+            if spawner.active_count() == 0 {
+                break
+            }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        assert spawner.active_count() == 0
+        assert test_pid_gone(done.pid)
+
+        let tree = test_sh("sleep 30 & echo $$! > grandchild.txt; wait")
+        tree.cwd = .Some(root.clone())
+        spawner.spawn_app(tree)?
+        spawner.spawn_app(test_sh("sleep 30"))?
+        assert spawner.active_count() == 2
+        let grandchild = std.num.parse_i64(test_wait_line(std.path.join(root, "grandchild.txt")).trim())?.to_i32()
+        assert !test_pid_gone(grandchild)
+        spawner.terminate_all()
+        assert spawner.active_count() == 0
+        // The grandchild is reaped by init, not by us, so allow it a moment.
+        for _ in 0..500 {
+            if test_pid_gone(grandchild) {
+                break
+            }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        assert test_pid_gone(grandchild)
+    }
+}
+
+test "browser spawns get distinct profiles and a missing program is not tracked" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("argos-spawn")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let paths = SessionPaths.resolve("live", tmp.path())?
+        let spawner = LiveSpawner.new(paths, false)
+        defer LiveSpawner.close(move spawner)
+
+        // The missing program fails after its profile exists, so no real browser is needed.
+        let missing = SpawnParams { argv: ["/nonexistent/chromium"] }
+        for n in 0..2 {
+            assert (try spawner.spawn_app(missing)) is .Err(.SpawnFailed { .. })
+            assert std.sys.Fs.exists(std.path.join(paths.profiles_dir, "browser-$n"))?
+        }
+        assert spawner.active_count() == 0
+    }
+}
+
+test "terminate_all kills and reaps a running child" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("argos-spawn")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let paths = SessionPaths.resolve("live", tmp.path())?
+        let spawner = LiveSpawner.new(paths, false)
+        defer LiveSpawner.close(move spawner)
+
+        let got = spawner.spawn_app(test_sh("sleep 30"))?
+        assert got.pid > 0
+        assert got.profile_dir == .None
+        assert spawner.active_count() == 1
+        assert !test_pid_gone(got.pid)
+
+        spawner.reap_exited()
+        assert spawner.active_count() == 1
+
+        spawner.terminate_all()
+        assert spawner.active_count() == 0
+        assert test_pid_gone(got.pid)
+    }
+}

@@ -1,0 +1,316 @@
+namespace argos
+
+priv fn parse_words(line: str) -> CliCommand fails { ArgosError } {
+    parse_cli_args(line.split(" "))?
+}
+
+/// The `InvalidParams` detail that parsing `args` fails with, or `""` when it does not.
+priv fn parse_error(args: [str]) -> str {
+    match (try parse_cli_args(args)) {
+        .Err(.InvalidParams { detail }) => detail.clone()
+        _ => ""
+    }
+}
+
+priv fn request_of(cmd: CliCommand) -> (str, str) fails { ArgosError } {
+    build_cli_rpc_request(cmd)? ?? ("", "")
+}
+
+test "session commands parse with default and explicit addressing" {
+    assert parse_words("start")? == .Start { session: "default", runtime_dir: .None }
+    assert parse_words("start --session s1 --runtime-dir /run/x")?
+        == .Start { session: "s1", runtime_dir: .Some("/run/x") }
+    assert parse_words("stop")? == .Stop { session: "default", socket: .None }
+    assert parse_words("--session s1 session-info")? == .SessionInfo { session: "s1", socket: .None }
+    assert parse_words("--socket=/a=b.sock windows --session s1")?
+        == .Windows { session: "s1", socket: .Some("/a=b.sock") }
+    assert parse_words("export-script /tmp/events.jsonl")? == .ExportScript { journal_path: "/tmp/events.jsonl" }
+}
+
+test "window commands parse with protocol defaults and overrides" {
+    assert parse_words("shot 7")?
+        == .Shot { session: "default", socket: .None, win_id: 7, out_path: .None, format: "png" }
+    assert parse_words("shot --format webp 7 --out /a.webp")?
+        == .Shot { session: "default", socket: .None, win_id: 7, out_path: .Some("/a.webp"), format: "webp" }
+    assert parse_cli_args(["type", "7", "Zażółć gęślą jaźń"])?
+        == .Type { session: "default", socket: .None, win_id: 7, text: "Zażółć gęślą jaźń" }
+    assert parse_cli_args(["type", "7", "--", "--mods"])?
+        == .Type { session: "default", socket: .None, win_id: 7, text: "--mods" }
+    assert parse_words("key 7 Return")?
+        == .Key { session: "default", socket: .None, win_id: 7, key: "Return", mods: [], action: "tap" }
+    assert parse_words("key 7 t --mods Ctrl,Shift --action down")?
+        == .Key { session: "default", socket: .None, win_id: 7, key: "t", mods: ["Ctrl", "Shift"], action: "down" }
+    assert parse_words("click 7 -12.5 -.5")?
+        == .Click { session: "default", socket: .None, win_id: 7, x: -12.5, y: -0.5, button: "left" }
+    assert parse_words("click 7 1 2 --button right")?
+        == .Click { session: "default", socket: .None, win_id: 7, x: 1.0, y: 2.0, button: "right" }
+    assert parse_words("scroll 7 10 20 -3 -120.5")?
+        == .Scroll { session: "default", socket: .None, win_id: 7, x: 10.0, y: 20.0, dx: -3.0, dy: -120.5 }
+}
+
+test "wait commands parse with protocol defaults and overrides" {
+    assert parse_words("wait-damage 7")?
+        == .WaitDamage { session: "default", socket: .None, win_id: 7, since_seq: 0, timeout_ms: 5000 }
+    assert parse_words("wait-damage 7 --since-seq 41 --timeout-ms 9")?
+        == .WaitDamage { session: "default", socket: .None, win_id: 7, since_seq: 41, timeout_ms: 9 }
+    assert parse_words("wait-idle 7")?
+        == .WaitIdle { session: "default", socket: .None, win_id: 7, quiet_ms: 250, timeout_ms: 5000 }
+    assert parse_words("wait-idle 7 --quiet-ms 80 --timeout-ms 900")?
+        == .WaitIdle { session: "default", socket: .None, win_id: 7, quiet_ms: 80, timeout_ms: 900 }
+    assert parse_words("wait-window")?
+        == .WaitWindow { session: "default", socket: .None, app_id: .None, title: .None, timeout_ms: 10000 }
+    assert parse_words("wait-window --app-id foot --title Żółw --timeout-ms 1")?
+        == .WaitWindow { session: "default", socket: .None, app_id: .Some("foot"), title: .Some("Żółw"), timeout_ms: 1 }
+}
+
+test "clipboard and spawn commands parse" {
+    assert parse_words("clipboard-get")?
+        == .ClipboardGet { session: "default", socket: .None, mime: "text/plain;charset=utf-8" }
+    assert parse_words("clipboard-get --mime text/html")?
+        == .ClipboardGet { session: "default", socket: .None, mime: "text/html" }
+    assert parse_words("clipboard-set źdźbło")?
+        == .ClipboardSet { session: "default", socket: .None, mime: "text/plain;charset=utf-8", text: "źdźbło" }
+    assert parse_words("clipboard-set <b> --mime text/html")?
+        == .ClipboardSet { session: "default", socket: .None, mime: "text/html", text: "<b>" }
+    assert parse_words("spawn --no-isolate -- google-chrome-stable https://example.com")?
+        == .Spawn {
+            session: "default",
+            socket: .None,
+            isolate_browser: false,
+            argv: ["google-chrome-stable", "https://example.com"],
+        }
+    // The program's own options reach it untouched, also those argos knows and a second --.
+    let passthrough = CliCommand.Spawn {
+        session: "s1",
+        socket: .None,
+        isolate_browser: true,
+        argv: ["foot", "--title", "x", "--session", "y", "--", "sh"],
+    }
+    assert parse_words("spawn --session s1 foot --title x --session y -- sh")? == passthrough
+    assert parse_words("--session s1 spawn -- foot --title x --session y -- sh")? == passthrough
+}
+
+test "invalid arguments fail with a message that names them" {
+    let cases: [(str, str); 30] = [
+        ("--session s1", "missing command"),
+        ("frobnicate", "unknown command 'frobnicate'"),
+        ("windows --verbose", "unknown option '--verbose'"),
+        ("windows -v", "unknown option '-v'"),
+        ("windows extra", "unexpected operand 'extra'"),
+        ("windows --session", "option '--session' needs a value"),
+        ("windows --session --socket /a", "option '--session' needs a value"),
+        ("windows --session=", "option '--session' has an empty value"),
+        ("--session a windows --session b", "option '--session' is given twice"),
+        ("windows --mime text/html", "option '--mime' does not apply to 'windows'"),
+        ("start --socket /a", "option '--socket' does not apply to 'start'"),
+        ("export-script --session a j", "option '--session' does not apply to 'export-script'"),
+        ("export-script", "'export-script' needs JOURNAL"),
+        ("shot", "'shot' needs WIN_ID"),
+        ("shot -1", "WIN_ID must be an unsigned integer, got '-1'"),
+        ("shot 18446744073709551616", "WIN_ID must be an unsigned integer"),
+        ("shot 1 --format gif", "--format does not accept 'gif'"),
+        ("type 1", "'type' needs TEXT"),
+        ("key 1", "'key' needs KEY"),
+        ("key 1 a --mods Ctrl,,Alt", "--mods has an empty name in 'Ctrl,,Alt'"),
+        ("key 1 a --action hold", "--action does not accept 'hold'"),
+        ("click 1 2", "'click' needs Y"),
+        ("click 1 left 2", "X must be a number, got 'left'"),
+        ("click 1 nan 2", "X must be finite"),
+        ("click 1 2 3 --button side", "--button does not accept 'side'"),
+        ("scroll 1 2 3 4", "'scroll' needs DY"),
+        ("wait-idle 1 --quiet-ms soon", "--quiet-ms must be an unsigned integer, got 'soon'"),
+        ("clipboard-set", "'clipboard-set' needs TEXT"),
+        ("spawn --no-isolate", "'spawn' needs PROGRAM"),
+        ("spawn --no-isolate=1 foot", "unknown option '--no-isolate=1'"),
+    ]
+    let wrong: Vec<str> = []
+    for (line, expected) in cases {
+        let detail = parse_error(line.split(" "))
+        if !detail.starts_with(expected) {
+            wrong.push("$line => $detail")
+        }
+    }
+    assert wrong == []
+    assert parse_error([]) == "missing command"
+    assert parse_error(["key", "1", ""]) == "KEY is empty"
+}
+
+test "usage lists every command once" {
+    let usage = cli_usage()
+    let wrong: Vec<str> = []
+    for name in [
+        "start", "stop", "session-info", "windows", "shot", "type", "key", "click", "scroll", "wait-damage",
+        "wait-idle", "wait-window", "clipboard-get", "clipboard-set", "spawn", "export-script",
+    ] {
+        let count: u64 = 0
+        for line in usage.lines() {
+            if line == "  $name" || line.starts_with("  $name ") {
+                count += 1
+            }
+        }
+        if count != 1 {
+            wrong.push(name.clone())
+        }
+    }
+    assert wrong == []
+}
+
+test "daemon commands map to requests that decode as protocol params" {
+    assert build_cli_rpc_request(parse_words("start")?)? is .None
+    assert build_cli_rpc_request(parse_words("export-script j")?)? is .None
+    assert request_of(parse_words("stop")?)? == ("shutdown", "{}")
+    assert request_of(parse_words("session-info")?)? == ("session_info", "{}")
+    assert request_of(parse_words("windows")?)? == ("windows", "{}")
+
+    let (shot, shot_params) = request_of(parse_words("shot 7 --out /a.webp --format webp")?)?
+    assert shot == "shot"
+    assert std.json.decode<ShotParams>(shot_params)?
+        == ShotParams { win_id: 7, format: "webp", out_path: .Some("/a.webp") }
+
+    let text = "Zażółć \"gęślą\"\njaźń"
+    let (typed, typed_params) = request_of(parse_cli_args(["type", "7", text.clone()])?)?
+    assert typed == "type"
+    assert !typed_params.contains("\n")
+    assert std.json.decode<TypeParams>(typed_params)? == TypeParams { win_id: 7, text }
+
+    let (key, key_params) = request_of(parse_words("key 7 t --mods Ctrl,Shift --action up")?)?
+    assert key == "key"
+    assert std.json.decode<KeyParams>(key_params)?
+        == KeyParams { win_id: 7, key: "t", mods: ["Ctrl", "Shift"], action: "up" }
+
+    let (click, click_params) = request_of(parse_words("click 7 -1.5 2 --button middle")?)?
+    assert click == "pointer"
+    assert std.json.decode<PointerParams>(click_params)?
+        == PointerParams { win_id: 7, kind: "click", x: -1.5, y: 2.0, button: "middle" }
+
+    let (scroll, scroll_params) = request_of(parse_words("scroll 7 1 2 -3 -120.5")?)?
+    assert scroll == "pointer"
+    assert std.json.decode<PointerParams>(scroll_params)?
+        == PointerParams { win_id: 7, kind: "scroll", x: 1.0, y: 2.0, dx: -3.0, dy: -120.5 }
+}
+
+test "wait, clipboard and spawn commands map to requests that decode as protocol params" {
+    let (damage, damage_params) = request_of(parse_words("wait-damage 7 --since-seq 4 --timeout-ms 5")?)?
+    assert damage == "wait_damage"
+    assert std.json.decode<WaitDamageParams>(damage_params)?
+        == WaitDamageParams { win_id: 7, since_seq: 4, timeout_ms: 5 }
+
+    let (idle, idle_params) = request_of(parse_words("wait-idle 7 --quiet-ms 4 --timeout-ms 5")?)?
+    assert idle == "wait_idle"
+    assert std.json.decode<WaitIdleParams>(idle_params)? == WaitIdleParams { win_id: 7, quiet_ms: 4, timeout_ms: 5 }
+
+    let (window, window_params) = request_of(parse_words("wait-window --title Żółw")?)?
+    assert window == "wait_window"
+    assert std.json.decode<WaitWindowParams>(window_params)? == WaitWindowParams { title: .Some("Żółw") }
+
+    let (get, get_params) = request_of(parse_words("clipboard-get --mime text/html")?)?
+    assert get == "clipboard_get"
+    assert std.json.decode<ClipboardGetParams>(get_params)? == ClipboardGetParams { mime: "text/html" }
+
+    let (set, set_params) = request_of(parse_words("clipboard-set źdźbło --mime text/html")?)?
+    assert set == "clipboard_set"
+    assert std.json.decode<ClipboardSetParams>(set_params)? == ClipboardSetParams { mime: "text/html", text: "źdźbło" }
+
+    let (spawn, spawn_params) = request_of(parse_words("spawn --no-isolate -- foot -e sh")?)?
+    assert spawn == "spawn"
+    assert std.json.decode<SpawnParams>(spawn_params)?
+        == SpawnParams { argv: ["foot", "-e", "sh"], isolate_browser: false }
+}
+
+test "requests JSON-RPC cannot carry are refused" {
+    let zero = 0.0
+    let click = CliCommand.Click { session: "s", socket: .None, win_id: 1, x: 1.0 / zero, y: 0.0, button: "left" }
+    assert (try build_cli_rpc_request(click)) is .Err(.InvalidParams { .. })
+    let spawn = CliCommand.Spawn { session: "s", socket: .None, isolate_browser: true, argv: [] }
+    assert (try build_cli_rpc_request(spawn)) is .Err(.InvalidParams { .. })
+}
+
+/// Resolves `session` in an environment holding only `vars`; `""` when it fails.
+priv fn resolve_with(vars: [(str, str)], session: str, socket: Option<str>) -> str fails { std.Malformed } {
+    let env = std.sys.EnvMap.empty()
+    for (key, value) in vars {
+        env = (move env).set(key, value)?
+    }
+    provide { std.sys.Env.Fixed(move env) } {
+        (try resolve_rpc_socket(session, socket)).ok() ?? ""
+    }
+}
+
+test "the control socket resolves from the override, then XDG_RUNTIME_DIR, then TMPDIR" {
+    let both: [(str, str); 2] = [("XDG_RUNTIME_DIR", "/run/user/1000"), ("TMPDIR", "/t")]
+    assert resolve_with(both, "s1", .Some("/x.sock"))? == "/x.sock"
+    assert resolve_with(both, "s1", .None)? == "/run/user/1000/argos/s1/rpc.sock"
+    assert resolve_with([("XDG_RUNTIME_DIR", ""), ("TMPDIR", "/t")], "s1", .None)? == "/t/argos/s1/rpc.sock"
+    assert resolve_with([], "s1", .None)? == ""
+    assert resolve_with(both, "../s1", .None)? == ""
+}
+
+/// Accepts one connection, reads one request line and answers with `chunks`; returns the request.
+priv fn serve_line(listener: std.os.Fd, chunks: [str]) -> str
+    needs { std.sys.Unix, std.sys.Net }
+    fails { std.sys.IoError }
+{
+    let peer = std.sys.Unix.accept(listener)?
+    defer std.sys.Net.close_quiet(move peer)
+    let got = std.bytes.Bytes.new()
+    while !(got.to_str() ?? "").ends_with("\n") {
+        if std.sys.Net.recv(peer, mut got)? == 0 {
+            break
+        }
+    }
+    for chunk in chunks {
+        std.sys.Net.send(peer, chunk)?
+    }
+    (got.to_str() ?? "")
+}
+
+/// Runs `send_rpc_line` against a live socket answering `chunks`: the request received, then the reply.
+priv fn round_trip(request: str, chunks: [str]) -> (str, Result<str, ArgosError>)
+    needs { std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Fs, std.tasks.Tasks }
+    fails { std.sys.IoError }
+{
+    let dir = std.r#test.TempDir.with_prefix("cli")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let path = dir.join("rpc.sock")?
+    let listener = std.sys.Unix.listen(path, 1)?
+    defer std.sys.Net.close_quiet(move listener)
+    scope {
+        let server = fork { serve_line(listener, chunks)? }
+        let reply = try send_rpc_line(path, request)
+        let received = server.join()?
+        (received, reply)
+    }
+}
+
+@timeout(ms: 10000)
+test "send_rpc_line exchanges one line over a live Unix socket" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (method, params) = request_of(parse_cli_args(["type", "7", "cześć\nświat"])?)?
+        let request = jsonrpc.encode_request(jsonrpc.Request.with_params_raw(.Int { value: 1 }, method, params)?)?
+        let answer = r#"{"jsonrpc":"2.0","id":1,"result":null}"#
+
+        let (received, reply) = round_trip(request, [answer[0..9].clone(), answer[9..answer.len()].clone(), "\nleftover"])?
+        assert received == "$request\n"
+        assert reply == .Ok(answer.clone())
+
+        let big = "x".repeat(300000)
+        let (_, big_reply) = round_trip(request, [big.clone(), "\n"])?
+        assert big_reply == .Ok(big)
+
+        let (_, unterminated) = round_trip(request, [answer.clone()])?
+        assert unterminated == .Ok(answer)
+
+        let (_, silent) = round_trip(request, [])?
+        assert silent is .Err(.BackendError { .. })
+        let (_, blank) = round_trip(request, ["\n"])?
+        assert blank is .Err(.BackendError { .. })
+    }
+}
+
+test "send_rpc_line reports an unreachable daemon and a multi-line request" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live } {
+        assert (try send_rpc_line("/nonexistent/rpc.sock", "{}"))
+            == .Err(.BackendError { detail: "argos socket '/nonexistent/rpc.sock': No such file or directory" })
+        assert (try send_rpc_line("/nonexistent/rpc.sock", "{\n}")) is .Err(.InvalidParams { .. })
+    }
+}

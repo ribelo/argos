@@ -1,0 +1,421 @@
+/// Command line of argos: subcommand parsing, RPC request mapping and the newline-delimited
+/// JSON-RPC client over the session's Unix socket.
+namespace argos
+
+/// Arguments split into operands (the subcommand first) and options by name.
+priv struct CliScan {
+    operands: Vec<str>
+    options: Map<str, str>
+}
+
+/// Returns the usage text: one line for each subcommand.
+pub fn cli_usage() -> str {
+    """
+    usage: argos [--session NAME] [--socket PATH] COMMAND
+
+      start [--runtime-dir DIR]
+      stop
+      session-info
+      windows
+      shot WIN_ID [--out PATH] [--format png|webp]
+      type WIN_ID TEXT
+      key WIN_ID KEY [--mods MOD,MOD] [--action tap|down|up]
+      click WIN_ID X Y [--button left|right|middle]
+      scroll WIN_ID X Y DX DY
+      wait-damage WIN_ID [--since-seq SEQ] [--timeout-ms MS]
+      wait-idle WIN_ID [--quiet-ms MS] [--timeout-ms MS]
+      wait-window [--app-id TEXT] [--title TEXT] [--timeout-ms MS]
+      clipboard-get [--mime TYPE]
+      clipboard-set TEXT [--mime TYPE]
+      spawn [--no-isolate] [--] PROGRAM [ARG...]
+      export-script JOURNAL
+
+    Options may stand before or after COMMAND. After -- everything is an operand.
+    """
+}
+
+/// Parses `args`, the arguments after the program name.
+///
+/// Every unknown, repeated, inapplicable or malformed argument fails `InvalidParams`. The first operand of
+/// `spawn` ends option parsing, so the program's own options need no `--`.
+pub fn parse_cli_args(args: [str]) -> CliCommand fails { ArgosError } {
+    let scan = scan_args(args)?
+    if scan.operands.is_empty() {
+        fail .InvalidParams { detail: "missing command" }
+    }
+    let name = scan.operands[0].clone()
+    let command = parse_command(mut scan, name)?
+    for option in scan.options.keys_view() {
+        fail .InvalidParams { detail: "option '$option' does not apply to '$name'" }
+    }
+    command
+}
+
+priv fn parse_command(mut scan: CliScan, name: str) -> CliCommand fails { ArgosError } {
+    if name == "export-script" {
+        check_operands(scan, ["JOURNAL"])?
+        return .ExportScript { journal_path: nonempty(scan, 1, "JOURNAL")? }
+    }
+    let session = scan.options.remove("--session") ?? "default"
+    if name == "start" {
+        check_operands(scan, [])?
+        return .Start { session, runtime_dir: scan.options.remove("--runtime-dir") }
+    }
+    let socket = scan.options.remove("--socket")
+    match name {
+        "stop" => {
+            check_operands(scan, [])?
+            .Stop { session, socket }
+        }
+        "session-info" => {
+            check_operands(scan, [])?
+            .SessionInfo { session, socket }
+        }
+        "windows" => {
+            check_operands(scan, [])?
+            .Windows { session, socket }
+        }
+        "shot" => {
+            check_operands(scan, ["WIN_ID"])?
+            let base = ShotParams { win_id: parse_count("WIN_ID", scan.operands[1])? }
+            let format = take_choice(mut scan, "--format", base.format, ["png", "webp"])?
+            .Shot { session, socket, win_id: base.win_id, out_path: scan.options.remove("--out"), format }
+        }
+        "type" => {
+            check_operands(scan, ["WIN_ID", "TEXT"])?
+            let win_id = parse_count("WIN_ID", scan.operands[1])?
+            .Type { session, socket, win_id, text: scan.operands[2].clone() }
+        }
+        "key" => {
+            check_operands(scan, ["WIN_ID", "KEY"])?
+            let base = KeyParams { win_id: parse_count("WIN_ID", scan.operands[1])?, key: nonempty(scan, 2, "KEY")? }
+            let mods = match scan.options.remove("--mods") {
+                .Some(list) => parse_mods(list)?
+                .None => []
+            }
+            let action = take_choice(mut scan, "--action", base.action, ["tap", "down", "up"])?
+            .Key { session, socket, win_id: base.win_id, key: base.key.clone(), mods, action }
+        }
+        "click" => {
+            check_operands(scan, ["WIN_ID", "X", "Y"])?
+            let win_id = parse_count("WIN_ID", scan.operands[1])?
+            let x = parse_number("X", scan.operands[2])?
+            let y = parse_number("Y", scan.operands[3])?
+            let base = PointerParams { win_id, kind: "click", x, y }
+            let button = take_choice(mut scan, "--button", base.button, ["left", "right", "middle"])?
+            .Click { session, socket, win_id, x, y, button }
+        }
+        "scroll" => {
+            check_operands(scan, ["WIN_ID", "X", "Y", "DX", "DY"])?
+            .Scroll {
+                session,
+                socket,
+                win_id: parse_count("WIN_ID", scan.operands[1])?,
+                x: parse_number("X", scan.operands[2])?,
+                y: parse_number("Y", scan.operands[3])?,
+                dx: parse_number("DX", scan.operands[4])?,
+                dy: parse_number("DY", scan.operands[5])?,
+            }
+        }
+        "wait-damage" => {
+            check_operands(scan, ["WIN_ID"])?
+            let base = WaitDamageParams { win_id: parse_count("WIN_ID", scan.operands[1])? }
+            let since_seq = take_count(mut scan, "--since-seq", base.since_seq)?
+            let timeout_ms = take_count(mut scan, "--timeout-ms", base.timeout_ms)?
+            .WaitDamage { session, socket, win_id: base.win_id, since_seq, timeout_ms }
+        }
+        "wait-idle" => {
+            check_operands(scan, ["WIN_ID"])?
+            let base = WaitIdleParams { win_id: parse_count("WIN_ID", scan.operands[1])? }
+            let quiet_ms = take_count(mut scan, "--quiet-ms", base.quiet_ms)?
+            let timeout_ms = take_count(mut scan, "--timeout-ms", base.timeout_ms)?
+            .WaitIdle { session, socket, win_id: base.win_id, quiet_ms, timeout_ms }
+        }
+        "wait-window" => {
+            check_operands(scan, [])?
+            let base = WaitWindowParams {}
+            let timeout_ms = take_count(mut scan, "--timeout-ms", base.timeout_ms)?
+            let app_id = scan.options.remove("--app-id")
+            .WaitWindow { session, socket, app_id, title: scan.options.remove("--title"), timeout_ms }
+        }
+        "clipboard-get" => {
+            check_operands(scan, [])?
+            let base = ClipboardGetParams {}
+            .ClipboardGet { session, socket, mime: scan.options.remove("--mime") ?? base.mime.clone() }
+        }
+        "clipboard-set" => {
+            check_operands(scan, ["TEXT"])?
+            let base = ClipboardSetParams { text: scan.operands[1].clone() }
+            let mime = scan.options.remove("--mime") ?? base.mime.clone()
+            .ClipboardSet { session, socket, mime, text: base.text.clone() }
+        }
+        "spawn" => {
+            let isolate_browser = scan.options.remove("--no-isolate") is .None
+            let argv = scan.operands.slice(1, scan.operands.len())
+            check_argv(argv)?
+            .Spawn { session, socket, isolate_browser, argv }
+        }
+        _ => fail .InvalidParams { detail: "unknown command '$name'" }
+    }
+}
+
+priv fn scan_args(args: [str]) -> CliScan fails { ArgosError } {
+    let scan = CliScan { operands: [], options: Map.new() }
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if arg == "--" {
+            break
+        }
+        if !is_option(arg) {
+            scan.operands.push(arg.clone())
+            if scan.operands.len() == 2 && scan.operands[0] == "spawn" {
+                break
+            }
+            continue
+        }
+        let (name, inline_value) = split_option(arg)
+        if scan.options.contains(name) {
+            fail .InvalidParams { detail: "option '$name' is given twice" }
+        }
+        if name == "--no-isolate" && inline_value is .None {
+            scan.options.insert(name, "")
+            continue
+        }
+        if !takes_value(name) {
+            fail .InvalidParams { detail: "unknown option '$arg'; put -- before an operand that starts with '-'" }
+        }
+        let value = match inline_value {
+            .Some(v) => v.clone()
+            .None => {
+                if i == args.len() || args[i].starts_with("--") {
+                    fail .InvalidParams { detail: "option '$name' needs a value" }
+                }
+                i += 1
+                args[i - 1].clone()
+            }
+        }
+        if value.is_empty() {
+            fail .InvalidParams { detail: "option '$name' has an empty value" }
+        }
+        scan.options.insert(name, value)
+    }
+    for arg in args[i..args.len()] {
+        scan.operands.push(arg.clone())
+    }
+    scan
+}
+
+/// Whether `arg` is spelled as an option; `-` and negative numbers are operands.
+priv fn is_option(arg: str) -> bool {
+    if arg.len() < 2 || arg.byte(0) != '-' {
+        return false
+    }
+    let next = arg.byte(1)
+    !(next == '.' || (next >= '0' && next <= '9'))
+}
+
+/// Whether `name` is an option written `--name VALUE` or `--name=VALUE`.
+priv fn takes_value(name: str) -> bool {
+    match name {
+        "--session" | "--socket" | "--runtime-dir" | "--out" | "--format" | "--mods" | "--action" => true
+        "--button" | "--since-seq" | "--quiet-ms" | "--timeout-ms" | "--app-id" | "--title" | "--mime" => true
+        _ => false
+    }
+}
+
+priv fn split_option(arg: str) -> (str, Option<str>) {
+    match (try arg.find("=")) {
+        .Ok(at) => (arg[0..at].clone(), .Some(arg[at + 1..arg.len()].clone()))
+        .Err(_) => (arg.clone(), .None)
+    }
+}
+
+/// Requires exactly the operands `names` after the subcommand.
+priv fn check_operands(scan: CliScan, names: [str]) fails { ArgosError } {
+    let given = scan.operands.len() - 1
+    if given < names.len() {
+        fail .InvalidParams { detail: "'${scan.operands[0]}' needs ${names[given]}" }
+    }
+    if given > names.len() {
+        fail .InvalidParams { detail: "unexpected operand '${scan.operands[names.len() + 1]}'" }
+    }
+}
+
+priv fn nonempty(scan: CliScan, at: u64, name: str) -> str fails { ArgosError } {
+    if scan.operands[at].is_empty() {
+        fail .InvalidParams { detail: "$name is empty" }
+    }
+    scan.operands[at].clone()
+}
+
+priv fn parse_count(name: str, text: str) -> u64 fails { ArgosError } {
+    std.num.parse_u64(text) catch {
+        _ => fail .InvalidParams { detail: "$name must be an unsigned integer, got '$text'" }
+    }
+}
+
+priv fn parse_number(name: str, text: str) -> f64 fails { ArgosError } {
+    let value = std.num.parse_f64(text) catch {
+        _ => fail .InvalidParams { detail: "$name must be a number, got '$text'" }
+    }
+    check_finite(name, value)?
+    value
+}
+
+priv fn check_finite(name: str, value: f64) fails { ArgosError } {
+    if !value.is_finite() {
+        fail .InvalidParams { detail: "$name must be finite" }
+    }
+}
+
+priv fn check_argv(argv: Vec<str>) fails { ArgosError } {
+    if argv.is_empty() || argv[0].is_empty() {
+        fail .InvalidParams { detail: "'spawn' needs PROGRAM" }
+    }
+}
+
+priv fn parse_mods(list: str) -> Vec<str> fails { ArgosError } {
+    let mods = list.split(",")
+    if mods.contains("") {
+        fail .InvalidParams { detail: "--mods has an empty name in '$list'" }
+    }
+    mods
+}
+
+priv fn take_count(mut scan: CliScan, option: str, fallback: u64) -> u64 fails { ArgosError } {
+    match scan.options.remove(option) {
+        .Some(text) => parse_count(option, text)?
+        .None => fallback
+    }
+}
+
+priv fn take_choice(mut scan: CliScan, option: str, fallback: str, choices: [str]) -> str fails { ArgosError } {
+    let value = scan.options.remove(option) ?? fallback.clone()
+    for choice in choices {
+        if value == choice {
+            return value
+        }
+    }
+    fail .InvalidParams { detail: "$option does not accept '$value'" }
+}
+
+/// Returns the control socket of `session`: `socket_override` when given, else `argos/<session>/rpc.sock`
+/// under `$XDG_RUNTIME_DIR`, or under `$TMPDIR` when that is unset or empty.
+pub fn resolve_rpc_socket(session: str, socket_override: Option<str>) -> str needs { std.sys.Env } fails { ArgosError } {
+    if socket_override is .Some(path) {
+        return path.clone()
+    }
+    for name in ["XDG_RUNTIME_DIR", "TMPDIR"] {
+        if std.sys.Env.var(name) is .Some(root) {
+            if !root.is_empty() {
+                return SessionPaths.resolve(session, std.path.join(root, "argos"))?.rpc_socket
+            }
+        }
+    }
+    fail .InvalidParams { detail: "neither XDG_RUNTIME_DIR nor TMPDIR is set; pass --socket PATH" }
+}
+
+/// Maps `cmd` to its JSON-RPC method and params object, or `.None` when it runs without a daemon.
+/// Values JSON-RPC cannot carry (a non-finite coordinate, an empty `argv`) fail `InvalidParams`.
+pub fn build_cli_rpc_request(cmd: CliCommand) -> Option<(str, str)> fails { ArgosError } {
+    match cmd {
+        .Start { .. } | .ExportScript { .. } => .None
+        .Stop { .. } => .Some(("shutdown", "{}"))
+        .SessionInfo { .. } => .Some(("session_info", "{}"))
+        .Windows { .. } => .Some(("windows", "{}"))
+        .Shot { win_id, out_path, format, .. } => {
+            let params = ShotParams { win_id, format: format.clone(), out_path: out_path.clone() }
+            .Some(("shot", std.json.encode(params)))
+        }
+        .Type { win_id, text, .. } => .Some(("type", std.json.encode(TypeParams { win_id, text: text.clone() })))
+        .Key { win_id, key, mods, action, .. } => {
+            let params = KeyParams { win_id, key: key.clone(), mods: mods.clone(), action: action.clone() }
+            .Some(("key", std.json.encode(params)))
+        }
+        .Click { win_id, x, y, button, .. } => {
+            encode_pointer(PointerParams { win_id, kind: "click", x, y, button: button.clone() })?
+        }
+        .Scroll { win_id, x, y, dx, dy, .. } => {
+            encode_pointer(PointerParams { win_id, kind: "scroll", x, y, dx, dy })?
+        }
+        .WaitDamage { win_id, since_seq, timeout_ms, .. } => {
+            .Some(("wait_damage", std.json.encode(WaitDamageParams { win_id, since_seq, timeout_ms })))
+        }
+        .WaitIdle { win_id, quiet_ms, timeout_ms, .. } => {
+            .Some(("wait_idle", std.json.encode(WaitIdleParams { win_id, quiet_ms, timeout_ms })))
+        }
+        .WaitWindow { app_id, title, timeout_ms, .. } => {
+            let params = WaitWindowParams { app_id: app_id.clone(), title: title.clone(), timeout_ms }
+            .Some(("wait_window", std.json.encode(params)))
+        }
+        .ClipboardGet { mime, .. } => {
+            .Some(("clipboard_get", std.json.encode(ClipboardGetParams { mime: mime.clone() })))
+        }
+        .ClipboardSet { mime, text, .. } => {
+            let params = ClipboardSetParams { mime: mime.clone(), text: text.clone() }
+            .Some(("clipboard_set", std.json.encode(params)))
+        }
+        .Spawn { isolate_browser, argv, .. } => {
+            check_argv(argv)?
+            .Some(("spawn", std.json.encode(SpawnParams { argv: argv.clone(), isolate_browser })))
+        }
+    }
+}
+
+priv fn encode_pointer(params: PointerParams) -> Option<(str, str)> fails { ArgosError } {
+    check_finite("X", params.x)?
+    check_finite("Y", params.y)?
+    check_finite("DX", params.dx)?
+    check_finite("DY", params.dy)?
+    .Some(("pointer", std.json.encode(params)))
+}
+
+/// Sends `request_line` to the daemon at `socket_path` and returns its reply line without the newline.
+///
+/// Waits as long as the daemon keeps the connection open: wait commands carry their own timeout. An
+/// empty reply, or a connection closed before any reply byte, fails `BackendError`.
+pub fn send_rpc_line(socket_path: str, request_line: str) -> str
+    needs { std.sys.Unix, std.sys.Net }
+    fails { ArgosError }
+{
+    if request_line.contains("\n") {
+        fail .InvalidParams { detail: "request spans more than one line" }
+    }
+    let reply = try {
+        exchange_line(socket_path, "$request_line\n")?
+    } catch {
+        std.sys.IoError { kind, .. } => fail .BackendError {
+            detail: "argos socket '$socket_path': ${kind.message()}",
+        }
+    }
+    if reply.is_empty() {
+        fail .BackendError { detail: "argos socket '$socket_path' gave no reply" }
+    }
+    reply.to_str() catch {
+        _ => fail .BackendError { detail: "reply from '$socket_path' is not UTF-8" }
+    }
+}
+
+priv fn exchange_line(socket_path: str, framed: str) -> std.bytes.Bytes
+    needs { std.sys.Unix, std.sys.Net }
+    fails { std.sys.IoError }
+{
+    let fd = std.sys.Unix.connect(socket_path)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, framed)?
+    let reply = std.bytes.Bytes.new()
+    loop (scanned: u64 = 0) {
+        if std.sys.Net.recv(fd, mut reply)? == 0 {
+            return reply
+        }
+        for i in scanned..reply.len() {
+            if reply.view_of()[i] == '\n' {
+                reply.truncate(i)
+                return reply
+            }
+        }
+        continue(reply.len())
+    }
+}
