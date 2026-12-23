@@ -53,7 +53,9 @@ pub fn main() -> u8
                 })?
             })
         }
-        .AttachAll { runtime_dir, sessions, fps, width, height, display, follow_handoff, camera_track_path } => provide { bwl.ScmSys } {
+        .AttachAll { runtime_dir, sessions, fps, width, height, display, follow_handoff, camera_track_path } => provide {
+            bwl.ScmSys, std.tasks.PoolTasks
+        } {
             finish(try {
                 run_attach_multi(MultiSessionAttachConfig {
                     sessions: discover_session_targets(runtime_root(runtime_dir)?, sessions)?,
@@ -66,17 +68,21 @@ pub fn main() -> u8
                 })?
             })
         }
-        .RecordCanvas { runtime_dir, sessions, storyboard_path, out_mp4, fps, width, height, duration_ms } => finish(try {
-            run_record_canvas(RecordCanvasConfig {
-                sessions: discover_session_targets(runtime_root(runtime_dir)?, sessions)?,
-                storyboard_path: absolute_option(storyboard_path),
-                out_mp4: absolute_path(out_mp4),
-                fps,
-                width,
-                height,
-                duration_ms,
-            })?
-        })
+        .RecordCanvas { runtime_dir, sessions, storyboard_path, out_mp4, fps, width, height, duration_ms } => provide {
+            std.tasks.PoolTasks
+        } {
+            finish(try {
+                run_record_canvas(RecordCanvasConfig {
+                    sessions: discover_session_targets(runtime_root(runtime_dir)?, sessions)?,
+                    storyboard_path: absolute_option(storyboard_path),
+                    out_mp4: absolute_path(out_mp4),
+                    fps,
+                    width,
+                    height,
+                    duration_ms,
+                })?
+            })
+        }
         .ExportScript { journal_path } => finish(try export_script(journal_path))
         _ => match (try send_command(command)) {
             .Ok(true) => 0

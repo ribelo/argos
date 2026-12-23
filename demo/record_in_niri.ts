@@ -1041,6 +1041,20 @@ async function finishRecording(recorder: Bun.Subprocess): Promise<void> {
   check(recorder.exitCode === 0, `wf-recorder failed with status ${recorder.exitCode ?? recorder.signalCode}`);
 }
 
+/** How evenly the frames of the film follow each other. */
+async function measureGaps(out: string) {
+  const packets = await capture(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts_time", "-of", "default=nw=1:nk=1", out]);
+  const times = packets.trim().split("\n").map(Number).sort((a, b) => a - b);
+  check(times.length > 1 && times.every(Number.isFinite), "the film has no frames");
+  const gaps = times.slice(1).map((time, i) => (time - times[i]) * 1000);
+  const round = (ms: number) => Math.round(ms * 100) / 100;
+  return {
+    avg_gap_ms: round(gaps.reduce((sum, gap) => sum + gap, 0) / gaps.length),
+    max_gap_ms: round(Math.max(...gaps)),
+    gt20ms: gaps.filter((gap) => gap > 20).length,
+  };
+}
+
 /** Checks the film and takes the stills. `lead` is how long it had run when the choreography on `clock` began. */
 async function inspectFilm(out: string, lead: number, clock: Clock) {
   const { streams: [video], format } = JSON.parse(await capture(["ffprobe", "-v", "error", "-select_streams", "v:0",
@@ -1054,7 +1068,7 @@ async function inspectFilm(out: string, lead: number, clock: Clock) {
     return still;
   }));
   const [frames, per] = video.avg_frame_rate.split("/").map(Number);
-  return { seconds, fps: Math.round((frames / per) * 10) / 10, width: video.width, height: video.height, pix_fmt: video.pix_fmt, stills };
+  return { seconds, fps: Math.round((frames / per) * 10) / 10, ...(await measureGaps(out)), width: video.width, height: video.height, pix_fmt: video.pix_fmt, stills };
 }
 
 async function main(options: Options, argos: string): Promise<void> {
@@ -1152,9 +1166,10 @@ async function main(options: Options, argos: string): Promise<void> {
     check(!intruded, "the picture is not the demo's alone");
 
     rmSync(options.out, { force: true });
-    // yuv420p, because most players refuse what x264 makes of a desktop's full chroma.
-    const film = Bun.spawn(["wf-recorder", "-y", "-o", output, "-f", options.out, "-c", "libx264", "-x", "yuv420p",
-      "-p", "preset=veryfast", "-p", "crf=18"], { stdin: "ignore", stdout: "ignore", stderr: "inherit" });
+    // 60 frames in every second, whether the screen changed or not. yuv420p, because most players refuse what x264
+    // makes of a desktop's full chroma.
+    const film = Bun.spawn(["wf-recorder", "-y", "-o", output, "-f", options.out, "-r", "60", "-D", "-c", "libx264", "-x", "yuv420p",
+      "-p", "preset=ultrafast", "-p", "tune=zerolatency", "-p", "crf=18"], { stdin: "ignore", stdout: "ignore", stderr: "inherit" });
     recorder = film;
     void film.exited.then(() => {
       if (!stopping && clock.now() < ACT.end) broken.reject(new Error("wf-recorder ended early"));

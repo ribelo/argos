@@ -49,7 +49,7 @@ test "a dimmed frame is grey, darker than its lights and still opaque" {
 test "a film of an impossible shape, or of nothing, is refused" {
     provide {
         std.sys.Poll.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
-        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Signals.Live
+        std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, std.sys.Signals.Live
     } {
         for (width, height, fps) in [(1919u32, 1080u32, 30u32), (1920, 0, 30), (1920, 1080, 0)] {
             let config = RecordCanvasConfig { sessions: [], out_mp4: "/nonexistent/a.mp4", width, height, fps }
@@ -98,6 +98,7 @@ priv fn empty_scene() -> MultiSessionScene {
     let ctrl = AttachController.new(1280, 800, .None, layout)
     MultiSessionScene {
         rows: Vec.new_linear(), row_gap: 64.0, ctrl, anim: CameraAnimator.new(ctrl.camera), layout, tiles: [], dirty: false, drawn: .None,
+        next_row: 0, paused: false,
     }
 }
 
@@ -157,6 +158,55 @@ test "the camera track plays when its file appears or changes, and its last came
         pilot.steer(mut m, 2600)
         assert m.ctrl.camera == track.sample(0)
     }
+}
+
+test "a film samples its camera exactly between the milliseconds of the track" {
+    let ends = [
+        CameraKeyframe { at_ms: 0, center_x: 0.0, center_y: 0.0, zoom: 1.0 },
+        CameraKeyframe { at_ms: 1000, center_x: 6000.0, center_y: -600.0, zoom: 1.0, ease: .Linear },
+    ]
+    let track = CameraTrack { keyframes: [ends[0], ends[1]] }
+    for i in 0..61 {
+        // Every step is as long as the others: 100 units a frame.
+        let camera = film_camera(track, i, 60)
+        assert std.f64.abs(camera.x - i.to_f64() * 100.0) < 0.001 && std.f64.abs(camera.y + i.to_f64() * 10.0) < 0.001
+    }
+    assert film_camera(track, 30, 30) == track.sample(1000) && film_camera(track, 90, 60) == track.sample(1500)
+}
+
+test "a picture drawn in bands is the picture drawn at once" {
+    provide { std.tasks.PoolTasks } {
+        let tiles: Vec<CanvasTileFrame> = []
+        for n in 0..4u64 {
+            let rgba: Vec<u8> = []
+            for i in 0..200 * 150u64 {
+                for byte in [(i * 7 + n * 40) % 256, i / 200 * 3 % 256, i % 251, if i % 9 == 0 { 90 } else { 255 }] {
+                    rgba.push(byte.to_u8())
+                }
+            }
+            let frame = CapturedFrame { width: 200, height: 150, damage_seq: 1, rgba }
+            let rect = CanvasRect { x: (n % 2).to_f64() * 224.0, y: (n / 2).to_f64() * 214.0, w: 200.0, h: 150.0 }
+            tiles.push(CanvasTileFrame { win_id: scene_id(n, 1), rect, human_control: n == 1, focused: n == 2, frame })
+        }
+        for (x, y, zoom) in [(212.0f64, 182.0f64, 0.43f64), (212.0, 182.0, 1.0), (100.3, 70.7, 1.37), (300.0, 200.0, 0.9), (0.0, 0.0, 2.5)] {
+            let cam = Camera { x, y, zoom }
+            for (w, h) in [(320u32, 201u32), (257, 64), (90, 30)] {
+                assert draw_bands(w, h, cam, tiles, CanvasTheme {}).rgba == render_canvas(w, h, cam, tiles, CanvasTheme {}).rgba
+            }
+        }
+    }
+}
+
+test "the stale windows of a session take turns" {
+    assert window_in_turn([], 3) is .None
+    let next: u64 = 0
+    let order: Vec<u64> = []
+    for _ in 0..5 {
+        let win_id = window_in_turn([2, 5, 9], next) ?? 0
+        order.push(win_id)
+        next = win_id + 1
+    }
+    assert order == [2, 5, 9, 2, 5]
 }
 
 /// Whether red, green and blue are equal in every pixel.
@@ -245,7 +295,7 @@ priv fn session_window(paths: SessionPaths) -> WindowInfo
 test "live: a session that ends turns grey while the other one stays live and can be taken over" {
     provide {
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
-        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live
+        std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live
     } {
         let dir = std.r#test.TempDir.with_prefix("argos-m")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -358,11 +408,145 @@ test "live: a session that ends turns grey while the other one stays live and ca
     }
 }
 
+/// Pumps `m` until the frames of all windows from row `first` on are newer than now.
+priv fn pump_until_news(mut m: MultiSessionScene, first: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net } {
+    let old = m.tiles.filter({ t => split_scene_id(t.win_id).0 >= first }).map({ t => (t.win_id, t.frame.damage_seq) })
+    let end = monotonic_ms() + 10_000
+    while m.tiles.any({ t => old.contains((t.win_id, t.frame.damage_seq)) }) {
+        assert monotonic_ms() < end
+        m.pump_nonblocking(.None, monotonic_ms())
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+/// Lets a process that was stopped go on after `ms`.
+priv fn continue_later(pid: u64, ms: u64) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }
+    std.sys.spawn_io(std.sys.argv_command(["sh", "-c", "sleep 0.$ms; kill -CONT $pid"]), options)?
+}
+
+@timeout(ms: 90000)
+test "live: a daemon that stalls holds up neither the camera nor the other session, and input keeps in step with its replies" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live
+    } {
+        let dir = std.r#test.TempDir.with_prefix("argos-p")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let program = std.path.join(dir.path(), "argos-bin")
+        build_argos(program, proof_path("argos-multi-stall-db", dir.path()))?
+        let (s1, s2) = (SessionPaths.resolve("s1", dir.path())?, SessionPaths.resolve("s2", dir.path())?)
+        let one = session_process(program, dir.path(), "s1", ["start"])?
+        defer std.sys.IoChild.abort(move one)
+        let two = session_process(program, dir.path(), "s2", ["start"])?
+        defer std.sys.IoChild.abort(move two)
+        start_counting_foot(s1)?
+        start_counting_foot(s2)?
+        let pid = one.pid().to_u64()
+        {
+            let m = MultiSessionScene.connect(discover_session_targets(dir.path(), [])?, 64.0, 1280, 800)?
+            defer MultiSessionScene.close(move m)
+            // The pump alone brings the windows, their frames and their news.
+            let end = monotonic_ms() + 10_000
+            while m.tiles.len() < 2 {
+                assert monotonic_ms() < end
+                m.pump_nonblocking(.None, monotonic_ms())
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+            pump_until_news(mut m, 0)
+
+            // Session 1 hangs for 150 ms and more, with a request on its way, while the camera glides.
+            m.refresh(.None)
+            std.sys.Process.kill(pid, std.os.SIGSTOP)?
+            m.anim.snap(m.ctrl.camera)
+            m.ctrl.camera = Camera { x: 640.0, y: 100.0, zoom: 2.0 }
+            m.anim.follow(m.ctrl)
+            let old = m.tiles.map({ t => (t.win_id, t.frame.damage_seq) })
+            let (longest_ns, frames) = (0u64, 0u64)
+            let start = std.sys.Clock.now()
+            while std.sys.Clock.now() - start < 200_000_000 {
+                let before = std.sys.Clock.now()
+                m.pump_nonblocking(.None, before / 1_000_000)
+                longest_ns = std.num.max(longest_ns, std.sys.Clock.now() - before)
+                let was = m.anim.current
+                assert m.anim.advance(16) != was && m.needs_drawing(m.anim.current)
+                m.draw(m.anim.current, CanvasTheme {})
+                frames += 1
+                let spent = std.sys.Clock.now() - before
+                std.sys.Clock.sleep(std.time.nanos(16_000_000u64.saturating_sub(spent)))
+            }
+            std.sys.Stdio.eprintln("stalled: $frames frames, longest pump ${longest_ns / 1_000} us")
+            assert frames >= 10 && longest_ns < 5_000_000
+            assert m.rows[0].poll is .WaitingWindows { .. } && m.rows[0].links.len() == 1
+            for tile in m.tiles {
+                // Session 1 has nothing new, session 2 does.
+                assert old.contains((tile.win_id, tile.frame.damage_seq)) == (split_scene_id(tile.win_id).0 == 0)
+            }
+
+            // Input for the stalled session waits for the reply under way, and gets its own.
+            for on_frame in [false, true] {
+                if on_frame {
+                    // It still tells of its new picture, but hangs before it hands that over.
+                    m.refresh(.None)
+                    std.sys.Clock.sleep(std.time.millis(150))
+                    m.pump_nonblocking(.None, monotonic_ms())
+                    std.sys.Clock.sleep(std.time.millis(50))
+                    std.sys.Process.kill(pid, std.os.SIGSTOP)?
+                    m.pump_nonblocking(.None, monotonic_ms())
+                    assert m.rows[0].poll is .WaitingFrame { .. }
+                }
+                let seq = m.tiles.filter({ t => t.win_id == scene_id(0, 1) })[0].frame.damage_seq
+                let waker = continue_later(pid, 150)?
+                defer std.sys.IoChild.abort(move waker)
+                let commands: Vec<AttachCommand> = [
+                    .SetHumanControl { win_id: .Some(scene_id(0, 1).raw), active: !on_frame },
+                    .ForwardPointerMove { win_id: scene_id(0, 1), local_x: 20.0, local_y: 20.0 },
+                ]
+                if on_frame { commands.truncate(1) }
+                let asked = monotonic_ms()
+                assert !m.run_commands(mut commands) && commands.is_empty()
+                assert monotonic_ms() - asked >= 100
+                assert m.rows[0].links.len() == 1 && m.rows[0].poll is .Idle
+                assert session_window(s1)?.human_control == !on_frame && !session_window(s2)?.human_control
+                if on_frame {
+                    // The frame under way was not lost.
+                    assert m.tiles.filter({ t => t.win_id == scene_id(0, 1) })[0].frame.damage_seq > seq
+                }
+                pump_until_news(mut m, 0)
+                assert m.rows[0].links.len() == 1 && m.rows[1].links.len() == 1
+            }
+
+            // A daemon that never answers is given up, though the pump never waits for it.
+            m.refresh(.None)
+            m.pump_nonblocking(.None, monotonic_ms() + SESSION_POLL_MS)
+            assert m.rows[0].poll is .WaitingWindows { .. }
+            m.refresh(.None)
+            std.sys.Process.kill(pid, std.os.SIGSTOP)?
+            m.pump_nonblocking(.None, monotonic_ms() + 2 * SESSION_POLL_MS)
+            m.pump_nonblocking(.None, monotonic_ms() + SESSION_REPLY_LIMIT_MS + 1_000)
+            std.sys.Process.kill(pid, std.os.SIGCONT)?
+            assert m.rows[0].links.is_empty() && is_grey(m.tiles.filter({ t => t.win_id == scene_id(0, 1) })[0].frame.rgba)
+            pump_until_news(mut m, 1)
+            // Closed with a request on its way.
+            assert m.rows[1].links.len() == 1
+        }
+        for paths in [s1.clone(), s2.clone()] {
+            let info: SessionInfoResult = session_call(paths.rpc_socket, "session_info", "{}")?.decode_result()?
+            assert !info.human_attached
+        }
+        for entry in std.sys.Fs.list(s2.runtime_dir)? {
+            assert !entry.name.starts_with("frame-")
+        }
+        end_session(s1, mut one)?
+        end_session(s2, mut two)?
+    }
+}
+
 @timeout(ms: 120000)
 test "live: record-canvas films two sessions through a storyboard as H.264" {
     provide {
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
-        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Signals.Live, bwl.ScmSys,
+        std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, std.sys.SystemStdio, std.sys.Signals.Live, bwl.ScmSys,
         bwl.SocketIo.Live
     } {
         let dir = std.r#test.TempDir.with_prefix("argos-r")?
@@ -446,7 +630,7 @@ priv fn coral_pixels(frame: CapturedFrame) -> u64 {
 test "live: attach --all shows both sessions in one host window, routes input to one, and lets go when killed" {
     provide {
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
-        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live
+        std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live
     } {
         let dir = std.r#test.TempDir.with_prefix("argos-a")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -523,6 +707,35 @@ test "live: attach --all shows both sessions in one host window, routes input to
         }
         run_host(mut host, mut poller, 1000)?
         assert backdrop_pixels(capture_host(host, window)?) < 1_000_000
+
+        // While session 1 hangs, the viewer follows a track as smoothly as ever.
+        std.sys.Process.kill(one.pid().to_u64(), std.os.SIGSTOP)?
+        let tour = CameraTrack {
+            keyframes: [
+                CameraKeyframe { at_ms: 0, center_x: 640.0, center_y: 400.0, zoom: 1.0 },
+                CameraKeyframe { at_ms: 1500, center_x: 1240.0, center_y: 400.0, zoom: 0.7, ease: .Linear },
+            ],
+        }
+        std.sys.write_text(track_path, std.json.encode(tour))?
+        run_host(mut host, mut poller, 300)?
+        let (last, changes, pictures) = (capture_host(host, window)?, 0u64, 0u64)
+        let stall_end = monotonic_ms() + 1_000
+        while monotonic_ms() < stall_end {
+            run_host(mut host, mut poller, 30)?
+            let now = capture_host(host, window)?
+            pictures += 1
+            if now.rgba != last.rgba { changes += 1 }
+            last = now
+        }
+        std.sys.Process.kill(one.pid().to_u64(), std.os.SIGCONT)?
+        std.sys.Stdio.eprintln("stalled viewer: $changes of $pictures pictures changed")
+        assert pictures >= 15 && changes >= pictures - 1
+        run_host(mut host, mut poller, 1500)?
+        for (depressed, pressed) in [(MOD_CTRL, true), (0, false)] {
+            host.inject_modifiers(window, bwl.ModifierState { depressed, latched: 0, locked: 0, group: 0 })?
+            host.inject_key(window, 1, KEY_0, pressed)?
+        }
+        run_host(mut host, mut poller, 1000)?
 
         let (fx, fy) = (bwl.Fixed.from_f64(x), bwl.Fixed.from_f64(y))
         host.inject_pointer_move(window, 1, fx, fy)?

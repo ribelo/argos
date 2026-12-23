@@ -25,7 +25,7 @@ const USAGE = `usage: bun run_demo.ts [options]
 Needs google-chrome-stable, foot, dbus-run-session, ffmpeg and ffprobe on PATH.
 `;
 
-const FPS = 30;
+const FPS = 60;
 const FRAME = { w: 1920, h: 1080 };
 const DURATION_MS = 27_000;
 /** Vertical distance between two sessions on the recorded canvas; argos uses the same. */
@@ -584,24 +584,34 @@ async function capture(command: string[], stream: "stdout" | "stderr" = "stdout"
   return stream === "stdout" ? stdout : stderr;
 }
 
-/** Takes one still from each act and checks the film: its shape, and that it never stands still. */
-async function inspectFilm(out: string): Promise<string[]> {
+/** The longest time between two frames of the film, in milliseconds. */
+async function longestGap(out: string): Promise<number> {
+  const packets = await capture(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts_time", "-of", "default=nw=1:nk=1", out]);
+  const times = packets.trim().split("\n").map(Number).sort((a, b) => a - b);
+  check(times.length === (DURATION_MS / 1000) * FPS, `the film has ${times.length} frames`);
+  return Math.max(...times.slice(1).map((time, i) => (time - times[i]) * 1000));
+}
+
+/** Takes one still from each act and checks the film: its shape, its steady rate, and that it never stands still. */
+async function inspectFilm(out: string) {
   const probe = JSON.parse(await capture(["ffprobe", "-v", "error", "-select_streams", "v:0",
     "-show_entries", "stream=width,height,avg_frame_rate:format=duration", "-of", "json", out]));
   const { width, height, avg_frame_rate } = probe.streams[0];
   const seconds = Number(probe.format.duration);
   check(width === FRAME.w && height === FRAME.h && avg_frame_rate === `${FPS}/1`, `unexpected film: ${JSON.stringify(probe)}`);
   check(Math.abs(seconds - DURATION_MS / 1000) < 0.2, `the film lasts ${seconds} s`);
+  const max_gap_ms = Math.round((await longestGap(out)) * 100) / 100;
+  check(max_gap_ms <= 20, `${max_gap_ms} ms pass between two frames`);
   const stills = await Promise.all(STILLS_MS.map(async (ms, i) => {
     const still = `${out.replace(/\.mp4$/, "")}-act${i + 1}.png`;
     await capture(["ffmpeg", "-v", "error", "-y", "-ss", String(ms / 1000), "-i", out, "-frames:v", "1", still]);
     return still;
   }));
   // Cursors move all the time, so a picture that stands still means that the recorder fell behind.
-  const report = await capture(["ffmpeg", "-hide_banner", "-i", out, "-vf", "freezedetect=n=0.00001:d=1", "-f", "null", "-"], "stderr");
+  const report = await capture(["ffmpeg", "-hide_banner", "-i", out, "-vf", "freezedetect=n=0.00001:d=0.25", "-f", "null", "-"], "stderr");
   const frozen = [...report.matchAll(/freeze_(start|duration): ([\d.]+)/g)].map(([, what, s]) => `${what} ${Number(s).toFixed(1)} s`);
   check(frozen.length === 0, `the film freezes: ${frozen.join(", ")}`);
-  return stills;
+  return { fps: FPS, max_gap_ms, stills };
 }
 
 /** Processes started inside the run directory's sessions, found by their environment or arguments. */
@@ -680,8 +690,8 @@ async function main(options: Options): Promise<void> {
     check(observer.board.peers.size === agents.length, "a peer left the board");
     log(`recorded in ${((performance.now() - began) / 1000).toFixed(1)} s; ${drawn} strokes and ${observer.board.splashes} clashes by ${agents.length} peers`);
 
-    const stills = await inspectFilm(options.out);
-    console.log(JSON.stringify({ out: options.out, stills, strokes: drawn, clashes: observer.board.splashes, peers: agents.length }));
+    const film = await inspectFilm(options.out);
+    console.log(JSON.stringify({ out: options.out, ...film, strokes: drawn, clashes: observer.board.splashes, peers: agents.length }));
   };
 
   try {
