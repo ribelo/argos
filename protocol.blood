@@ -1,0 +1,190 @@
+/// Public JSON-RPC 2.0 wire contracts for `argos` god-mode agent control and CLI.
+namespace argos
+
+/// Typed error codes returned by `argos` services and mapped to JSON-RPC error objects.
+@derive(std.Eq, std.Show)
+pub enum ArgosError {
+    WindowNotFound { win_id: u64 }
+    HumanControlLocked { win_id: u64 }
+    Timeout { op: str }
+    InvalidParams { detail: str }
+    BackendError { detail: str }
+    SpawnFailed { detail: str }
+}
+
+/// Maps `ArgosError` to a JSON-RPC 2.0 application error code (`-32000..-32099`).
+pub fn ArgosError.rpc_code(e: ArgosError) -> i64 {
+    match e {
+        .InvalidParams { .. } => -32602
+        .WindowNotFound { .. } => -32001
+        .HumanControlLocked { .. } => -32002
+        .Timeout { .. } => -32003
+        .SpawnFailed { .. } => -32004
+        .BackendError { .. } => -32005
+    }
+}
+
+/// Window metadata returned by `windows` and `wait_window`.
+@derive(std.Json, std.Eq, std.Show)
+pub struct WindowInfo {
+    pub win_id: u64
+    pub pid: i32
+    pub app_id: str
+    pub title: str
+    pub parent_win_id: Option<u64>
+    pub width: u32
+    pub height: u32
+    pub canvas_x: f64
+    pub canvas_y: f64
+    pub damage_seq: u64
+    pub mapped: bool
+    pub human_control: bool
+    pub popup_count: u32
+    pub subsurface_count: u32
+}
+
+/// Optional sub-rectangle crop for `shot`.
+@derive(Copy, std.Json, std.Eq, std.Show)
+pub struct CropRect {
+    pub x: u32
+    pub y: u32
+    pub width: u32
+    pub height: u32
+}
+
+/// Parameters for `shot`: unoccluded per-window capture including subsurfaces and active popups.
+@derive(std.Json, std.Eq, std.Show)
+pub struct ShotParams {
+    pub win_id: u64
+    /// `"png"` (default) or `"webp"`.
+    pub format: str = "png"
+    /// Optional path to write the encoded image; when omitted, `base64` is populated.
+    pub out_path: Option<str> = .None
+    /// Optional crop in window-local pixels.
+    pub crop: Option<CropRect> = .None
+    /// Include active `xdg_popup`s even when extending outside root window bounds.
+    pub include_popups: bool = true
+}
+
+/// Result of `shot`, carrying frame metadata so agents can skip redundant vision calls.
+@derive(std.Json, std.Eq, std.Show)
+pub struct ShotResult {
+    pub win_id: u64
+    pub width: u32
+    pub height: u32
+    pub damage_seq: u64
+    pub pixel_hash: str
+    pub format: str
+    pub out_path: Option<str>
+    pub base64: Option<str>
+}
+
+/// Parameters for `type`: direct UTF-8 text injection (`zwp_text_input_v3` with clipboard+paste fallback).
+@derive(std.Json, std.Eq, std.Show)
+pub struct TypeParams {
+    pub win_id: u64
+    pub text: str
+}
+
+/// Parameters for `key`: single key event or chord (`"tap"`, `"down"`, `"up"`).
+@derive(std.Json, std.Eq, std.Show)
+pub struct KeyParams {
+    pub win_id: u64
+    pub key: str
+    pub mods: Vec<str> = []
+    pub action: str = "tap"
+}
+
+/// Parameters for `pointer`: `"move"`, `"click"`, `"down"`, `"up"`, `"drag"`, or `"scroll"`.
+@derive(std.Json, std.Eq, std.Show)
+pub struct PointerParams {
+    pub win_id: u64
+    pub kind: str
+    pub x: f64
+    pub y: f64
+    /// `"left"` (default), `"right"`, or `"middle"`.
+    pub button: str = "left"
+    pub to_x: Option<f64> = .None
+    pub to_y: Option<f64> = .None
+    pub dx: f64 = 0.0
+    pub dy: f64 = 0.0
+}
+
+/// Parameters for `wait_damage`: blocks until `damage_seq > since_seq` or `timeout_ms` elapses.
+@derive(Copy, std.Json, std.Eq, std.Show)
+pub struct WaitDamageParams {
+    pub win_id: u64
+    pub since_seq: u64 = 0
+    pub timeout_ms: u64 = 5000
+}
+
+/// Parameters for `wait_idle`: blocks until no damage arrives for `quiet_ms`.
+@derive(Copy, std.Json, std.Eq, std.Show)
+pub struct WaitIdleParams {
+    pub win_id: u64
+    pub quiet_ms: u64 = 250
+    pub timeout_ms: u64 = 5000
+}
+
+/// Parameters for `wait_window`: blocks until a mapped window matches optional `app_id`/`title` substrings.
+@derive(std.Json, std.Eq, std.Show)
+pub struct WaitWindowParams {
+    pub app_id: Option<str> = .None
+    pub title: Option<str> = .None
+    pub timeout_ms: u64 = 10000
+}
+
+/// Parameters for `clipboard_get`.
+@derive(std.Json, std.Eq, std.Show)
+pub struct ClipboardGetParams {
+    pub mime: str = "text/plain;charset=utf-8"
+}
+
+/// Parameters for `clipboard_set`.
+@derive(std.Json, std.Eq, std.Show)
+pub struct ClipboardSetParams {
+    pub mime: str = "text/plain;charset=utf-8"
+    pub text: str
+}
+
+/// Result of `clipboard_get`.
+@derive(std.Json, std.Eq, std.Show)
+pub struct ClipboardResult {
+    pub mime: str
+    pub text: str
+    pub available_mimes: Vec<str>
+}
+
+/// Parameters for `spawn`: launch an isolated process inside the session's `WAYLAND_DISPLAY` and D-Bus.
+@derive(std.Json, std.Eq, std.Show)
+pub struct SpawnParams {
+    pub argv: Vec<str>
+    pub cwd: Option<str> = .None
+    /// Enforce browser isolation (`--user-data-dir`, `--ozone-platform=wayland`, `--password-store=basic`, `--disable-gpu`).
+    pub isolate_browser: bool = true
+}
+
+/// Result of `spawn`.
+@derive(std.Json, std.Eq, std.Show)
+pub struct SpawnResult {
+    pub pid: i32
+    pub profile_dir: Option<str>
+}
+
+/// Parameters for `human_control`: acquire or release human takeover lock on a window or entire session.
+@derive(Copy, std.Json, std.Eq, std.Show)
+pub struct HumanControlParams {
+    pub win_id: Option<u64> = .None
+    pub active: bool
+}
+
+/// Session summary returned by `session_info`.
+@derive(std.Json, std.Eq, std.Show)
+pub struct SessionInfoResult {
+    pub session: str
+    pub wayland_display: str
+    pub rpc_socket: str
+    pub runtime_dir: str
+    pub window_count: u64
+    pub human_attached: bool
+}

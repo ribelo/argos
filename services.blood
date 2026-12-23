@@ -1,0 +1,61 @@
+/// Blood `service` and effect boundaries separating `argos`'s agent control plane from `bwl`
+/// compositing, process isolation, and human takeover arbitration.
+namespace argos
+
+/// Raw RGBA8 frame captured directly from a window's committed buffer tree (root + subsurfaces + popups).
+pub struct CapturedFrame {
+    pub width: u32
+    pub height: u32
+    pub damage_seq: u64
+    /// Tightly packed straight RGBA8 (`width * height * 4` bytes), directly encodable by `pkg/image`.
+    pub rgba: Vec<u8>
+}
+
+/// Arbitration state for human takeover (`attach` / `detach`).
+/// When `session_locked` is true or `locked_windows` contains `win_id`, agent input targeting that
+/// window fails with `ArgosError.HumanControlLocked` until the human releases control or detaches.
+pub struct TakeoverState {
+    pub human_attached: bool
+    pub session_locked: bool
+    pub locked_windows: Vec<WinId>
+}
+
+/// Creates a clean takeover state with no human attached.
+pub fn TakeoverState.new() -> TakeoverState {
+    TakeoverState { human_attached: false, session_locked: false, locked_windows: [] }
+}
+
+/// Whether agent input on `win_id` is currently blocked by human takeover.
+pub fn TakeoverState.is_locked(t: TakeoverState, win_id: WinId) -> bool {
+    if t.session_locked {
+        return true
+    }
+    for id in t.locked_windows {
+        if id == win_id {
+            return true
+        }
+    }
+    false
+}
+
+/// Compositor backend boundary.
+/// Production `argos` wires this to `bwl.Compositor` (`FocusPolicy.PerClientSpoofed`); unit and
+/// model tests wire a deterministic in-memory layer with zero sockets or processes.
+pub service WindowBackend {
+    fn list_windows() -> Vec<WindowInfo> fails { ArgosError }
+    fn window_damage_seq(win_id: WinId) -> u64 fails { ArgosError }
+    fn capture_frame(win_id: WinId, include_popups: bool) -> CapturedFrame fails { ArgosError }
+    fn inject_text(win_id: WinId, text: str) fails { ArgosError }
+    fn inject_key(win_id: WinId, key: str, mods: Vec<str>, action: str) fails { ArgosError }
+    fn inject_pointer(params: PointerParams) fails { ArgosError }
+    fn clipboard_get(mime: str) -> ClipboardResult fails { ArgosError }
+    fn clipboard_set(mime: str, text: str) fails { ArgosError }
+}
+
+/// Isolated process spawning and teardown boundary for `argos spawn` and session cleanup.
+/// Enforces per-session `WAYLAND_DISPLAY`, `dbus-run-session`, Chrome `--user-data-dir` isolation,
+/// and process-group termination on session shutdown.
+pub service ProcessSpawner {
+    fn spawn(params: SpawnParams) -> SpawnResult fails { ArgosError }
+    fn terminate_all() fails { ArgosError }
+}

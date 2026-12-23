@@ -1,0 +1,91 @@
+/// 2D infinite non-overlapping tiled canvas layout and camera contracts.
+///
+/// Pure Blood, zero I/O, zero coupling to `argos` JSON-RPC or focus spoofing so a future `vein`
+/// compositor can reuse the same spatial canvas and camera math directly.
+namespace argos
+
+/// Stable opaque identifier for a mapped window within a session.
+@derive(Copy, std.Eq, std.Ord, std.Hash, std.Show)
+pub struct WinId {
+    pub raw: u64
+}
+
+/// Axis-aligned rectangle in 2D infinite canvas world coordinates (logical pixels).
+@derive(Copy, std.Eq, std.Show)
+pub struct CanvasRect {
+    pub x: f64
+    pub y: f64
+    pub w: f64
+    pub h: f64
+}
+
+/// 2D pan-and-zoom camera over the infinite canvas.
+/// `(x, y)` is the world-space center of the viewport; `zoom > 0.0` scales world units to screen pixels.
+@derive(Copy, std.Eq, std.Show)
+pub struct Camera {
+    pub x: f64
+    pub y: f64
+    pub zoom: f64
+}
+
+/// Result of hit-testing a world-space point against the tiled canvas.
+@derive(Copy, std.Eq, std.Show)
+pub struct CanvasHit {
+    pub win_id: WinId
+    pub local_x: f64
+    pub local_y: f64
+}
+
+/// One placed window tile on the 2D infinite canvas.
+@derive(Copy, std.Eq, std.Show)
+pub struct TileNode {
+    pub win_id: WinId
+    pub rect: CanvasRect
+    pub parent: Option<WinId>
+    pub group: u32
+}
+
+/// Placement policy parameters for auto-tiling new windows on the 2D infinite canvas.
+@derive(Copy, std.Eq, std.Show)
+pub struct CanvasConfig {
+    pub gap: f64 = 32.0
+    pub max_row_width: f64 = 4096.0
+    pub default_w: f64 = 1280.0
+    pub default_h: f64 = 800.0
+}
+
+/// Invariant: no two `TileNode` rectangles in `nodes` ever overlap (strictly separated by at least `config.gap`).
+pub struct CanvasLayout {
+    pub config: CanvasConfig
+    pub nodes: Vec<TileNode>
+}
+
+/// Creates an empty 2D infinite canvas layout with `config`.
+pub fn CanvasLayout.new(config: CanvasConfig) -> CanvasLayout {
+    CanvasLayout { config, nodes: [] }
+}
+
+/// Converts a world-space point `(wx, wy)` to screen coordinates inside a viewport of `(vw, vh)`.
+pub fn Camera.world_to_screen(cam: Camera, wx: f64, wy: f64, vw: f64, vh: f64) -> (f64, f64) {
+    let sx = (wx - cam.x) * cam.zoom + vw * 0.5
+    let sy = (wy - cam.y) * cam.zoom + vh * 0.5
+    (sx, sy)
+}
+
+/// Converts a screen-space point `(sx, sy)` inside a viewport of `(vw, vh)` to world coordinates.
+pub fn Camera.screen_to_world(cam: Camera, sx: f64, sy: f64, vw: f64, vh: f64) -> (f64, f64) {
+    let z = if cam.zoom > 0.0001 { cam.zoom } else { 0.0001 }
+    let wx = (sx - vw * 0.5) / z + cam.x
+    let wy = (sy - vh * 0.5) / z + cam.y
+    (wx, wy)
+}
+
+/// Whether two rectangles overlap with positive area.
+pub fn CanvasRect.overlaps(a: CanvasRect, b: CanvasRect) -> bool {
+    a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y
+}
+
+/// Whether `(wx, wy)` lies inside `r` (`[x, x + w)` x `[y, y + h)`).
+pub fn CanvasRect.contains(r: CanvasRect, wx: f64, wy: f64) -> bool {
+    wx >= r.x && wx < r.x + r.w && wy >= r.y && wy < r.y + r.h
+}
