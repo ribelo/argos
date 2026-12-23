@@ -188,3 +188,58 @@ pub struct SessionInfoResult {
     pub window_count: u64
     pub human_attached: bool
 }
+
+/// Parameters for `viewer_frame`: fast raw RGBA8 capture for `argos attach` (no PNG/base64 overhead).
+@derive(std.Json, std.Eq, std.Show)
+pub struct ViewerFrameParams {
+    pub win_id: u64
+    /// Destination path for tightly packed straight RGBA8 pixels (`width * height * 4` bytes).
+    pub out_path: str
+    /// Include active `xdg_popup`s and subsurfaces in the captured frame.
+    pub include_popups: bool = true
+}
+
+/// Metadata returned by `viewer_frame`.
+@derive(Copy, std.Json, std.Eq, std.Show)
+pub struct ViewerFrameResult {
+    pub win_id: u64
+    pub width: u32
+    pub height: u32
+    /// Top-left offset of the captured frame relative to the root surface (negative when CSD/popups protrude).
+    pub origin_x: i32
+    pub origin_y: i32
+    pub damage_seq: u64
+}
+
+/// Parameters for `viewer_key`: raw Linux evdev key forwarded from an attached human viewer.
+@derive(Copy, std.Json, std.Eq, std.Show)
+pub struct ViewerKeyParams {
+    pub win_id: u64
+    pub key: u32
+    pub pressed: bool
+}
+
+/// Parameters for `viewer_modifiers`: raw XKB modifier masks forwarded from an attached human viewer.
+@derive(Copy, std.Json, std.Eq, std.Show)
+pub struct ViewerModifiersParams {
+    pub win_id: u64
+    pub depressed: u32
+    pub latched: u32
+    pub locked: u32
+    pub group: u32
+}
+
+/// Parameters for `viewer_pointer`: pointer `"move"`, `"button"`, or `"scroll"` from an attached human viewer.
+@derive(std.Json, std.Eq, std.Show)
+pub struct ViewerPointerParams {
+    pub win_id: u64
+    /// `"move"`, `"button"`, or `"scroll"`.
+    pub kind: str
+    pub local_x: f64
+    pub local_y: f64
+    /// Linux input button code (`272` left, `273` right, `274` middle) when `kind == "button"`.
+    pub button: u32 = 272
+    pub pressed: bool = false
+    pub dx: f64 = 0.0
+    pub dy: f64 = 0.0
+}

@@ -63,3 +63,18 @@ pub struct AttachController {
     pub panning: bool
     pub mods_depressed: u32
 }
+
+/// Configuration for running an `argos attach` live 2D infinite canvas viewer window.
+pub struct AttachConfig {
+    pub rpc_socket: str
+    pub session: str
+    /// Optional host Wayland display name or socket path; `.None` reads `WAYLAND_DISPLAY` + `XDG_RUNTIME_DIR`.
+    pub host_display: Option<str> = .None
+    /// Optional window to zoom into 1:1 immediately with `human_control = true`.
+    pub initial_win_id: Option<u64> = .None
+    /// Target refresh cadence (Hz, clamped to 1..=120); fixed pacing prevents feedback loops when nested.
+    pub fps: u32 = 30
+    pub width: u32 = 1280
+    pub height: u32 = 800
+    pub theme: CanvasTheme = CanvasTheme {}
+}
