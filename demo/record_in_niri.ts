@@ -1,11 +1,12 @@
 /**
  * Records `argos attach --all` live inside the real niri desktop: a control terminal on the left keeps niri's
- * focus while eight isolated Chromes on the right draw one diagram, an operator takes one of them over, and
- * one session is killed without the others noticing.
+ * focus while the canvas on the right grows from one Chrome to eight, all drawing one diagram. An operator takes
+ * one of them over, and one session is killed without the others noticing.
  *
  * It works on niri's empty trailing workspace only, stops at once when the picture would show anything else,
  * and always goes back to the workspace it started from. Whatever the control terminal shows is what the
- * commands really replied.
+ * commands really replied. The daemons and the first Chrome start before the film, so that it opens on a live
+ * canvas; the terminal shows their commands while the film runs.
  *
  * The drawing driver follows run_demo.ts, which runs its own film when imported and therefore shares nothing.
  */
@@ -19,7 +20,7 @@ import { BOARD, BoardMirror, GATE, followBoard, type Point, type StrokeKind } fr
 const USAGE = `usage: bun record_in_niri.ts [options]
 
   --argos-bin PATH         argos binary (default: argos on PATH)
-  --out PATH               MP4 to write (default: ./argos-in-niri-raw.mp4); four stills go beside it
+  --out PATH               MP4 to write (default: ./argos-in-niri-raw.mp4); five stills go beside it
   --sessions N             argos sessions, at least 2 (default: 4)
   --chromes-per-session M  Chromes in each session (default: 2)
   --dry-run                check the options, tools and choreography, and leave niri alone
@@ -37,10 +38,12 @@ const HUMAN_CONTROL_LOCKED = -32002;
 const CONTROL_TITLE = "argos control";
 const VIEWER_APP_ID = "argos-attach";
 
-/** The acts, in milliseconds since the choreography began. */
-const ACT = { takeover: 9_000, bomb: 15_000, maximize: 20_000, restore: 25_000, end: 26_000 };
-/** When each still is taken: drawing, takeover, a dead session, the whole canvas. */
-const STILLS_MS = [6_500, 10_800, 16_600, 22_500];
+/** Moments of the acts, in milliseconds on the choreography's clock. */
+const ACT = { scale: 11_000, takeover: 24_000, crash: 35_000, bomb: 36_000, maximize: 44_500, restore: 50_500, end: 51_000 };
+/** When the clock waits for windows that are not up yet. */
+const HOLD_MS = ACT.takeover - 200;
+/** When each still is taken: one Chrome, the whole crew, the locked window, a dead session, the full canvas. */
+const STILLS_MS = [9_500, HOLD_MS + 100, ACT.takeover + 3_600, ACT.bomb + 3_000, ACT.maximize + 3_000];
 
 interface Options {
   /** The binary, or null when there is none at the given place. */
@@ -331,6 +334,8 @@ class Rpc {
 class Session {
   daemon?: Bun.Subprocess;
   rpc!: Rpc;
+  /** The daemon's resident memory right after its start, in megabytes. */
+  startMemory = "";
   /** Whether the demo killed the daemon, which from then on fails every call. */
   killed = false;
 
@@ -355,6 +360,8 @@ class Session {
     const banner = await within(10_000, `start ${this.name}`, daemon.stdout.getReader().read());
     check(!banner.done, `the daemon of ${this.name} did not start`);
     this.rpc = await Rpc.open(this.socket("agent"));
+    const [, kb] = /^VmRSS:\s+(\d+) kB$/m.exec(readFileSync(`/proc/${daemon.pid}/status`, "utf8"))!;
+    this.startMemory = (Number(kb) / 1024).toFixed(1);
   }
 
   /** Runs `argos --session NAME ARGS` and returns its JSON-RPC reply. */
@@ -377,12 +384,6 @@ class Session {
 
   waitWindow(title: string): Promise<WindowInfo> {
     return this.run("wait-window", "--title", title, "--timeout-ms", "30000");
-  }
-
-  /** The daemon's resident memory, in megabytes. */
-  memory(): string {
-    const [, kb] = /^VmRSS:\s+(\d+) kB$/m.exec(readFileSync(`/proc/${this.daemon!.pid}/status`, "utf8"))!;
-    return (Number(kb) / 1024).toFixed(1);
   }
 
   async stop(): Promise<void> {
@@ -449,36 +450,43 @@ const wave = (agent: number, at: number, ms: number, x0: number, x1: number, y: 
 };
 
 /**
- * The diagram wayland -> bwl -> argos -> vein, drawn by seven agents at once. Agent-3 is gated, so the arrow
- * from argos to vein is missing until the operator lets it through.
+ * The diagram wayland -> bwl -> argos -> vein. Agent-1 begins it alone, and each later agent adds its part as
+ * soon as it is up. Agent-3 is gated, so the arrow from argos to vein is missing until the operator lets it through.
  */
 const DIAGRAM: Job[] = [
-  box(1, 300, 900, "wayland", [90, 70], [350, 170]),
-  box(2, 450, 1_100, "argos", [510, 270], [770, 410]),
-  box(4, 600, 1_100, "bwl", [90, 270], [350, 410]),
-  box(8, 750, 900, "agents", [510, 70], [770, 170]),
-  box(5, 900, 1_100, "vein", [930, 270], [1190, 410]),
-  box(6, 1_050, 900, "chrome", [380, 520], [590, 620]),
-  box(7, 1_200, 900, "foot", [690, 520], [900, 620]),
-  arrow(1, 3_000, [220, 180], [220, 260]),
-  arrow(4, 3_500, [360, 340], [500, 340]),
-  arrow(8, 4_000, [640, 180], [640, 260]),
-  arrow(6, 4_400, [500, 510], [590, 420]),
-  arrow(7, 4_800, [780, 510], [690, 420]),
-  wave(1, 5_300, 1_300, 130, 310, 150, 5, 4),
-  wave(4, 5_600, 1_300, 130, 310, 386, 5, 4),
-  wave(2, 5_900, 1_300, 550, 730, 386, 5, 4),
-  wave(8, 6_200, 1_300, 550, 730, 150, 5, 4),
-  wave(6, 6_500, 1_300, 420, 550, 602, 4, 3),
-  wave(7, 6_800, 1_300, 730, 860, 602, 4, 3),
-  arrow(3, 0, [780, 340], [920, 340]),
-  wave(3, 0, 600, 970, 1150, 386, 5, 4),
+  box(1, 2_800, 900, "wayland", [90, 70], [350, 170]),
+  arrow(1, 5_000, [220, 180], [220, 260]),
+  box(1, 6_300, 1_100, "bwl", [90, 270], [350, 410]),
+  wave(1, 9_000, 1_300, 130, 310, 150, 5, 4),
+  wave(1, 13_000, 1_300, 130, 310, 386, 5, 4),
+  box(2, 12_000, 1_000, "argos", [510, 270], [770, 410]),
+  arrow(2, 14_500, [360, 340], [500, 340]),
+  wave(2, 17_000, 1_300, 550, 730, 386, 5, 4),
+  box(4, 14_500, 1_000, "vein", [930, 270], [1190, 410]),
+  wave(4, 19_000, 1_300, 970, 1150, 386, 5, 4),
+  box(5, 16_500, 900, "agents", [510, 70], [770, 170]),
+  arrow(5, 19_000, [640, 180], [640, 260]),
+  wave(5, 21_000, 1_300, 550, 730, 150, 5, 4),
+  box(6, 17_500, 900, "chrome", [380, 520], [590, 620]),
+  arrow(6, 20_000, [500, 510], [590, 420]),
+  wave(6, 22_000, 1_300, 420, 550, 602, 4, 3),
+  box(7, 19_500, 900, "foot", [690, 520], [900, 620]),
+  arrow(7, 21_500, [780, 510], [690, 420]),
+  wave(7, 23_000, 1_300, 730, 860, 602, 4, 3),
+  box(8, 20_500, 900, "human", [930, 70], [1190, 170]),
+  arrow(8, 22_500, [925, 178], [775, 262]),
+  wave(8, 24_000, 1_300, 970, 1150, 150, 5, 4),
+  arrow(3, ACT.takeover, [780, 340], [920, 340]),
 ];
 
-/** The surviving agents are in the middle of the first wave when the bomb falls, and of the second in full view. */
+/**
+ * The survivors' waves. They are in the middle of the first when the bomb falls, braid it with the second, and
+ * draw the third in full view.
+ */
 const FINALE = [
-  { at: ACT.bomb - 300, ms: 2_600, y: 674 },
-  { at: ACT.maximize + 700, ms: 2_600, y: 32 },
+  { at: ACT.bomb - 300, ms: 2_600, y: 674, height: 14 },
+  { at: ACT.bomb + 3_200, ms: 2_600, y: 674, height: -14 },
+  { at: ACT.maximize + 800, ms: 2_600, y: 32, height: 14 },
 ];
 
 const mix = (a: Point, b: Point, t: number): Point => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
@@ -492,15 +500,35 @@ const along = (path: Point[], t: number): Point => {
   return mix(path[i], path[i + 1], at - i);
 };
 
-/** Time since the choreography began. */
+/** Time since the choreography began. It stands still while the film waits for something slow. */
 class Clock {
-  readonly #start = performance.now();
+  #start = performance.now();
+  /** The time at which the clock was stopped, while it is. */
+  #stopped?: number;
+  #holds: { at: number; ms: number }[] = [];
+
   now(): number {
-    return performance.now() - this.#start;
+    return this.#stopped ?? performance.now() - this.#start;
   }
   async at(ms: number): Promise<void> {
-    const left = ms - this.now();
-    if (left > 0) await Bun.sleep(left);
+    for (let left; (left = ms - this.now()) > 0; ) await Bun.sleep(left);
+  }
+  /** Stops the clock until `work` ends. */
+  async hold(work: Promise<unknown>): Promise<void> {
+    const at = this.now();
+    const began = performance.now();
+    this.#stopped = at;
+    try {
+      await work;
+    } finally {
+      this.#start = performance.now() - at;
+      this.#stopped = undefined;
+      this.#holds.push({ at, ms: performance.now() - began });
+    }
+  }
+  /** The real time from the beginning to the clock's `ms`. */
+  real(ms: number): number {
+    return this.#holds.reduce((sum, hold) => (hold.at < ms ? sum + hold.ms : sum), ms);
   }
 }
 
@@ -617,8 +645,8 @@ function assignJobs(agents: Agent[], doomed: Session): Map<Agent, Job[]> {
   const free = agents.filter((agent) => agent.name !== GATED);
   const survivors = agents.filter((agent) => agent.session !== doomed);
   const width = (BOARD.w - 180) / survivors.length;
-  const finale = FINALE.flatMap(({ at, ms, y }) => survivors.map((agent, i) =>
-    wave(agent.number, at + i * 100, ms, 90 + i * width, 90 + (i + 1) * width, y, 14, 2)));
+  const finale = FINALE.flatMap(({ at, ms, y, height }) => survivors.map((agent, i) =>
+    wave(agent.number, at + i * 100, ms, 90 + i * width, 90 + (i + 1) * width, y, height, 2)));
   const jobs = new Map<Agent, Job[]>(agents.map((agent) => [agent, []]));
   for (const job of [...DIAGRAM, ...finale].sort((a, b) => a.at - b.at)) {
     const agent = agents[job.agent - 1] ?? free[(job.agent - 1) % free.length];
@@ -627,29 +655,85 @@ function assignJobs(agents: Agent[], doomed: Session): Map<Agent, Job[]> {
   return jobs;
 }
 
-/** Act 1, on the left: what runs, and that niri's focus stays here. */
-async function introduce(clock: Clock, control: Control, sessions: Session[]): Promise<void> {
-  control.say(paint(YELLOW, "argos: isolated desktops for AI agents", true));
-  control.say();
-  let windows = 0;
-  for (const [i, session] of sessions.entries()) {
-    await clock.at(300 + i * 700);
-    control.command(`argos --session ${session.name} windows`);
-    const own: WindowInfo[] = await session.run("windows");
-    windows += own.length;
-    control.say(`  ${paint(BLUE, `${own.length} windows`)}  pid ${session.daemon!.pid}  ${session.memory()} MB RSS`);
-  }
-  await clock.at(4_300);
-  control.say(`\n${paint(GREEN, String(windows), true)} windows in ${sessions.length} sessions, drawing at once`);
-  await clock.at(5_800);
-  control.say();
-  control.command("niri msg focused-window");
-  const focused: NiriWindow | null = await niriJson("focused-window");
-  control.say(`  ${paint(BLUE, focused?.title === CONTROL_TITLE ? `"${CONTROL_TITLE}"` : "another window")}`);
-  if (focused?.title === CONTROL_TITLE) control.say(paint(GREY, "  the desktop's focus stays in this terminal"));
+/** Windows that open one after another in one session, from `at` on. */
+interface Stage {
+  at: number;
+  session: Session;
+  agents: Agent[];
+  terminal: boolean;
 }
 
-/** Act 2: the agent hands its window over, and the operator passes the gate and gives it back. */
+/** Everything but the first agent, which is there from the start. The terminals stand in the middle rows. */
+function planStages(sessions: Session[], agents: Agent[]): Stage[] {
+  const middle = Math.floor(sessions.length / 2);
+  return sessions.map((session, i) => ({
+    at: i === 0 ? ACT.scale + 900 : ACT.scale + 2_600 + (5_200 * (i - 1)) / Math.max(sessions.length - 2, 1),
+    session,
+    agents: agents.slice(1).filter((agent) => agent.session === session),
+    terminal: i === middle - 1 || i === middle,
+  }));
+}
+
+/** Asks niri which window has the focus, and shows the answer. */
+async function showFocus(control: Control): Promise<void> {
+  control.command("niri msg focused-window");
+  const focused: NiriWindow | null = await niriJson("focused-window");
+  const here = focused?.title === CONTROL_TITLE;
+  control.say(`  -> ${here ? `${paint(BLUE, `"${CONTROL_TITLE}"`)}  ${paint(GREY, "(focus stays HERE)")}` : paint(RED, "another window")}`);
+}
+
+/** Act 1, on the left: what runs, who draws, and that niri's focus stays here. */
+async function introduce(clock: Clock, control: Control, agent: Agent, url: string): Promise<void> {
+  const { session } = agent;
+  control.say(paint(YELLOW, "argos: isolated desktops for AI agents", true));
+  await clock.at(500);
+  control.act(`# 1. Start a headless Wayland desktop (${session.startMemory} MB RSS)`);
+  await clock.at(1_200);
+  control.command(`argos start --session ${session.name}`);
+  control.say(`  ${paint(GREEN, "running")}, pid ${session.daemon!.pid}`);
+  await clock.at(2_600);
+  control.command(`argos --session ${session.name} spawn \\`);
+  control.say("    google-chrome-stable \\");
+  control.say(`    ${new URL("/", url)}?user=${agent.name}`);
+  await clock.at(4_300);
+  control.say(`  ${paint(BLUE, `window ${agent.win.win_id}`)}: a full Chrome, running headless`);
+  await clock.at(5_800);
+  control.say(`  ${paint(agent.color, agent.name)} draws with argos pointer + key input`);
+  await clock.at(7_600);
+  control.say();
+  await showFocus(control);
+}
+
+/** Act 2: the other windows open on camera, and each agent goes to `join` as soon as it can draw. */
+async function scaleOut(
+  clock: Clock, control: Control, observer: Observer, stages: Stage[], url: string, join: (agent: Agent) => void,
+): Promise<void> {
+  await clock.at(ACT.scale);
+  const agents = stages.flatMap((stage) => stage.agents);
+  control.act(`# 2. Scale live: ${stages.length} compositors, ${agents.length + 1} isolated Chromes`);
+  await Promise.all(stages.map(async ({ at, session, agents, terminal }) => {
+    await clock.at(at);
+    // One after another, so that each window gets the same place in every run.
+    for (const agent of agents) {
+      control.command(`argos --session ${session.name} spawn google-chrome-stable`);
+      const began = performance.now();
+      await openChrome(agent, url);
+      await agent.calibrate(observer);
+      const seconds = ((performance.now() - began) / 1000).toFixed(1);
+      control.say(`  ${paint(agent.color, agent.name)} joined from ${session.name} after ${seconds} s`);
+      join(agent);
+    }
+    if (terminal) {
+      control.command(`argos --session ${session.name} spawn foot`);
+      await openTerminal(session, url);
+    }
+  }));
+  const windows = await Promise.all(stages.map(({ session }) => session.run("windows")));
+  control.say(`  ${paint(GREEN, String(windows.flat().length), true)} windows in ${stages.length} sessions, on one canvas`);
+  await showFocus(control);
+}
+
+/** Act 3: the agent hands its window over, and the operator passes the gate and gives it back. */
 async function takeover(clock: Clock, control: Control, observer: Observer, agent: Agent): Promise<void> {
   const { session, win } = agent;
   const win_id = win.win_id;
@@ -662,19 +746,23 @@ async function takeover(clock: Clock, control: Control, observer: Observer, agen
   await clock.at(ACT.takeover);
   const viewer = await Rpc.open(session.socket("admin"));
   await viewer.call("viewer_attach");
-  control.act(`${agent.name} needs a human`);
-  control.command(`argos --session ${session.name} handoff ${id}`);
-  const handoff = session.run("handoff", id, "--timeout-ms", "60000");
+  await clock.at(ACT.takeover + 300);
+  control.act(`# 3. ${agent.name} hits a gate -> hand off to human`);
+  await clock.at(ACT.takeover + 1_000);
+  const reason = "approval needed";
+  control.command(`argos --session ${session.name} handoff ${id} \\`);
+  control.say(`    --reason "${reason}"`);
+  const handoff = session.run("handoff", id, "--reason", reason, "--timeout-ms", "60000");
   handoff.catch(() => {}); // reported where it is awaited
   await poll(5_000, "the handoff's lock", isLocked);
   control.say(`  ${paint(ORANGE, "window locked, waiting for the operator")}`);
 
-  await clock.at(ACT.takeover + 700);
-  control.command(`argos --session ${session.name} type ${id} hello`);
-  const { error } = await session.cli("type", id, "hello");
+  await clock.at(ACT.takeover + 2_600);
+  control.command(`argos --session ${session.name} type ${id} "bypass"`);
+  const { error } = await session.cli("type", id, "bypass");
   check(error?.code === HUMAN_CONTROL_LOCKED, `agent input during the handoff gave ${JSON.stringify(error ?? "a result")}`);
   control.say(`  ${paint(RED, `ERROR ${error.code}: HumanControlLocked`, true)}`);
-  control.say(`  ${paint(GREY, error.message)}`);
+  const refused = clock.now();
 
   const pointer = (kind: "move" | "button", at: Point, pressed = false) => {
     const [local_x, local_y] = agent.pixel(at);
@@ -685,7 +773,7 @@ async function takeover(clock: Clock, control: Control, observer: Observer, agen
     const from = agent.at;
     const start = clock.now();
     for (let t = 0; t < 1; await Bun.sleep(16)) {
-      t = Math.min((clock.now() - start) / 600, 1);
+      t = Math.min((clock.now() - start) / 800, 1);
       await pointer("move", mix(from, at, ease(t)));
     }
     await pointer("button", at, true);
@@ -701,15 +789,16 @@ async function takeover(clock: Clock, control: Control, observer: Observer, agen
     await viewer.call("viewer_key", { win_id, key, pressed: false });
   };
 
-  await clock.at(ACT.takeover + 1_300);
+  // Long enough to read the refusal.
+  await clock.at(Math.max(ACT.takeover + 4_400, refused + 1_500));
   await click([GATE.code.x, GATE.code.y]);
   await shift(true);
-  await clock.at(ACT.takeover + 2_100);
+  await clock.at(ACT.takeover + 5_600);
   await press(24); // O
-  await clock.at(ACT.takeover + 2_350);
+  await clock.at(ACT.takeover + 5_900);
   await press(37); // K
   await shift(false);
-  await clock.at(ACT.takeover + 2_700);
+  await clock.at(ACT.takeover + 6_400);
   await click([GATE.confirm.x, GATE.confirm.y]);
   await observer.until("the gate", ({ peers }) => peers.get(agent.name)?.gate === "verified");
   await session.waitWindow(`| ${agent.name} | LIVE`);
@@ -725,31 +814,29 @@ async function takeover(clock: Clock, control: Control, observer: Observer, agen
   log(`the operator gave ${agent.name} back at ${Math.round(clock.now())} ms`);
 }
 
-/** Act 3: one daemon dies the hard way. Its children go to `orphans`, because nobody else would end them. */
+/** Act 4: one daemon dies the hard way. Its children go to `orphans`, because nobody else would end them. */
 async function dropBomb(clock: Clock, control: Control, sessions: Session[], orphans: Set<string>): Promise<void> {
-  await clock.at(ACT.bomb - 500);
-  control.act("One compositor crashes");
+  await clock.at(ACT.crash);
+  control.act("# 4. Kill one compositor mid-flight (SIGKILL)");
   const [doomed, ...survivors] = sessions;
   const { pid } = doomed.daemon!;
   await clock.at(ACT.bomb);
-  control.command(`kill -9 ${pid}`, "simulate compositor crash");
+  control.command(`kill -9 ${pid}`, doomed.name);
   for (const process of descendants(pid)) orphans.add(identity(process));
   doomed.killed = true;
   process.kill(pid, "SIGKILL");
   await within(2_000, `the end of ${doomed.name}`, doomed.daemon!.exited);
-  control.say(`  ${paint(RED, `${doomed.name} is dead`, true)}`);
-  await clock.at(ACT.bomb + 900);
-  for (const session of survivors) {
-    const windows: WindowInfo[] = await session.run("windows");
-    control.say(`  ${paint(GREEN, session.name)} alive, ${windows.length} windows`);
-    await Bun.sleep(300);
-  }
+  control.say(`  ${paint(RED, `${doomed.name}: dead`, true)}`);
+  await clock.at(ACT.bomb + 1_200);
+  const windows = await Promise.all(survivors.map((session) => session.run("windows")));
+  const names = survivors.length === 1 ? survivors[0].name : `${survivors[0].name}..${sessions.length}`;
+  control.say(`  ${paint(GREEN, `${names}: alive`, true)} (${windows.flat().length} windows)`);
 }
 
-/** Act 4: the canvas takes the whole screen for a while. */
+/** Act 5: the canvas takes the whole screen for a while. */
 async function maximize(clock: Clock, control: Control, viewer: number): Promise<void> {
-  await clock.at(ACT.maximize - 600);
-  control.say();
+  await clock.at(ACT.maximize - 1_300);
+  control.act("# 5. The whole canvas, live inside niri");
   control.command("niri msg action maximize-column");
   await clock.at(ACT.maximize);
   await focusWindow(viewer);
@@ -827,24 +914,25 @@ const BOARD_SCRIPT = join(import.meta.dir, "whiteboard_server.ts");
 const FOOT_STYLE = ["--config=/dev/null", "--override=locked-title=yes", "--override=colors-dark.background=1e2326",
   "--override=colors-dark.foreground=d3c6aa"];
 
-async function openWindows(session: Session, agents: Agent[], url: string, terminal: boolean): Promise<void> {
-  // One after another, so that each window gets the same place in every run.
-  for (const agent of agents) {
-    checkRunning();
-    const page = new URL("/", url);
-    page.search = new URLSearchParams({ user: agent.name, color: agent.color, gate: agent.name === GATED ? "1" : "0" }).toString();
-    await session.run("spawn", "google-chrome-stable", `--app=${page}`, "--window-size=900,560",
-      "--disable-extensions", "--disable-background-networking", "--disable-component-update", "--disable-sync");
-    // The page names its state in the title once a frame shows it.
-    agent.win = await session.waitWindow(`| ${agent.name} | ${agent.name === GATED ? "GATE" : "LIVE"}`);
-  }
-  if (terminal) {
-    checkRunning();
-    const title = "whiteboard statistics";
-    await session.run("spawn", "foot", ...FOOT_STYLE, `--title=${title}`, "--font=monospace:size=20",
-      "--override=pad=24x24", process.execPath, BOARD_SCRIPT, "watch", url);
-    await session.waitWindow(title);
-  }
+/** Opens the agent's Chrome, with its tabs and address bar, and waits until the page is ready. */
+async function openChrome(agent: Agent, url: string): Promise<void> {
+  checkRunning();
+  const gated = agent.name === GATED;
+  const page = new URL("/", url);
+  page.search = new URLSearchParams({ user: agent.name, color: agent.color, gate: gated ? "1" : "0" }).toString();
+  await agent.session.run("spawn", "google-chrome-stable", page.toString(), "--window-size=900,560",
+    "--disable-extensions", "--disable-background-networking", "--disable-component-update", "--disable-sync");
+  // The page names its state in the title once a frame shows it.
+  agent.win = await agent.session.waitWindow(`| ${agent.name} | ${gated ? "GATE" : "LIVE"}`);
+}
+
+/** Opens a terminal with the whiteboard's live statistics. */
+async function openTerminal(session: Session, url: string): Promise<void> {
+  checkRunning();
+  const title = "whiteboard statistics";
+  await session.run("spawn", "foot", ...FOOT_STYLE, `--title=${title}`, "--font=monospace:size=20",
+    "--override=pad=24x24", process.execPath, BOARD_SCRIPT, "watch", url);
+  await session.waitWindow(title);
 }
 
 /** Ends the recording so that wf-recorder completes the file. */
@@ -858,15 +946,15 @@ async function finishRecording(recorder: Bun.Subprocess): Promise<void> {
   check(recorder.exitCode === 0, `wf-recorder failed with status ${recorder.exitCode ?? recorder.signalCode}`);
 }
 
-/** Checks the film and takes the stills. `lead` is how long it had run when the choreography began. */
-async function inspectFilm(out: string, lead: number) {
+/** Checks the film and takes the stills. `lead` is how long it had run when the choreography on `clock` began. */
+async function inspectFilm(out: string, lead: number, clock: Clock) {
   const { streams: [video], format } = JSON.parse(await capture(["ffprobe", "-v", "error", "-select_streams", "v:0",
     "-show_entries", "stream=codec_name,pix_fmt,width,height,avg_frame_rate:format=duration", "-of", "json", out]));
   const seconds = Number(format.duration);
-  check(video && Math.abs(seconds - (lead + ACT.end) / 1000) < 2, `unexpected film: ${JSON.stringify({ video, format })}`);
+  check(video && Math.abs(seconds - (lead + clock.real(ACT.end)) / 1000) < 2, `unexpected film: ${JSON.stringify({ video, format })}`);
   const stills = await Promise.all(STILLS_MS.map(async (ms, i) => {
     const still = `${out.replace(/\.mp4$/, "")}-s${i + 1}.png`;
-    await capture(["ffmpeg", "-v", "error", "-y", "-ss", String((lead + ms) / 1000), "-i", out, "-frames:v", "1", still]);
+    await capture(["ffmpeg", "-v", "error", "-y", "-ss", String((lead + clock.real(ms)) / 1000), "-i", out, "-frames:v", "1", still]);
     check(existsSync(still), `no frame at ${ms} ms`);
     return still;
   }));
@@ -909,19 +997,13 @@ async function main(options: Options, argos: string): Promise<void> {
     const { url } = JSON.parse(new TextDecoder().decode(banner.value));
     const observer = new Observer(url, broken.reject);
 
-    log(`whiteboard at ${url}; starting ${sessions.length} sessions with ${agents.length} Chromes`);
+    log(`whiteboard at ${url}; starting ${sessions.length} sessions and the first of ${agents.length} Chromes`);
+    // All sessions, because the viewer never looks for those that start after it.
     await Promise.all(sessions.map((session) => session.start()));
-    // The terminals stand in the middle rows, right of the Chromes.
-    const middle = Math.floor(sessions.length / 2);
-    const withTerminal = new Set([sessions[middle - 1], sessions[middle]]);
-    await Promise.all(sessions.map((session) =>
-      openWindows(session, agents.filter((agent) => agent.session === session), url, withTerminal.has(session))));
-    await observer.until("all peers", ({ peers }) => agents.every(({ name }) => peers.has(name)));
-    await Promise.all(agents.map((agent) => agent.calibrate(observer)));
-    // The operator's cursor waits in the corner until the takeover.
-    const gated = agents.find((agent) => agent.name === GATED)!;
-    await gated.pointer("move", [BOARD.w - 14, BOARD.h - 8]);
-    await Promise.all(agents.map((agent) => agent.session.run("wait-idle", String(agent.win.win_id), "--timeout-ms", "15000")));
+    const first = agents[0];
+    await openChrome(first, url);
+    await first.calibrate(observer);
+    await first.session.run("wait-idle", String(first.win.win_id), "--timeout-ms", "15000");
 
     // Only now, with everything warm, does the demo touch the desktop.
     const control = new Control(join(base, "control.log"));
@@ -950,8 +1032,13 @@ async function main(options: Options, argos: string): Promise<void> {
     await niriAction("set-column-width", "36%");
     await focusWindow(right.id);
     await niriAction("set-column-width", "64%");
-    await focusWindow(left.id);
-    await Bun.sleep(1_000); // niri's animations, and the viewer's first frames at its new size
+    // niri scrolls only as far as the focused column needs at its present width. So once both have their final
+    // widths, going left and right again brings the pair fully into view.
+    for (const window of [left, right, left]) {
+      await Bun.sleep(600);
+      await focusWindow(window.id);
+    }
+    await Bun.sleep(600);
     check(!hasEnded(viewer), "the argos viewer ended early");
 
     guard = guardPicture(output, target.id, new Set([left.id, right.id]), (what) => {
@@ -981,22 +1068,43 @@ async function main(options: Options, argos: string): Promise<void> {
     const lead = performance.now() - filming;
     log("recording");
     const jobs = assignJobs(agents, sessions[0]);
+    const performers: Promise<void>[] = [];
+    const begin = (agent: Agent) => {
+      const performer = agent.perform(clock, jobs.get(agent)!);
+      performer.catch(broken.reject); // at once, though it is awaited only at the end
+      performers.push(performer);
+    };
+    begin(first);
+    let complete = false;
+    const crew = scaleOut(clock, control, observer, planStages(sessions, agents), url, (agent) => {
+      // The operator's cursor waits in the corner until the takeover.
+      if (agent.name === GATED) void agent.pointer("move", [BOARD.w - 14, BOARD.h - 8]).catch(broken.reject);
+      else begin(agent);
+    }).then(() => { complete = true; });
     await Promise.all([
-      introduce(clock, control, sessions),
-      ...agents.map(async (agent) => {
-        if (agent === gated) await takeover(clock, control, observer, agent);
-        await agent.perform(clock, jobs.get(agent)!);
+      introduce(clock, control, first, url),
+      crew,
+      clock.at(HOLD_MS).then(async () => {
+        if (complete) return;
+        log("the choreography waits for the last windows");
+        await clock.hold(crew);
+      }),
+      crew.then(async () => {
+        const gated = agents.find((agent) => agent.name === GATED)!;
+        await takeover(clock, control, observer, gated);
+        begin(gated);
       }),
       dropBomb(clock, control, sessions, orphans),
       maximize(clock, control, right.id),
     ]);
+    await Promise.all(performers);
     await clock.at(ACT.end);
     await finishRecording(film);
 
     const planned = [...jobs.values()].flat().length;
     const drawn = [...observer.board.strokes.values()].filter((stroke) => stroke.done).length;
     log(`recorded; ${drawn} of ${planned} strokes finished`);
-    return { lead, drawn, planned };
+    return { lead, clock, drawn, planned };
   };
 
   const problems: string[] = [];
@@ -1031,9 +1139,9 @@ async function main(options: Options, argos: string): Promise<void> {
     }
   }
   if (recorded) {
-    const { lead, drawn, planned } = recorded;
+    const { lead, clock, drawn, planned } = recorded;
     await step("inspect the film", async () =>
-      console.log(JSON.stringify({ out: options.out, ...(await inspectFilm(options.out, lead)), strokes: drawn, planned })));
+      console.log(JSON.stringify({ out: options.out, ...(await inspectFilm(options.out, lead, clock)), strokes: drawn, planned })));
   }
   check(problems.length === 0, problems.join("\ndemo: "));
   log("stopped; no process left behind");
@@ -1061,24 +1169,39 @@ function rehearse(options: Options): void {
   const agents = Array.from({ length: options.sessions * options.chromesPerSession }, (_, i) =>
     new Agent(i + 1, sessions[Math.floor(i / options.chromesPerSession)]));
   const jobs = assignJobs(agents, sessions[0]);
-  let late = 0;
+  // When each agent can start to draw, if every window takes WINDOW_MS to open.
+  const WINDOW_MS = 1_300;
+  const joins = new Map<Agent, number>([[agents[0], 0]]);
+  let crewed = 0;
+  for (const stage of planStages(sessions, agents)) {
+    stage.agents.forEach((agent, i) => joins.set(agent, stage.at + (i + 1) * WINDOW_MS));
+    crewed = Math.max(crewed, stage.at + (stage.agents.length + Number(stage.terminal)) * WINDOW_MS);
+  }
+  joins.set(agents.find((agent) => agent.name === GATED)!, ACT.takeover + 8_500);
+  if (crewed > HOLD_MS) log(`with ${agents.length} Chromes, the film waits for windows before act 3`);
   for (const [agent, own] of jobs) {
-    let free = agent.name === GATED ? ACT.takeover + 4_000 : 0;
+    let free = joins.get(agent)!;
     for (const job of own) {
       check(job.path.every(([x, y]) => x >= 0 && x <= BOARD.w && y >= 0 && y <= BOARD.h), `${agent.name} draws off the board`);
       const start = Math.max(job.at, free + 250);
-      if (start - job.at > 250 && agent.name !== GATED) late += 1;
+      const inFinale = FINALE.some(({ at }) => job.at >= at);
+      check(!inFinale || start - job.at < 300 || agents.length < 8, `${agent.name} comes late to the finale`);
       free = start + job.ms + 60 * (job.label?.length ?? 0) + 100;
     }
-    check(free <= ACT.end || agents.length < 8, `${agent.name} is not done in time`);
+    const last = agent.session === sessions[0] ? ACT.bomb : ACT.end;
+    check(free <= last || agents.length < 8, `${agent.name} is not done in time`);
   }
-  if (late > 0) log(`with ${agents.length} Chromes, ${late} strokes come later than planned`);
   check(processes().some(({ pid }) => pid === process.pid), "cannot read the process table");
 
   const missing = TOOLS.filter((tool) => !Bun.which(tool));
   if (!options.argos) missing.unshift("argos (give --argos-bin)");
   if (missing.length > 0) log(`a real run still needs: ${missing.join(", ")}`);
-  console.log(JSON.stringify({ dry_run: "ok", ...options, strokes: [...jobs.values()].flat().length, seconds: ACT.end / 1000, missing }));
+  const starts = [0, ACT.scale, ACT.takeover, ACT.crash, ACT.maximize, ACT.end];
+  const acts = STILLS_MS.map((still, i) => {
+    check(starts[i] < still && still < starts[i + 1], `still ${i + 1} is not in its act`);
+    return [starts[i] / 1000, starts[i + 1] / 1000];
+  });
+  console.log(JSON.stringify({ dry_run: "ok", ...options, acts, crewed: crewed / 1000, strokes: [...jobs.values()].flat().length, seconds: ACT.end / 1000, missing }));
 }
 
 let options: Options;
