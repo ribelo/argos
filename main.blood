@@ -1,4 +1,5 @@
-/// The `argos` program: runs a session daemon, sends one request to a running one, or exports a journal.
+/// The `argos` program: runs a session daemon, sends one request to a running one, shows one in a window, or
+/// exports a journal.
 namespace argos
 
 priv const EXIT_FAILURE: u8 = 1
@@ -36,6 +37,20 @@ pub fn main() -> u8
     match command {
         .Start { session, runtime_dir } => provide { bwl.ScmSys, bwl.SocketIo.Live } {
             finish(try serve_session(session, runtime_dir))
+        }
+        .Attach { session, win_id, fps, width, height, display, .. } => provide { bwl.ScmSys } {
+            finish(try {
+                run_attach(AttachConfig {
+                    // The daemon, which runs in another directory, writes frames beside this path.
+                    rpc_socket: absolute_path(command_socket(command)?),
+                    session: session.clone(),
+                    host_display: display.clone(),
+                    initial_win_id: win_id,
+                    fps,
+                    width,
+                    height,
+                })?
+            })
         }
         .ExportScript { journal_path } => finish(try export_script(journal_path))
         _ => match (try send_command(command)) {
@@ -151,7 +166,7 @@ priv fn command_socket(command: CliCommand) -> str needs { std.sys.Env } fails {
         | .Click { session, socket, .. } | .Scroll { session, socket, .. } | .WaitDamage { session, socket, .. }
         | .WaitIdle { session, socket, .. } | .WaitWindow { session, socket, .. }
         | .ClipboardGet { session, socket, .. } | .ClipboardSet { session, socket, .. }
-        | .Spawn { session, socket, .. } => resolve_rpc_socket(session, socket)?
+        | .Spawn { session, socket, .. } | .Attach { session, socket, .. } => resolve_rpc_socket(session, socket)?
         .Start { .. } | .ExportScript { .. } => fail .InvalidParams { detail: "the command has no socket" }
     }
 }

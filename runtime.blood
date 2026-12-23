@@ -88,6 +88,15 @@ pub enum CliCommand {
     ClipboardGet { session: str, socket: Option<str>, mime: str }
     ClipboardSet { session: str, socket: Option<str>, mime: str, text: str }
     Spawn { session: str, socket: Option<str>, isolate_browser: bool, argv: Vec<str> }
+    Attach {
+        session: str
+        socket: Option<str>
+        win_id: Option<u64>
+        fps: u32
+        width: u32
+        height: u32
+        display: Option<str>
+    }
     ExportScript { journal_path: str }
 }
 

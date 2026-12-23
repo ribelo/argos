@@ -695,9 +695,12 @@ priv fn ArgosDaemon.run_request(
         if handled is .Waiting { .. } && !may_wait {
             fail ArgosError.InvalidParams { detail: "'${req.method}' cannot run in a batch or as a notification" }
         }
-        // A replayed shutdown would end the session that replays it, and a viewer asks for frames all the time.
-        if !(handled is .Unknown) && !(req.method is "shutdown" | "viewer_frame") {
-            d.record_request(d.actor_of(fd, req.method), req, handled)?
+        // A replayed shutdown would end the session that replays it, and an attached viewer polls
+        // `windows` and `viewer_frame` at its frame rate.
+        let actor = d.actor_of(fd, req.method)
+        let viewer_poll = actor == .HumanAttach && req.method == "windows"
+        if !(handled is .Unknown) && !(req.method is "shutdown" | "viewer_frame") && !viewer_poll {
+            d.record_request(actor, req, handled)?
         }
         handled
     }

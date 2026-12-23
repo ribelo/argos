@@ -1,0 +1,432 @@
+/// Live test of `argos attach`: the built program shows one session in a window of another one.
+namespace argos
+
+/// Blue page with a yellow heading, a text field and a button.
+priv const INNER_PAGE: str = "data:text/html;charset=utf-8,<title>ARGOS_INNER</title><body style='margin:0;background:%231e40af'><h1 style='margin:30px;color:%23facc15;font:bold 62px sans-serif'>ARGOS_INNER_CHROME</h1><input style='margin:30px;width:400px;height:60px;font-size:30px' value='text field'><button style='height:66px;font-size:30px'>Button</button>"
+
+/// How long the viewer, or an application, may take to show the effect of a step.
+priv const EFFECT_LIMIT_NS: u64 = 20_000_000_000
+
+/// Two sessions in this process. A program in `outer` talks to `inner`, so both must keep running.
+priv linear struct NestedSessions {
+    outer: ArgosDaemon
+    inner: ArgosDaemon
+}
+
+@derive(Copy)
+priv enum Side {
+    Outer
+    Inner
+}
+
+priv fn NestedSessions.start(outer_paths: SessionPaths, inner_paths: SessionPaths) -> NestedSessions
+    needs {
+        std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process,
+        bwl.ScmSys, bwl.SocketIo
+    }
+    fails { ArgosError }
+{
+    // Smaller than the viewer, so that the border of a window shows around it at zoom one.
+    let small = DaemonConfig { paths: inner_paths.clone(), default_window_w: 900, default_window_h: 600 }
+    let inner = ArgosDaemon.start(small)?
+    errdefer ArgosDaemon.close(move inner)
+    let outer = ArgosDaemon.start(DaemonConfig { paths: outer_paths.clone() })?
+    NestedSessions { outer: move outer, inner: move inner }
+}
+
+/// Ends the outer session first, because its viewer talks to the inner one.
+priv fn NestedSessions.close(move n: NestedSessions)
+    needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Process, bwl.SocketIo }
+{
+    let NestedSessions { outer, inner } = move n
+    ArgosDaemon.close(move outer)
+    ArgosDaemon.close(move inner)
+}
+
+priv fn NestedSessions.turn(mut n: NestedSessions)
+    needs {
+        std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env,
+        bwl.ScmSys, bwl.SocketIo
+    }
+    fails { ArgosError }
+{
+    let _ = n.outer.step(.Some(2_000_000))?
+    let _ = n.inner.step(.Some(2_000_000))?
+}
+
+priv fn NestedSessions.respond(mut n: NestedSessions, side: Side, method: str, params_json: str) -> jsonrpc.Response
+    needs {
+        std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env,
+        bwl.ScmSys, bwl.SocketIo
+    }
+    fails { ArgosError, std.sys.IoError, std.Malformed, jsonrpc.Error }
+{
+    let path = match side {
+        .Outer => n.outer.config.paths.rpc_socket.clone()
+        .Inner => n.inner.config.paths.rpc_socket.clone()
+    }
+    let request = jsonrpc.Request.with_params_raw(.Int { value: 5 }, method.clone(), params_json.clone())?
+    let line = jsonrpc.encode_request(request)?
+    let fd = std.sys.Unix.connect(path)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, "$line\n")?
+    std.sys.Net.set_nonblocking(fd, true)?
+    let reply = std.bytes.Bytes.new()
+    let start = std.sys.Clock.now()
+    while std.sys.Clock.now() - start < REPLY_LIMIT_NS {
+        n.turn()?
+        // Nothing to read yet is the usual answer.
+        let _ = try std.sys.Net.recv_upto(fd, mut reply, 1_048_576)
+        if reply.len() > 0 && reply.view_of()[reply.len() - 1] == '\n' {
+            return jsonrpc.parse_response(reply.to_str()?)?
+        }
+    }
+    fail ArgosError.Timeout { op: "reply to $line" }
+}
+
+/// The error code of a call, or `0` when it succeeded.
+priv fn NestedSessions.code(mut n: NestedSessions, side: Side, method: str, params_json: str) -> i32
+    needs {
+        std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env,
+        bwl.ScmSys, bwl.SocketIo
+    }
+    fails { ArgosError, std.sys.IoError, std.Malformed, jsonrpc.Error }
+{
+    match n.respond(side, method, params_json)?.error() {
+        .Some(e) => e.code
+        .None => 0
+    }
+}
+
+/// Polls the windows of one session until `done` accepts them.
+priv fn NestedSessions.await_windows(mut n: NestedSessions, side: Side, what: str, done: (Vec<WindowInfo>) -> bool) -> Vec<WindowInfo>
+    needs {
+        std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env,
+        bwl.ScmSys, bwl.SocketIo
+    }
+    fails { ArgosError, std.sys.IoError, std.Malformed, jsonrpc.Error }
+{
+    let start = std.sys.Clock.now()
+    while std.sys.Clock.now() - start < EFFECT_LIMIT_NS {
+        let windows: Vec<WindowInfo> = n.respond(side, "windows", "{}")?.decode_result()?
+        if done(windows) {
+            return windows
+        }
+        for _ in 0..5 { n.turn()? }
+    }
+    fail ArgosError.Timeout { op: what.clone() }
+}
+
+priv fn NestedSessions.settled(mut n: NestedSessions, side: Side, win_id: u64) -> WindowInfo
+    needs {
+        std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env,
+        bwl.ScmSys, bwl.SocketIo
+    }
+    fails { ArgosError, std.sys.IoError, std.Malformed, jsonrpc.Error }
+{
+    let idle = std.json.encode(WaitIdleParams { win_id, quiet_ms: 400, timeout_ms: 15000 })
+    n.respond(side, "wait_idle", idle)?.decode_result()?
+}
+
+priv fn NestedSessions.picture(mut n: NestedSessions, side: Side, win_id: u64, path: str) -> image.Image
+    needs {
+        std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env,
+        bwl.ScmSys, bwl.SocketIo
+    }
+    fails { ArgosError, std.sys.IoError, std.Malformed, jsonrpc.Error, image.Error }
+{
+    let shot = std.json.encode(ShotParams { win_id, out_path: .Some(path.clone()) })
+    let _: ShotResult = n.respond(side, "shot", shot)?.decode_result()?
+    image.decode(std.sys.Fs.read(path)?, image.Caps {})?
+}
+
+/// Starts `argos attach` with `extra` arguments inside the outer session. Its exit status goes to
+/// `status_path` and its messages to `status_path`.err.
+priv fn NestedSessions.start_viewer(mut n: NestedSessions, program: str, status_path: str, extra: [str])
+    needs {
+        std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env,
+        bwl.ScmSys, bwl.SocketIo
+    }
+    fails { ArgosError, std.sys.IoError, std.Malformed, jsonrpc.Error }
+{
+    let script = "\"$@\" 2>\"$0.err\"; echo $? >\"$0\""
+    let socket = n.inner.config.paths.rpc_socket.clone()
+    let argv: Vec<str> = [
+        "sh", "-c", script, status_path.clone(), program.clone(), "--session", "inner", "--socket", socket,
+        "attach", "--fps", "30", "--width", "1280", "--height", "800",
+    ]
+    for arg in extra {
+        argv.push(arg.clone())
+    }
+    let _: SpawnResult = n.respond(.Outer, "spawn", std.json.encode(SpawnParams { argv }))?.decode_result()?
+}
+
+/// Waits for the viewer to exit, and returns its status and messages.
+priv fn NestedSessions.viewer_status(mut n: NestedSessions, status_path: str) -> (str, str)
+    needs {
+        std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env,
+        bwl.ScmSys, bwl.SocketIo
+    }
+    fails { ArgosError, std.sys.IoError, std.Malformed }
+{
+    let start = std.sys.Clock.now()
+    while std.sys.Clock.now() - start < EFFECT_LIMIT_NS {
+        n.turn()?
+        let status = std.sys.Fs.read_text(status_path) ?? ""
+        if status.ends_with("\n") {
+            return (status.trim(), std.sys.Fs.read_text("$status_path.err")?)
+        }
+    }
+    fail ArgosError.Timeout { op: "viewer exit" }
+}
+
+/// How many pixels of `img` have exactly this color.
+priv fn count_color(img: image.Image, r: u8, g: u8, b: u8) -> u64 {
+    let found: u64 = 0
+    for i in 0..img.pixels.len() / 4 {
+        let at = i * 4
+        if img.pixels[at] == r && img.pixels[at + 1] == g && img.pixels[at + 2] == b {
+            found += 1
+        }
+    }
+    found
+}
+
+/// Compares the opaque pixels of `part` with those of `whole` around its middle: how many are equal, and
+/// how many differ.
+priv fn compare_centered(whole: image.Image, part: image.Image) -> (u64, u64) {
+    let left = (whole.w - part.w + 1) / 2
+    let top = (whole.h - part.h + 1) / 2
+    let equal: u64 = 0
+    let different: u64 = 0
+    for y in 0..part.h {
+        for x in 0..part.w {
+            let from = ((y * part.w + x) * 4).to_u64()
+            let to = (((y + top) * whole.w + x + left) * 4).to_u64()
+            if part.pixels[from + 3] != 255 {
+                continue
+            }
+            if part.pixels[from..from + 3] == whole.pixels[to..to + 3] {
+                equal += 1
+            } else {
+                different += 1
+            }
+        }
+    }
+    (equal, different)
+}
+
+priv fn window_of_app(windows: Vec<WindowInfo>, app_id: str) -> Option<WindowInfo> {
+    for w in windows {
+        if w.app_id.contains(app_id) { return .Some(w.clone()) }
+    }
+    .None
+}
+
+/// Whether a human controls `win_id`.
+priv fn is_held(windows: Vec<WindowInfo>, win_id: u64) -> bool {
+    windows.find_index({ w => w.win_id == win_id && w.human_control }).is_some()
+}
+
+priv fn build_argos(out: str, db: str) needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let cmd = std.sys.argv_command(["blood", "--db", db.clone(), "build", "argos.main", "-o", out.clone()])
+    let built = std.sys.Process.run_status(cmd)?
+    if !(built.status is .Code { code: 0 }) {
+        std.sys.Stdio.eprintln("${built.stdout}${built.stderr}")
+    }
+    assert built.status is .Code { code: 0 }
+}
+
+@timeout(ms: 300000)
+test "attach live: argos in argos shows foot and Chrome, takes a window over, and detaches without harm" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live
+    } {
+        let dir = std.r#test.TempDir.with_prefix("argos-n")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let program = std.path.join(dir.path(), "argos")
+        build_argos(program, proof_path("argos-attach-bin-db", dir.path()))?
+
+        let sockets: Vec<str> = []
+        {
+            let outer_paths = SessionPaths.resolve("outer", dir.path())?
+            let inner_paths = SessionPaths.resolve("inner", dir.path())?
+            for paths in [outer_paths.clone(), inner_paths.clone()] {
+                sockets.push(paths.rpc_socket.clone())
+                sockets.push(paths.wayland_socket.clone())
+            }
+            let n = NestedSessions.start(outer_paths, inner_paths)?
+            defer NestedSessions.close(move n)
+
+            let typed_path = std.path.join(dir.path(), "typed")
+            let script = "printf '\\033[1;32mARGOS_INNER_FOOT\\033[0m\\n'; exec cat >\"$0\""
+            let foot_argv: Vec<str> = [
+                "foot", "--config", "/dev/null", "--override", "main.font=monospace:size=28", "--", "sh", "-c", script,
+                typed_path.clone(),
+            ]
+            let chrome_argv: Vec<str> = ["google-chrome-stable", INNER_PAGE]
+            for argv in [foot_argv, chrome_argv] {
+                assert n.code(.Inner, "spawn", std.json.encode(SpawnParams { argv: argv.clone() }))? == 0
+            }
+            let foot_wait = std.json.encode(WaitWindowParams { app_id: .Some("foot"), timeout_ms: 20000 })
+            let foot: WindowInfo = n.respond(.Inner, "wait_window", foot_wait)?.decode_result()?
+            let chrome_wait = std.json.encode(WaitWindowParams { title: .Some("ARGOS_INNER"), timeout_ms: 30000 })
+            let chrome: WindowInfo = n.respond(.Inner, "wait_window", chrome_wait)?.decode_result()?
+            for _ in 0..20 {
+                n.settled(.Inner, chrome.win_id)?
+                if page_pixels(n.picture(.Inner, chrome.win_id, std.path.join(dir.path(), "chrome.png"))?).1 > 500 {
+                    break
+                }
+            }
+            foot = n.settled(.Inner, foot.win_id)?
+            std.sys.Stdio.eprintln("inner foot: $foot\ninner chrome: $chrome")
+
+            let before: SessionInfoResult = n.respond(.Inner, "session_info", "{}")?.decode_result()?
+            assert !before.human_attached && before.window_count == 2
+            let status_path = std.path.join(dir.path(), "status-1")
+            n.start_viewer(program, status_path, [])?
+            let viewer_wait = std.json.encode(WaitWindowParams { app_id: .Some("argos-attach"), timeout_ms: 20000 })
+            let viewer: WindowInfo = n.respond(.Outer, "wait_window", viewer_wait)?.decode_result()?
+            let _ = n.settled(.Outer, viewer.win_id)?
+            assert viewer.title == "argos: inner" && viewer.width == 1280 && viewer.height == 800
+
+            let overview_path = proof_path("argos-nested-overview-proof.png", dir.path())
+            let overview = n.picture(.Outer, viewer.win_id, overview_path)?
+            let (blue, yellow) = page_pixels(overview)
+            let backdrop = count_color(overview, 0x1e, 0x23, 0x26)
+            std.sys.Stdio.eprintln(
+                "overview: ${distinct_pixels(overview)} colours, $backdrop backdrop, $blue blue, $yellow yellow",
+            )
+            assert overview.w == 1280 && overview.h == 800
+            assert backdrop > 100_000 && blue > 30_000 && yellow > 200 && distinct_pixels(overview) > 100
+            assert count_color(overview, 0xe6, 0x98, 0x75) == 0
+            let during: SessionInfoResult = n.respond(.Inner, "session_info", "{}")?.decode_result()?
+            assert during.human_attached
+
+            // Where the viewer's fitted overview shows the middle of foot.
+            let windows: Vec<WindowInfo> = n.respond(.Inner, "windows", "{}")?.decode_result()?
+            let layout = CanvasLayout.new(CanvasConfig {})
+            for w in windows {
+                let rect = CanvasRect { x: w.canvas_x, y: w.canvas_y, w: w.width.to_f64(), h: w.height.to_f64() }
+                layout.nodes.push(TileNode { win_id: WinId { raw: w.win_id }, rect, parent: .None, group: 0 })
+            }
+            let .Some(tile) = layout.window_rect(WinId { raw: foot.win_id }) else { fail std.NotFound {} }
+            let camera = overview_camera(layout, 1280, 800)
+            let (x, y) = camera.world_to_screen(tile.x + tile.w * 0.5, tile.y + tile.h * 0.5, 1280.0, 800.0)
+            let click = PointerParams { win_id: viewer.win_id, kind: "click", x, y }
+            let agent_key = std.json.encode(KeyParams { win_id: foot.win_id, key: "x" })
+            assert n.code(.Outer, "pointer", std.json.encode(click))? == 0
+            let foot_id = foot.win_id
+            n.await_windows(.Inner, "takeover of foot") { all => is_held(all, foot_id) }?
+            let _ = n.settled(.Outer, viewer.win_id)?
+            assert n.code(.Inner, "key", agent_key)? == -32002
+            assert n.code(.Inner, "type", std.json.encode(TypeParams { win_id: foot_id, text: "x" }))? == -32002
+            // Only foot is taken over, not Chrome.
+            let shift = std.json.encode(KeyParams { win_id: chrome.win_id, key: "Shift" })
+            assert n.code(.Inner, "key", shift)? == 0
+
+            let takeover_path = proof_path("argos-nested-takeover-proof.png", dir.path())
+            let takeover = n.picture(.Outer, viewer.win_id, takeover_path)?
+            let foot_shot = n.picture(.Inner, foot_id, std.path.join(dir.path(), "foot.png"))?
+            let (equal, different) = compare_centered(takeover, foot_shot)
+            let coral = count_color(takeover, 0xe6, 0x98, 0x75)
+            std.sys.Stdio.eprintln("takeover: $equal pixels as in foot, $different others, $coral coral")
+            assert different == 0 && equal > 400_000 && coral > 2_000
+
+            // Keys and modifiers reach the application itself.
+            let seq = n.settled(.Inner, foot_id)?.damage_seq
+            assert n.code(.Outer, "key", std.json.encode(KeyParams { win_id: viewer.win_id, key: "a" }))? == 0
+            let damage = std.json.encode(WaitDamageParams { win_id: foot_id, since_seq: seq })
+            let after: WindowInfo = n.respond(.Inner, "wait_damage", damage)?.decode_result()?
+            std.sys.Stdio.eprintln("human key: foot seq $seq -> ${after.damage_seq}")
+            assert after.damage_seq > seq
+            for key in [
+                KeyParams { win_id: viewer.win_id, key: "b", mods: ["Shift"] },
+                KeyParams { win_id: viewer.win_id, key: "Return" },
+            ] {
+                assert n.code(.Outer, "key", std.json.encode(key))? == 0
+            }
+            let typed_start = std.sys.Clock.now()
+            while (std.sys.Fs.read_text(typed_path) ?? "").is_empty() && std.sys.Clock.now() - typed_start < EFFECT_LIMIT_NS {
+                n.turn()?
+            }
+            assert std.sys.Fs.read_text(typed_path)? == "aB\n"
+
+            let release = KeyParams { win_id: viewer.win_id, key: "Escape", mods: ["Ctrl", "Shift"] }
+            assert n.code(.Outer, "key", std.json.encode(release))? == 0
+            n.await_windows(.Inner, "release of foot") { all => !all.any({ w => w.human_control }) }?
+            let still: SessionInfoResult = n.respond(.Inner, "session_info", "{}")?.decode_result()?
+            assert still.human_attached
+            assert n.code(.Outer, "key", std.json.encode(KeyParams { win_id: viewer.win_id, key: "Escape" }))? == 0
+            n.await_windows(.Outer, "viewer window to close") { all => all.is_empty() }?
+            let ended = n.viewer_status(status_path)?
+            assert ended == ("0", "")
+            assert_unharmed(mut n, [foot.clone(), chrome.clone()])?
+            // No modifier of the human stays held: the agent types a plain letter.
+            assert n.code(.Inner, "key", agent_key)? == 0
+            assert n.code(.Inner, "key", std.json.encode(KeyParams { win_id: foot_id, key: "Return" }))? == 0
+            typed_start = std.sys.Clock.now()
+            while std.sys.Fs.read_text(typed_path)?.len() < 5 && std.sys.Clock.now() - typed_start < EFFECT_LIMIT_NS {
+                n.turn()?
+            }
+            assert std.sys.Fs.read_text(typed_path)? == "aB\nx\n"
+
+            // A viewer that starts in takeover releases the window when it is killed.
+            let killed_path = std.path.join(dir.path(), "status-2")
+            n.start_viewer(program, killed_path, ["--win-id", "${chrome.win_id}"])?
+            let second: WindowInfo = n.respond(.Outer, "wait_window", viewer_wait)?.decode_result()?
+            let chrome_id = chrome.win_id
+            n.await_windows(.Inner, "takeover of Chrome") { all => is_held(all, chrome_id) }?
+            std.sys.Process.kill(second.pid.to_u64(), std.os.SIGTERM)?
+            assert n.viewer_status(killed_path)? == ("0", "")
+            assert_unharmed(mut n, [foot.clone(), chrome.clone()])?
+
+            let missing_path = std.path.join(dir.path(), "status-3")
+            n.start_viewer(program, missing_path, ["--win-id", "999"])?
+            let (status, message) = n.viewer_status(missing_path)?
+            std.sys.Stdio.eprintln("missing window: status $status, $message")
+            assert status == "1" && message.contains("999")
+
+            for entry in std.sys.Fs.list(n.inner.config.paths.runtime_dir)? {
+                assert !entry.name.starts_with("frame-")
+            }
+            let journal = std.sys.Fs.read_text(n.inner.config.paths.journal_path)?
+            let polls: u64 = 0
+            for line in journal.lines() {
+                if line.contains("\"method\":\"windows\"") { polls += 1 }
+            }
+            std.sys.Stdio.eprintln("inner journal: ${journal.len()} bytes, $polls 'windows' records")
+        }
+        for socket in sockets {
+            assert !std.sys.Fs.exists(socket)?
+        }
+        let left = processes_naming(dir.path())?
+        for _ in 0..100 {
+            if left == 0 {
+                break
+            }
+            std.sys.Clock.sleep(std.time.millis(50))
+            left = processes_naming(dir.path())?
+        }
+        assert left == 0
+    }
+}
+
+/// Nobody is attached, no window is locked, and `apps` still run in the inner session.
+priv fn assert_unharmed(mut n: NestedSessions, apps: Vec<WindowInfo>)
+    needs {
+        std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env,
+        bwl.ScmSys, bwl.SocketIo
+    }
+    fails { ArgosError, std.sys.IoError, std.Malformed, jsonrpc.Error }
+{
+    let info: SessionInfoResult = n.respond(.Inner, "session_info", "{}")?.decode_result()?
+    assert !info.human_attached
+    let windows: Vec<WindowInfo> = n.respond(.Inner, "windows", "{}")?.decode_result()?
+    assert windows.len() == apps.len()
+    for app in apps {
+        let at = windows.find_index({ w => w.win_id == app.win_id && w.mapped && !w.human_control })
+        assert at.is_some() && !test_pid_gone(app.pid)
+    }
+}

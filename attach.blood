@@ -1,0 +1,512 @@
+/// The `argos attach` viewer: shows a session's canvas in a window of the host compositor and sends human
+/// input back to the daemon.
+///
+/// One thread runs everything. Input goes to the daemon as it arrives; the canvas is polled and redrawn at
+/// most `fps` times a second, so that a viewer inside the session it shows cannot feed on its own damage.
+namespace argos
+
+/// The host window's token in the viewer's poller.
+priv const HOST_WINDOW_TOKEN: u64 = 1
+
+/// The control socket's token in the poller of a [[ViewerLink]].
+priv const LINK_TOKEN: u64 = 1
+
+/// How long the daemon may take to answer one request.
+priv const LINK_REPLY_LIMIT_MS: u64 = 5_000
+
+/// Longest wait of one turn, which bounds how late a signal is noticed.
+priv const SIGNAL_CHECK_MS: u64 = 50
+
+/// The viewer's connection to the daemon. The daemon holds the human's locks only while it is open.
+priv linear struct ViewerLink {
+    sock: std.os.Fd
+    poller: std.sys.Poller
+    ready: Vec<std.sys.PollEvent>
+    rx: std.bytes.Bytes
+    next_id: i64
+}
+
+/// What the viewer shows.
+priv struct ViewerScene {
+    ctrl: AttachController
+    layout: CanvasLayout
+    /// The latest frame of each window, in drawing order. `frame.damage_seq` says which one it is.
+    tiles: Vec<CanvasTileFrame>
+    /// Where the corner of each window's frame lies on its root surface.
+    origins: Map<u64, (i32, i32)>
+    /// Prefix of the files through which the daemon hands over pixels.
+    scratch: str
+    /// Whether the tiles changed since the last drawing.
+    dirty: bool
+    /// The view last drawn.
+    drawn: Option<(Camera, u32, u32)>
+}
+
+/// Shows the session behind `config.rpc_socket` until the human detaches, the window closes, or SIGINT or
+/// SIGTERM arrives. The daemon and its applications go on running.
+///
+/// Fails `WindowNotFound` when `config.initial_win_id` is not mapped, and `BackendError` when the
+/// daemon or the host compositor breaks the connection off.
+pub fn run_attach(config: AttachConfig)
+    needs {
+        std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Signals, bwl.ScmSys
+    }
+    fails { ArgosError }
+{
+    // Watched before any lock is taken, so that a signal always releases it.
+    let signals = std.sys.Signals.open([.Int, .Term]) catch { e => fail io_error("watch signals", e) }
+    defer { std.sys.Signals.close(move signals) ?? () }
+    let link = ViewerLink.connect(config.rpc_socket)?
+    defer ViewerLink.close(move link)
+    link.call("viewer_attach", "{}")?
+    let scene = ViewerScene {
+        ctrl: AttachController.new(config.width, config.height, .None, CanvasLayout.new(CanvasConfig {})),
+        layout: CanvasLayout.new(CanvasConfig {}),
+        tiles: [],
+        origins: Map.new(),
+        scratch: scratch_prefix(config.rpc_socket)?,
+        dirty: true,
+        drawn: .None,
+    }
+    let mapped = scene.refresh(mut link)?
+    if config.initial_win_id is .Some(win_id) && !mapped.contains(win_id) {
+        fail .WindowNotFound { win_id }
+    }
+
+    let poller = std.sys.Poll.open() catch { e => fail io_error("open a poller", e) }
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    let window = open_host_window(config, mut poller)?
+    defer bwl.WaylandWindow.close(move window, mut poller)
+    let (width, height) = window.size()
+    let target: Option<WinId> = config.initial_win_id.map { move raw => WinId { raw } }
+    scene.ctrl = AttachController.new(width, height, target, scene.layout)
+    if scene.ctrl.mode is .Takeover { win_id } {
+        link.call("human_control", std.json.encode(HumanControlParams { win_id: .Some(win_id.raw), active: true }))?
+    }
+    show_canvas(config, signals, mut link, mut scene, mut window, mut poller)?
+    // Closing the connection detaches as well, so a daemon that is just gone is no failure.
+    link.call("viewer_detach", "{}") ?? ()
+}
+
+/// The loop of the viewer. Returns once it released every window.
+priv fn show_canvas(
+    config: AttachConfig,
+    signals: std.sys.SignalWatcher,
+    mut link: ViewerLink,
+    mut scene: ViewerScene,
+    mut window: bwl.WaylandWindow,
+    mut poller: std.sys.Poller,
+)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Signals, bwl.ScmSys }
+    fails { ArgosError }
+{
+    let interval_ms = 1_000 / std.num.clamp(config.fps, 1, 120).to_u64()
+    let next_frame_ms = monotonic_ms()
+    // Whether the host still owes the `FrameDone` of the last frame.
+    let host_busy = false
+    let events: Vec<bwl.ClientEvent> = []
+    let commands: Vec<AttachCommand> = []
+    loop {
+        let arrived = std.sys.Signals.try_recv(signals) catch { e => fail io_error("read signals", e) }
+        if arrived.is_some() {
+            scene.ctrl.on_detach(mut commands)
+        }
+        for event in events {
+            match event {
+                .FrameDone { .. } => host_busy = false
+                .Configured { .. } => {
+                    let (width, height) = window.size()
+                    if width != scene.ctrl.viewport_w || height != scene.ctrl.viewport_h {
+                        scene.ctrl.on_resize(width, height, scene.layout)
+                        // The host waits for a frame of the new size, even while it shows none.
+                        host_busy = false
+                    }
+                }
+                .Modifiers { depressed, latched, locked, group } => {
+                    scene.ctrl.on_modifiers(depressed)
+                    if scene.ctrl.mode is .Takeover { win_id } {
+                        link.send_modifiers(win_id.raw, depressed, latched, locked, group)?
+                    }
+                }
+                _ => scene.on_input(event, mut commands)
+            }
+            if link.run_commands(mut commands)? {
+                return
+            }
+        }
+        if link.run_commands(mut commands)? {
+            return
+        }
+
+        let now = monotonic_ms()
+        if !host_busy && now >= next_frame_ms {
+            next_frame_ms = now + interval_ms
+            scene.refresh(mut link)?
+            if scene.needs_drawing() {
+                let frame = scene.draw(config.theme)
+                let canvas = bwl.PixelCanvas { width: frame.width, height: frame.height, rgba: frame.rgba }
+                window.present_rgba(canvas) catch { e => fail client_error(e) }
+                host_busy = true
+            }
+            now = monotonic_ms()
+        }
+        // An overdue frame waits for the host, whose `FrameDone` ends the wait.
+        let wait_ms = if now < next_frame_ms { next_frame_ms - now } else { interval_ms }
+        window.step(mut poller, .Some(std.num.min(wait_ms, SIGNAL_CHECK_MS) * 1_000_000), mut events) catch {
+            e => fail client_error(e)
+        }
+    }
+}
+
+priv fn client_error(e: bwl.ClientError) -> ArgosError {
+    let detail = match e {
+        .MissingDisplay => "no host compositor: WAYLAND_DISPLAY and XDG_RUNTIME_DIR must be set, or pass --display"
+        .Io { detail } => "host compositor: $detail"
+        .Protocol { detail } => "host compositor broke the protocol: $detail"
+        .MissingGlobal { interface } => "host compositor has no $interface"
+        .InvalidFrame { detail } => "cannot present $detail"
+    }
+    ArgosError.BackendError { detail }
+}
+
+/// Opens the viewer window on `config.host_display`, or on the compositor the environment names.
+priv fn open_host_window(config: AttachConfig, mut poller: std.sys.Poller) -> bwl.WaylandWindow
+    needs { std.sys.Env, std.sys.Poll, std.sys.Unix, std.sys.Net, bwl.ScmSys }
+    fails { ArgosError }
+{
+    let shape = bwl.ClientWindowConfig {
+        title: "argos: ${config.session}",
+        app_id: "argos-attach",
+        width: config.width,
+        height: config.height,
+    }
+    let token = std.sys.Token { raw: HOST_WINDOW_TOKEN }
+    try {
+        match config.host_display {
+            .Some(display) => {
+                let path = if display.starts_with("/") {
+                    display.clone()
+                } else {
+                    let .Some(dir) = std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") else { fail bwl.ClientError.MissingDisplay }
+                    std.path.join(dir, display)
+                }
+                bwl.WaylandWindow.connect_path(path, shape, mut poller, token)?
+            }
+            .None => bwl.WaylandWindow.connect_env(shape, mut poller, token)?
+        }
+    } catch {
+        e => fail client_error(e)
+    }
+}
+
+/// Where the daemon writes frames for this process: beside its socket, in the session's private directory.
+priv fn scratch_prefix(rpc_socket: str) -> str needs { std.sys.Fs } fails { ArgosError } {
+    let pid = std.sys.Fs.read_link("/proc/self") catch { e => fail io_error("read '/proc/self'", e) }
+    std.path.join(std.path.parent(rpc_socket) ?? "/", "frame-$pid")
+}
+
+priv fn ViewerLink.connect(rpc_socket: str) -> ViewerLink
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll }
+    fails { ArgosError }
+{
+    let sock = std.sys.Unix.connect(rpc_socket) catch { e => fail io_error("connect to '$rpc_socket'", e) }
+    errdefer std.sys.Net.close_quiet(move sock)
+    let poller = std.sys.Poll.open() catch { e => fail io_error("open a poller", e) }
+    errdefer { std.sys.Poll.close(mut poller) ?? () }
+    try {
+        std.sys.Net.set_nonblocking(sock, true)?
+        let interest = std.sys.Interest.of(.Readable)
+        std.sys.Poll.register_fd(mut poller, sock.borrow(), std.sys.Token { raw: LINK_TOKEN }, interest)?
+    } catch {
+        e => fail io_error("watch '$rpc_socket'", e)
+    }
+    ViewerLink { sock: move sock, poller: move poller, ready: [], rx: std.bytes.Bytes.new(), next_id: 1 }
+}
+
+priv fn ViewerLink.close(move link: ViewerLink) needs { std.sys.Net, std.sys.Poll } {
+    let ViewerLink { sock, poller, .. } = move link
+    std.sys.Poll.close(mut poller) ?? ()
+    std.sys.Net.close_quiet(move sock)
+}
+
+/// Sends one request and waits for its response, which may be an error.
+priv fn ViewerLink.request(mut link: ViewerLink, method: str, params_json: str) -> jsonrpc.Response
+    needs { std.sys.Clock, std.sys.Poll, std.sys.Net }
+    fails { ArgosError }
+{
+    let id = jsonrpc.Id.Int { value: link.next_id }
+    link.next_id += 1
+    try {
+        let line = jsonrpc.encode_request(jsonrpc.Request.with_params_raw(id, method.clone(), params_json.clone())?)?
+        std.sys.Net.send(link.sock, "$line\n")?
+        link.receive_line(method)?
+        jsonrpc.parse_response(link.rx.to_str()?)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail .BackendError { detail: "'$method': ${kind.message()}" }
+        std.Malformed { .. } => fail .BackendError { detail: "the reply to '$method' is not UTF-8" }
+        jsonrpc.Error { message, .. } => fail .BackendError { detail: "malformed reply to '$method': $message" }
+        _ => ?
+    }
+}
+
+/// Fills `rx` with the next line. Nothing follows it, because the daemon speaks only when asked.
+priv fn ViewerLink.receive_line(mut link: ViewerLink, method: str)
+    needs { std.sys.Clock, std.sys.Poll, std.sys.Net }
+    fails { ArgosError, std.sys.IoError }
+{
+    link.rx.clear()
+    let deadline = monotonic_ms() + LINK_REPLY_LIMIT_MS
+    loop {
+        match (try std.sys.Net.recv_upto(link.sock, mut link.rx, RPC_READ_CHUNK)) {
+            .Ok(0) => fail ArgosError.BackendError { detail: "the session has ended" }
+            .Ok(_) => {
+                if link.rx.view_of()[link.rx.len() - 1] == '\n' {
+                    return
+                }
+            }
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) {
+                    fail e.clone()
+                }
+                let now = monotonic_ms()
+                if now >= deadline {
+                    fail ArgosError.Timeout { op: method.clone() }
+                }
+                let _ = std.sys.Poll.wait(mut link.poller, mut link.ready, .Some((deadline - now) * 1_000_000))?
+            }
+        }
+    }
+}
+
+priv fn rpc_failure(method: str, e: jsonrpc.RpcError) -> ArgosError {
+    ArgosError.BackendError { detail: "'$method' failed: ${e.message}" }
+}
+
+/// Sends a request that must succeed.
+priv fn ViewerLink.call(mut link: ViewerLink, method: str, params_json: str)
+    needs { std.sys.Clock, std.sys.Poll, std.sys.Net }
+    fails { ArgosError }
+{
+    if link.request(method, params_json)?.error() is .Some(e) {
+        fail rpc_failure(method, e)
+    }
+}
+
+/// Sends input for one window. The window may close before the input reaches it, which is no failure.
+priv fn ViewerLink.send_input(mut link: ViewerLink, win_id: u64, method: str, params_json: str)
+    needs { std.sys.Clock, std.sys.Poll, std.sys.Net }
+    fails { ArgosError }
+{
+    if link.request(method, params_json)?.error() is .Some(e) && !is_window_gone(e, win_id) {
+        fail rpc_failure(method, e)
+    }
+}
+
+priv fn is_window_gone(e: jsonrpc.RpcError, win_id: u64) -> bool {
+    e.code.to_i64() == ArgosError.WindowNotFound { win_id }.rpc_code()
+}
+
+priv fn ViewerLink.send_modifiers(mut link: ViewerLink, win_id: u64, depressed: u32, latched: u32, locked: u32, group: u32)
+    needs { std.sys.Clock, std.sys.Poll, std.sys.Net }
+    fails { ArgosError }
+{
+    let params = ViewerModifiersParams { win_id, depressed, latched, locked, group }
+    link.send_input(win_id, "viewer_modifiers", std.json.encode(params))?
+}
+
+/// Carries out and clears `commands`. Returns whether `Detach` was among them.
+priv fn ViewerLink.run_commands(mut link: ViewerLink, mut commands: Vec<AttachCommand>) -> bool
+    needs { std.sys.Clock, std.sys.Poll, std.sys.Net }
+    fails { ArgosError }
+{
+    let detach = false
+    for command in commands {
+        match command {
+            .SetHumanControl { win_id, active } => {
+                if !active && win_id is .Some(id) {
+                    // Before the lock goes, so that no agent input meets the human's modifiers.
+                    link.send_modifiers(id, 0, 0, 0, 0)?
+                }
+                link.send_input(win_id ?? 0, "human_control", std.json.encode(HumanControlParams { win_id, active }))?
+            }
+            .ForwardKey { win_id, key, pressed } => {
+                let params = ViewerKeyParams { win_id: win_id.raw, key, pressed }
+                link.send_input(win_id.raw, "viewer_key", std.json.encode(params))?
+            }
+            .ForwardPointerMove { win_id, local_x, local_y } => {
+                link.send_pointer(ViewerPointerParams { win_id: win_id.raw, kind: "move", local_x, local_y })?
+            }
+            .ForwardPointerButton { win_id, local_x, local_y, button, pressed } => {
+                link.send_pointer(ViewerPointerParams { win_id: win_id.raw, kind: "button", local_x, local_y, button, pressed })?
+            }
+            .ForwardPointerScroll { win_id, local_x, local_y, dx, dy } => {
+                link.send_pointer(ViewerPointerParams { win_id: win_id.raw, kind: "scroll", local_x, local_y, dx, dy })?
+            }
+            .Detach => detach = true
+        }
+    }
+    commands.clear()
+    detach
+}
+
+priv fn ViewerLink.send_pointer(mut link: ViewerLink, params: ViewerPointerParams)
+    needs { std.sys.Clock, std.sys.Poll, std.sys.Net }
+    fails { ArgosError }
+{
+    link.send_input(params.win_id, "viewer_pointer", std.json.encode(params))?
+}
+
+/// Routes the input events that need nothing but the controller. Window events are the loop's.
+priv fn ViewerScene.on_input(mut s: ViewerScene, event: bwl.ClientEvent, mut out: Vec<AttachCommand>) {
+    match event {
+        .CloseRequested | .Disconnected => s.ctrl.on_detach(mut out)
+        .Key { key, pressed, .. } => s.ctrl.on_key(key, pressed, s.layout, mut out)
+        .PointerEnter { sx, sy } | .PointerMotion { sx, sy, .. } => {
+            s.ctrl.on_pointer_move(sx.to_f64(), sy.to_f64(), s.layout, mut out)
+        }
+        .PointerButton { button, pressed, .. } => s.ctrl.on_pointer_button(button, pressed, s.layout, mut out)
+        .PointerScroll { dx, dy, .. } => s.ctrl.on_pointer_scroll(dx.to_f64(), dy.to_f64(), s.layout, mut out)
+        .PointerLeave | .Configured { .. } | .Modifiers { .. } | .FrameDone { .. } => ()
+    }
+}
+
+/// Takes over the daemon's windows, their places and every frame that changed. Returns the mapped windows.
+///
+/// An overview nobody moved is fitted again when the tiles change.
+priv fn ViewerScene.refresh(mut s: ViewerScene, mut link: ViewerLink) -> Vec<u64>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net }
+    fails { ArgosError }
+{
+    let reply = link.request("windows", "{}")?
+    if reply.error() is .Some(e) {
+        fail rpc_failure("windows", e)
+    }
+    let infos: Vec<WindowInfo> = reply.decode_result() catch {
+        _ => fail .BackendError { detail: "malformed reply to 'windows'" }
+    }
+    let (vw, vh) = (s.ctrl.viewport_w, s.ctrl.viewport_h)
+    let fitted = s.ctrl.mode is .Overview && s.ctrl.camera == overview_camera(s.layout, vw, vh)
+    let before: Map<u64, CanvasTileFrame> = Map.new()
+    for tile in move std.mem.replace(mut s.tiles, []) {
+        before.insert(tile.win_id.raw, tile)
+    }
+    let mapped: Vec<u64> = []
+    for info in infos {
+        mapped.push(info.win_id)
+        let known = before.remove(info.win_id)
+        if s.updated_tile(mut link, info, move known)? is .Some(tile) {
+            s.tiles.push(tile)
+        }
+    }
+    for gone in before.keys_view() {
+        s.origins.remove(gone)
+        s.dirty = true
+    }
+    if s.ctrl.mode is .Takeover { win_id } {
+        let at = s.tiles.find_index({ t => t.win_id == win_id }) ?? s.tiles.len()
+        let held = try s.tiles.remove(at)
+        match move held {
+            // Its popups may cover its neighbors, so it is drawn last and hit first.
+            .Ok(tile) => s.tiles.push(tile)
+            // The daemon unlocked the window as it closed.
+            .Err(_) => {
+                s.ctrl.mode = .Overview
+                fitted = true
+            }
+        }
+    }
+    s.layout.nodes.clear()
+    for i in 0..s.tiles.len() {
+        let tile = s.tiles[s.tiles.len() - 1 - i]
+        s.layout.nodes.push(TileNode { win_id: tile.win_id, rect: tile.rect, parent: .None, group: 0 })
+    }
+    if fitted {
+        s.ctrl.camera = overview_camera(s.layout, vw, vh)
+    }
+    mapped
+}
+
+/// The tile of `info` as it is now, or `.None` while the window has nothing to show.
+///
+/// The tile covers the captured frame, decorations and popups included, and not just the window: pointer
+/// positions go to the daemon in pixels of that frame, and the daemon's gap leaves room for decorations.
+priv fn ViewerScene.updated_tile(mut s: ViewerScene, mut link: ViewerLink, info: WindowInfo, move known: Option<CanvasTileFrame>)
+    -> Option<CanvasTileFrame>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net }
+    fails { ArgosError }
+{
+    let win_id = WinId { raw: info.win_id }
+    let focused = s.ctrl.mode == .Takeover { win_id }
+    let human_control = info.human_control || focused
+    let old_origin = s.origins.lookup(info.win_id)
+    let tile = match move known {
+        .Some(tile) if tile.frame.damage_seq == info.damage_seq => tile
+        other => {
+            let .Some(frame) = s.fetch_frame(mut link, info.win_id)? else { return .None }
+            s.dirty = true
+            let rect = match other {
+                .Some(tile) => tile.rect
+                .None => CanvasRect { x: info.canvas_x, y: info.canvas_y, w: 0.0, h: 0.0 }
+            }
+            CanvasTileFrame { win_id, rect, human_control, focused, frame }
+        }
+    }
+    let (left, top) = s.origins.lookup(info.win_id) ?? (0, 0)
+    let rect = CanvasRect {
+        x: info.canvas_x + left.to_f64(),
+        y: info.canvas_y + top.to_f64(),
+        w: tile.frame.width.to_f64(),
+        h: tile.frame.height.to_f64(),
+    }
+    if focused && old_origin is .Some((old_left, old_top)) {
+        // The layout may push the window aside; the human keeps it where it was on the screen.
+        s.ctrl.camera.x += info.canvas_x - (tile.rect.x - old_left.to_f64())
+        s.ctrl.camera.y += info.canvas_y - (tile.rect.y - old_top.to_f64())
+    }
+    if tile.rect != rect || tile.human_control != human_control || tile.focused != focused {
+        s.dirty = true
+    }
+    tile.rect = rect
+    tile.human_control = human_control
+    tile.focused = focused
+    .Some(tile)
+}
+
+/// Gets the pixels of `win_id`, or `.None` when it is gone or never drew.
+priv fn ViewerScene.fetch_frame(mut s: ViewerScene, mut link: ViewerLink, win_id: u64) -> Option<CapturedFrame>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net }
+    fails { ArgosError }
+{
+    let path = "${s.scratch}-$win_id.rgba"
+    let reply = link.request("viewer_frame", std.json.encode(ViewerFrameParams { win_id, out_path: path.clone() }))?
+    if reply.error() is .Some(e) {
+        if is_window_gone(e, win_id) || e.message.contains("NoCommittedBuffer") {
+            return .None
+        }
+        fail rpc_failure("viewer_frame", e)
+    }
+    defer { std.sys.Fs.remove(path) ?? () }
+    let result: ViewerFrameResult = reply.decode_result() catch {
+        _ => fail .BackendError { detail: "malformed reply to 'viewer_frame'" }
+    }
+    let rgba = std.sys.Fs.read(path) catch { e => fail io_error("read frame '$path'", e) }
+    if rgba.len() != result.width.to_u64() * result.height.to_u64() * 4 {
+        fail .BackendError { detail: "frame '$path' has ${rgba.len()} bytes for ${result.width}x${result.height}" }
+    }
+    s.origins.insert(win_id, (result.origin_x, result.origin_y))
+    .Some(CapturedFrame { width: result.width, height: result.height, damage_seq: result.damage_seq, rgba })
+}
+
+priv fn ViewerScene.view(s: ViewerScene) -> (Camera, u32, u32) {
+    (s.ctrl.camera, s.ctrl.viewport_w, s.ctrl.viewport_h)
+}
+
+priv fn ViewerScene.needs_drawing(s: ViewerScene) -> bool {
+    s.dirty || s.drawn != .Some(s.view())
+}
+
+priv fn ViewerScene.draw(mut s: ViewerScene, theme: CanvasTheme) -> CapturedFrame {
+    s.dirty = false
+    s.drawn = .Some(s.view())
+    render_canvas(s.ctrl.viewport_w, s.ctrl.viewport_h, s.ctrl.camera, s.tiles, theme)
+}

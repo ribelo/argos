@@ -28,6 +28,7 @@ pub fn cli_usage() -> str {
       clipboard-get [--mime TYPE]
       clipboard-set TEXT [--mime TYPE]
       spawn [--no-isolate] [--] PROGRAM [ARG...]
+      attach [--win-id ID] [--fps N] [--width W] [--height H] [--display WAYLAND_DISPLAY]
       export-script JOURNAL
 
     Options may stand before or after COMMAND. After -- everything is an operand.
@@ -155,6 +156,18 @@ priv fn parse_command(mut scan: CliScan, name: str) -> CliCommand fails { ArgosE
             check_argv(argv)?
             .Spawn { session, socket, isolate_browser, argv }
         }
+        "attach" => {
+            check_operands(scan, [])?
+            let base = AttachConfig { rpc_socket: "", session: "" }
+            let win_id: Option<u64> = match scan.options.remove("--win-id") {
+                .Some(text) => .Some(parse_count("--win-id", text)?)
+                .None => .None
+            }
+            let fps = take_positive(mut scan, "--fps", base.fps)?
+            let width = take_positive(mut scan, "--width", base.width)?
+            let height = take_positive(mut scan, "--height", base.height)?
+            .Attach { session, socket, win_id, fps, width, height, display: scan.options.remove("--display") }
+        }
         _ => fail .InvalidParams { detail: "unknown command '$name'" }
     }
 }
@@ -221,6 +234,7 @@ priv fn takes_value(name: str) -> bool {
     match name {
         "--session" | "--socket" | "--runtime-dir" | "--out" | "--format" | "--mods" | "--action" => true
         "--button" | "--since-seq" | "--quiet-ms" | "--timeout-ms" | "--app-id" | "--title" | "--mime" => true
+        "--win-id" | "--fps" | "--width" | "--height" | "--display" => true
         _ => false
     }
 }
@@ -291,6 +305,14 @@ priv fn take_count(mut scan: CliScan, option: str, fallback: u64) -> u64 fails {
     }
 }
 
+priv fn take_positive(mut scan: CliScan, option: str, fallback: u32) -> u32 fails { ArgosError } {
+    let value = take_count(mut scan, option, fallback.to_u64())?
+    if value == 0 || value > std.i32.MAX.to_u64() {
+        fail .InvalidParams { detail: "$option must be from 1 to ${std.i32.MAX}, got '$value'" }
+    }
+    value.to_u32()
+}
+
 priv fn take_choice(mut scan: CliScan, option: str, fallback: str, choices: [str]) -> str fails { ArgosError } {
     let value = scan.options.remove(option) ?? fallback.clone()
     for choice in choices {
@@ -317,11 +339,11 @@ pub fn resolve_rpc_socket(session: str, socket_override: Option<str>) -> str nee
     fail .InvalidParams { detail: "neither XDG_RUNTIME_DIR nor TMPDIR is set; pass --socket PATH" }
 }
 
-/// Maps `cmd` to its JSON-RPC method and params object, or `.None` when it runs without a daemon.
+/// Maps `cmd` to its JSON-RPC method and params object, or `.None` when it is not a single request.
 /// Values JSON-RPC cannot carry (a non-finite coordinate, an empty `argv`) fail `InvalidParams`.
 pub fn build_cli_rpc_request(cmd: CliCommand) -> Option<(str, str)> fails { ArgosError } {
     match cmd {
-        .Start { .. } | .ExportScript { .. } => .None
+        .Start { .. } | .Attach { .. } | .ExportScript { .. } => .None
         .Stop { .. } => .Some(("shutdown", "{}"))
         .SessionInfo { .. } => .Some(("session_info", "{}"))
         .Windows { .. } => .Some(("windows", "{}"))

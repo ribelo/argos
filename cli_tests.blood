@@ -90,8 +90,33 @@ test "clipboard and spawn commands parse" {
     assert parse_words("--session s1 spawn -- foot --title x --session y -- sh")? == passthrough
 }
 
+test "attach parses with viewer defaults and overrides" {
+    let base = AttachConfig { rpc_socket: "", session: "" }
+    let plain = parse_words("attach")?
+    assert plain == .Attach {
+        session: "default",
+        socket: .None,
+        win_id: .None,
+        fps: base.fps,
+        width: base.width,
+        height: base.height,
+        display: .None,
+    }
+    assert build_cli_rpc_request(plain)? is .None
+    let line = "--session s1 --socket /a.sock attach --win-id 3 --fps 60 --width 800 --height 600 --display wayland-1"
+    assert parse_words(line)? == .Attach {
+        session: "s1",
+        socket: .Some("/a.sock"),
+        win_id: .Some(3),
+        fps: 60,
+        width: 800,
+        height: 600,
+        display: .Some("wayland-1"),
+    }
+}
+
 test "invalid arguments fail with a message that names them" {
-    let cases: [(str, str); 30] = [
+    let cases: [(str, str); 35] = [
         ("--session s1", "missing command"),
         ("frobnicate", "unknown command 'frobnicate'"),
         ("windows --verbose", "unknown option '--verbose'"),
@@ -122,6 +147,11 @@ test "invalid arguments fail with a message that names them" {
         ("clipboard-set", "'clipboard-set' needs TEXT"),
         ("spawn --no-isolate", "'spawn' needs PROGRAM"),
         ("spawn --no-isolate=1 foot", "unknown option '--no-isolate=1'"),
+        ("attach 3", "unexpected operand '3'"),
+        ("attach --win-id foot", "--win-id must be an unsigned integer, got 'foot'"),
+        ("attach --fps 0", "--fps must be from 1 to 2147483647, got '0'"),
+        ("attach --width 4294967296", "--width must be from 1 to"),
+        ("windows --fps 30", "option '--fps' does not apply to 'windows'"),
     ]
     let wrong: Vec<str> = []
     for (line, expected) in cases {
@@ -140,7 +170,7 @@ test "usage lists every command once" {
     let wrong: Vec<str> = []
     for name in [
         "start", "stop", "session-info", "windows", "shot", "type", "key", "click", "scroll", "wait-damage",
-        "wait-idle", "wait-window", "clipboard-get", "clipboard-set", "spawn", "export-script",
+        "wait-idle", "wait-window", "clipboard-get", "clipboard-set", "spawn", "attach", "export-script",
     ] {
         let count: u64 = 0
         for line in usage.lines() {
