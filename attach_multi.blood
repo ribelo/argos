@@ -17,9 +17,6 @@ priv const CULL_MARGIN: f64 = 128.0
 /// How many rows of the picture are drawn at a time. Enough bands for all cores, and few enough to cost nothing.
 priv const BAND_ROWS: u32 = 64
 
-/// How long a film that is ahead of its time sleeps before it looks at the sessions again.
-priv const FILM_NAP_NS: u64 = 1_000_000
-
 /// How long a daemon may take to answer one request. A session that hangs stalls the scene once for as long.
 priv const SESSION_REPLY_LIMIT_MS: u64 = 5_000
 
@@ -1259,8 +1256,9 @@ priv fn start_encoder(config: RecordCanvasConfig) -> std.sys.IoChild needs { std
 /// Records the canvas of all sessions of `config` as an MP4 file for `config.duration_ms`, or until SIGINT or
 /// SIGTERM, which end the film early but whole.
 ///
-/// The film runs in real time, and the camera moves in every frame. A session that is slow to hand over its windows
-/// only shows them later. On a computer too slow to draw and encode in time, recording takes longer than the film.
+/// Each frame refreshes every damaged window in view before drawing, so live applications animate smoothly at the
+/// target frame rate. On a computer too slow to refresh, draw and encode within one frame interval, recording
+/// takes longer than the film while preserving exact frame pacing.
 ///
 /// Fails `InvalidParams` for an odd or zero size, which the pixel format cannot hold, or a zero rate.
 pub fn run_record_canvas(config: RecordCanvasConfig)
@@ -1325,16 +1323,13 @@ priv fn film_sessions(
         }
         let camera: Option<Camera> = if track is .Some(t) { .Some(film_camera(t, i, fps)) } else { .None }
         let due_ns = start + i * 1_000_000_000 / fps
-        loop {
-            if camera is .Some(wanted) { scene.ctrl.camera = wanted }
-            let within: Option<CanvasRect> = if camera.is_some() { .Some(scene.viewed()) } else { .None }
-            scene.pump_nonblocking(within, monotonic_ms())
-            let now_ns = std.sys.Clock.now()
-            if now_ns >= due_ns {
-                break
-            }
-            std.sys.Clock.sleep(std.time.nanos(std.num.min(due_ns - now_ns, FILM_NAP_NS)))
+        let now_ns = std.sys.Clock.now()
+        if now_ns < due_ns {
+            std.sys.Clock.sleep(std.time.nanos(due_ns - now_ns))
         }
+        if camera is .Some(wanted) { scene.ctrl.camera = wanted }
+        let within: Option<CanvasRect> = if camera.is_some() { .Some(scene.viewed()) } else { .None }
+        scene.refresh(within)
         // Changed windows may have fitted the overview again.
         if camera is .Some(wanted) { scene.ctrl.camera = wanted }
         if scene.needs_drawing(scene.ctrl.camera) {
