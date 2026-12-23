@@ -31,14 +31,15 @@ pub fn cli_usage() -> str {
       resume WIN_ID
       spawn [--no-isolate] [--] PROGRAM [ARG...]
       attach [--win-id ID] [--fps N] [--width W] [--height H] [--display WAYLAND_DISPLAY]
-      attach --all | --sessions NAME,NAME [--runtime-dir DIR] [--fps N] [--width W] [--height H] [--display WAYLAND_DISPLAY]
+      attach --all | --sessions NAME,NAME [--runtime-dir DIR] [--fps N] [--width W] [--height H] [--display WAYLAND_DISPLAY] [--follow-handoff] [--camera-track PATH]
       record-canvas --out FILE [--storyboard JSON] [--sessions NAME,NAME] [--runtime-dir DIR] [--fps N] [--width W] [--height H] [--duration-ms MS]
       export-script JOURNAL
 
     Options may stand before or after COMMAND. After -- everything is an operand.
     stop, resume and attach use the session's admin.sock, all others its agent.sock. --socket names the
     one the command needs. attach --all and record-canvas show every session of --runtime-dir, or those that
-    --sessions names. The --storyboard file holds the keyframes of the camera.
+    --sessions names. The --storyboard file holds the keyframes of the camera. --follow-handoff moves the camera to
+    a window in handoff and back. --camera-track plays the keyframes in PATH each time that file appears or changes.
     """
 }
 
@@ -214,6 +215,8 @@ priv fn parse_attach_all(mut scan: CliScan) -> CliCommand fails { ArgosError } {
         width: take_positive(mut scan, "--width", base.width)?,
         height: take_positive(mut scan, "--height", base.height)?,
         display: scan.options.remove("--display"),
+        follow_handoff: scan.options.remove("--follow-handoff") is .Some(_),
+        camera_track_path: scan.options.remove("--camera-track"),
     }
 }
 
@@ -259,7 +262,7 @@ priv fn scan_args(args: [str]) -> CliScan fails { ArgosError } {
         if scan.options.contains(name) {
             fail .InvalidParams { detail: "option '$name' is given twice" }
         }
-        if name is "--no-isolate" | "--redact" | "--all" && inline_value is .None {
+        if name is "--no-isolate" | "--redact" | "--all" | "--follow-handoff" && inline_value is .None {
             scan.options.insert(name, "")
             continue
         }
@@ -302,7 +305,7 @@ priv fn takes_value(name: str) -> bool {
         "--session" | "--socket" | "--runtime-dir" | "--out" | "--format" | "--mods" | "--action" => true
         "--button" | "--since-seq" | "--quiet-ms" | "--timeout-ms" | "--app-id" | "--title" | "--mime" => true
         "--win-id" | "--fps" | "--width" | "--height" | "--display" | "--reason" => true
-        "--sessions" | "--storyboard" | "--duration-ms" => true
+        "--sessions" | "--storyboard" | "--duration-ms" | "--camera-track" => true
         _ => false
     }
 }

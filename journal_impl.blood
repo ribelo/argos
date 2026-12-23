@@ -125,7 +125,7 @@ pub fn JournalRecorder.record_keyframe(
 }
 
 /// Encodes every record as newline-terminated JSONL.
-pub fn JournalRecorder.to_jsonl(r: JournalRecorder) -> str {
+priv fn journal_to_jsonl(r: JournalRecorder) -> str {
     encode_records(r.records)
 }
 
@@ -138,7 +138,7 @@ pub fn write_journal_file(path: str, records: [JournalRecord]) needs { std.sys.F
 
 /// Appends `record` to the journal at `path`, creating the file when missing. The caller owns `seq`
 /// order; [[parse_journal_jsonl]] enforces it on reading.
-pub fn append_journal_file(path: str, record: JournalRecord) needs { std.sys.Fs } fails { ArgosError } {
+priv fn append_journal_file(path: str, record: JournalRecord) needs { std.sys.Fs } fails { ArgosError } {
     let line = encode_journal_line(record)
     line.push("\n")
     append_journal_text(path, line)?
@@ -202,7 +202,7 @@ priv fn replay_call(mut dispatcher: ArgosDispatcher, seq: u64, method: str, para
         jsonrpc.Error { message, .. } => fail .InvalidParams { detail: "journal seq $seq '$method': $message" }
     }
     let response = try {
-        jsonrpc.parse_response(dispatcher.handle_json(request))?
+        jsonrpc.parse_response(dispatch_json(mut dispatcher, request))?
     } catch {
         jsonrpc.Error { message, .. } => fail .BackendError { detail: "replay of seq $seq '$method': $message" }
     }
@@ -216,7 +216,7 @@ priv fn replay_call(mut dispatcher: ArgosDispatcher, seq: u64, method: str, para
 ///
 /// A redacted `type` fails `InvalidParams`, because its text is not in the journal. With `verify_keyframes`, each keyframe captures its window and compares pixel hashes: a difference is
 /// counted, but a window that cannot be captured fails `BackendError`. Events are not compared.
-pub fn replay_journal(records: [JournalRecord], mut dispatcher: ArgosDispatcher, verify_keyframes: bool) -> ReplayReport
+priv fn replay_journal(records: [JournalRecord], mut dispatcher: ArgosDispatcher, verify_keyframes: bool) -> ReplayReport
     needs { WindowBackend, ProcessSpawner, std.sys.Fs }
     fails { ArgosError }
 {

@@ -24,6 +24,9 @@ priv const SHUTDOWN_FLUSH_MS: u64 = 1_000
 /// How long an application that owns the clipboard may take to hand it over.
 priv const CLIPBOARD_READ_MS: u32 = 500
 
+/// How long redacted text stays on the clipboard for the application it is pasted into.
+priv const REDACT_CLIPBOARD_CLEAR_MS: u64 = 250
+
 /// Journal lines are written once this many bytes of them wait, or the oldest waited this long.
 priv const JOURNAL_FLUSH_BYTES: u64 = 4_096
 priv const JOURNAL_FLUSH_MS: u64 = 250
@@ -97,6 +100,21 @@ priv struct RpcClient {
     viewer: bool
 }
 
+/// A wait and the time it was given, which human input grants a `handoff` anew.
+priv struct TimedWait {
+    pending: PendingWait
+    timeout_ms: u64
+}
+
+/// Redacted text that `type` left on the session clipboard for a paste.
+@derive(Copy)
+priv enum RedactedPaste {
+    None
+    /// The paste goes out at the start of the next step, from when on the application may read the text.
+    Queued
+    Sent { clear_ms: u64 }
+}
+
 /// How [[ArgosDaemon.dispatch]] took a request.
 priv enum Handled {
     /// The response is written.
@@ -124,7 +142,8 @@ pub linear struct ArgosDaemon {
     priv takeover: TakeoverState
     /// Modifiers that `key` with action `down` holds, by compositor client.
     priv held_mods: Map<u64, u32>
-    priv waits: Vec<PendingWait>
+    priv waits: Vec<TimedWait>
+    priv redacted_paste: RedactedPaste
     priv journal: JournalRecorder
     /// Encoded records that are not written yet, and when they are due.
     priv journal_buffer: str
@@ -182,6 +201,7 @@ pub fn ArgosDaemon.start(config: DaemonConfig) -> ArgosDaemon
         takeover: TakeoverState.new(),
         held_mods: Map.new(),
         waits: [],
+        redacted_paste: .None,
         journal: JournalRecorder.new(),
         journal_buffer: "",
         journal_due_ms: 0,
@@ -212,8 +232,9 @@ priv fn listen_control(path: str, token: u64, mut poller: std.sys.Poller) -> std
 /// socket, handles what arrived and answers the waits that ended.
 ///
 /// Returns `false` once `shutdown` was asked for and every reply is sent. A pending wait shortens the
-/// turn to at most 50 ms. Fails when the poller or a listener does. A journal that cannot be written
-/// never ends the session: its records are dropped and counted.
+/// turn to at most 50 ms, and redacted text on the clipboard to when it is cleared. Fails when the poller
+/// or a listener does. A journal that cannot be written never ends the session: its records are dropped
+/// and counted.
 pub fn ArgosDaemon.step(mut d: ArgosDaemon, timeout_ns: Option<u64>) -> bool
     needs {
         std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env,
@@ -223,6 +244,9 @@ pub fn ArgosDaemon.step(mut d: ArgosDaemon, timeout_ns: Option<u64>) -> bool
 {
     let before = monotonic_ms()
     let events: Vec<bwl.CompositorEvent> = []
+    if d.redacted_paste is .Queued {
+        d.redacted_paste = .Sent { clear_ms: before + REDACT_CLIPBOARD_CLEAR_MS }
+    }
     let wait = d.capped_timeout(timeout_ns, before)
     let stepped = try d.compositor.step(mut d.poller, wait, before.to_u32(), mut events)
     let now = monotonic_ms()
@@ -231,6 +255,10 @@ pub fn ArgosDaemon.step(mut d: ArgosDaemon, timeout_ns: Option<u64>) -> bool
     }
     if stepped is .Err(e) {
         fail io_error("run the compositor", e)
+    }
+    // After the events, so that an application that asked for the text in time still gets it.
+    if d.redacted_paste is .Sent { clear_ms } && now >= clear_ms {
+        d.clear_redacted_paste()
     }
     d.record_damage(false)
     d.resolve_waits()
@@ -329,7 +357,10 @@ priv fn ArgosDaemon.capped_timeout(d: ArgosDaemon, timeout_ns: Option<u64>, now:
         capped = capped_at(capped, ACTIVE_TICK_MS)
     }
     for wait in d.waits {
-        capped = capped_at(capped, wait.deadline_ms.saturating_sub(now))
+        capped = capped_at(capped, wait.pending.deadline_ms.saturating_sub(now))
+    }
+    if d.redacted_paste is .Sent { clear_ms } {
+        capped = capped_at(capped, clear_ms.saturating_sub(now))
     }
     if !d.journal_buffer.is_empty() {
         capped = capped_at(capped, d.journal_due_ms.saturating_sub(now))
@@ -672,7 +703,7 @@ priv fn ArgosDaemon.serve_client(mut d: ArgosDaemon, fd: i32)
         d.drop_client(fd)
         return
     }
-    let owed = d.waits.find_index({ w => w.rpc_client_fd == fd }).is_some()
+    let owed = d.waits.find_index({ w => w.pending.rpc_client_fd == fd }).is_some()
     let watch = if unsent(d.clients[at]) > 0 {
         ClientWatch.SendSpace
     } else if !d.clients[at].eof {
@@ -726,11 +757,11 @@ priv fn ArgosDaemon.drop_client(mut d: ArgosDaemon, fd: i32)
     d.clients.retain({ c => c.fd != fd })
     let handoffs: Vec<WinId> = []
     for wait in d.waits {
-        if wait.rpc_client_fd == fd && wait.kind is .Handoff { win_id, .. } {
+        if wait.pending.rpc_client_fd == fd && wait.pending.kind is .Handoff { win_id, .. } {
             handoffs.push(win_id)
         }
     }
-    d.waits.retain({ w => w.rpc_client_fd != fd })
+    d.waits.retain({ w => w.pending.rpc_client_fd != fd })
     for win_id in handoffs {
         d.end_unawaited_handoff(win_id)
     }
@@ -767,10 +798,25 @@ priv fn ArgosDaemon.end_handoff(mut d: ArgosDaemon, win_id: WinId) {
 /// Ends the handoff of a window when no agent waits for it any longer.
 priv fn ArgosDaemon.end_unawaited_handoff(mut d: ArgosDaemon, win_id: WinId) {
     let pending = d.windows.any({ w => w.win_id == win_id && w.handoff_reason is .Some(_) })
-    let awaited = d.waits.any({ w => w.kind is .Handoff { win_id: id, .. } && id == win_id })
+    let awaited = d.waits.any({ w => w.pending.kind is .Handoff { win_id: id, .. } && id == win_id })
     if pending && !awaited {
         d.end_handoff(win_id)
     }
+}
+
+/// Gives every `handoff` of a window its whole time again, because the human just used that window.
+priv fn ArgosDaemon.extend_handoffs(mut d: ArgosDaemon, win_id: u64) needs { std.sys.Clock } {
+    for wait in mut d.waits {
+        if wait.pending.kind is .Handoff { win_id: id, .. } && id.raw == win_id {
+            wait.pending.deadline_ms = std.num.max(wait.pending.deadline_ms, wait_deadline(wait.timeout_ms))
+        }
+    }
+}
+
+/// When a wait that gets `timeout_ms` from now on is over.
+priv fn wait_deadline(timeout_ms: u64) -> u64 needs { std.sys.Clock } {
+    let pad: u64 = if timeout_ms > 0 { 1 } else { 0 }
+    monotonic_ms().saturating_add(timeout_ms).saturating_add(pad)
 }
 
 /// Refuses what the connection on `fd` may not ask for. Agents never act as the human, and input of the
@@ -905,9 +951,9 @@ priv fn ArgosDaemon.run_request(
         .Ok(.Shot { result, .. }) => jsonrpc.encode_result_into(req.id, result, mut out)
         .Ok(.Unknown) => jsonrpc.encode_error_into(req.id, jsonrpc.RpcError.method_not_found_name(req.method), mut out)
         .Ok(.Waiting { kind, timeout_ms }) => {
-            let pad: u64 = if timeout_ms > 0 { 1 } else { 0 }
-            let deadline_ms = monotonic_ms().saturating_add(timeout_ms).saturating_add(pad)
-            d.waits.push(PendingWait { rpc_client_fd: fd, rpc_id: req.id.clone(), kind: kind.clone(), deadline_ms })
+            let deadline_ms = wait_deadline(timeout_ms)
+            let pending = PendingWait { rpc_client_fd: fd, rpc_id: req.id.clone(), kind: kind.clone(), deadline_ms }
+            d.waits.push(TimedWait { pending, timeout_ms })
         }
         .Err(e) => encode_argos_error(req.id, e, mut out)
     }
@@ -939,7 +985,7 @@ priv fn ArgosDaemon.dispatch(mut d: ArgosDaemon, fd: i32, req: jsonrpc.Request, 
         "type" => {
             let p: TypeParams = decode_params(req)?
             let window = d.input_window(p.win_id)?
-            d.type_text(window, p.text)?
+            d.type_text(window, p.text, p.redact)?
             jsonrpc.encode_result_null_into(req.id, mut out)
         }
         "key" => {
@@ -962,7 +1008,7 @@ priv fn ArgosDaemon.dispatch(mut d: ArgosDaemon, fd: i32, req: jsonrpc.Request, 
         }
         "clipboard_set" => {
             let p: ClipboardSetParams = decode_params(req)?
-            d.compositor.set_clipboard(p.mime, std.bytes.of_str(p.text))
+            d.fill_clipboard(p.mime, p.text, false)
             jsonrpc.encode_result_null_into(req.id, mut out)
         }
         "spawn" => {
@@ -1014,6 +1060,7 @@ priv fn ArgosDaemon.dispatch(mut d: ArgosDaemon, fd: i32, req: jsonrpc.Request, 
             d.compositor.inject_key(window.surface, monotonic_ms().to_u32(), p.key, p.pressed) catch {
                 e => fail compositor_error(p.win_id, e)
             }
+            d.extend_handoffs(p.win_id)
             jsonrpc.encode_result_null_into(req.id, mut out)
         }
         "viewer_modifiers" => {
@@ -1021,11 +1068,13 @@ priv fn ArgosDaemon.dispatch(mut d: ArgosDaemon, fd: i32, req: jsonrpc.Request, 
             let window = d.window(p.win_id)?
             let mods = bwl.ModifierState { depressed: p.depressed, latched: p.latched, locked: p.locked, group: p.group }
             d.compositor.inject_modifiers(window.surface, mods) catch { e => fail compositor_error(p.win_id, e) }
+            d.extend_handoffs(p.win_id)
             jsonrpc.encode_result_null_into(req.id, mut out)
         }
         "viewer_pointer" => {
             let p: ViewerPointerParams = decode_params(req)?
             d.send_viewer_pointer(p)?
+            d.extend_handoffs(p.win_id)
             jsonrpc.encode_result_null_into(req.id, mut out)
         }
         "session_info" => {
@@ -1086,27 +1135,27 @@ priv fn ArgosDaemon.resolve_waits(mut d: ArgosDaemon)
         return
     }
     let now = monotonic_ms()
-    let waits: Vec<PendingWait> = std.mem.replace(mut d.waits, [])
+    let waits: Vec<TimedWait> = std.mem.replace(mut d.waits, [])
     let answered: Vec<i32> = []
     let expired: Vec<WinId> = []
     for wait in mut waits {
         let reply = std.bytes.Bytes.new()
-        match (try d.check_wait(mut wait, now)) {
-            .Ok(.Some(info)) => jsonrpc.encode_result_into(wait.rpc_id, info, mut reply)
+        match (try d.check_wait(mut wait.pending, now)) {
+            .Ok(.Some(info)) => jsonrpc.encode_result_into(wait.pending.rpc_id, info, mut reply)
             .Ok(.None) => {
                 d.waits.push(wait.clone())
                 continue
             }
             .Err(e) => {
-                if wait.kind is .Handoff { win_id, .. } {
+                if wait.pending.kind is .Handoff { win_id, .. } {
                     expired.push(win_id)
                 }
-                encode_argos_error(wait.rpc_id, e, mut reply)
+                encode_argos_error(wait.pending.rpc_id, e, mut reply)
             }
         }
-        if d.clients.find_index({ c => c.fd == wait.rpc_client_fd }) is .Some(at) {
+        if d.clients.find_index({ c => c.fd == wait.pending.rpc_client_fd }) is .Some(at) {
             queue_reply(mut d.clients[at], reply)
-            answered.push(wait.rpc_client_fd)
+            answered.push(wait.pending.rpc_client_fd)
         }
     }
     for win_id in expired {
@@ -1235,16 +1284,37 @@ priv fn ArgosDaemon.write_viewer_frame(mut d: ArgosDaemon, p: ViewerFrameParams)
     }
 }
 
-/// The session clipboard, whether `clipboard_set` or an application filled it.
+/// Puts `text` on the session clipboard. If it is `redacted`, `clipboard_get` does not show it, and it is
+/// cleared once the application had time to paste it.
+priv fn ArgosDaemon.fill_clipboard(mut d: ArgosDaemon, mime: str, text: str, redacted: bool) needs { bwl.SocketIo } {
+    d.compositor.set_clipboard(mime, std.bytes.of_str(text))
+    d.redacted_paste = if redacted { .Queued } else { .None }
+}
+
+/// Whether the clipboard holds redacted text. An application that copied something since then replaced it.
+priv fn ArgosDaemon.holds_redacted_paste(d: ArgosDaemon) -> bool {
+    !(d.redacted_paste is .None) && d.compositor.get_clipboard(ClipboardGetParams {}.mime) is .Some(_)
+}
+
+priv fn ArgosDaemon.clear_redacted_paste(mut d: ArgosDaemon) needs { bwl.SocketIo } {
+    if d.holds_redacted_paste() {
+        d.compositor.set_clipboard(ClipboardGetParams {}.mime, [])
+    }
+    d.redacted_paste = .None
+}
+
+/// The session clipboard, whether `clipboard_set` or an application filled it. Redacted text reads as "".
 priv fn ArgosDaemon.read_clipboard(mut d: ArgosDaemon, mime: str) -> ClipboardResult
     needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, bwl.ScmSys, bwl.SocketIo }
     fails { ArgosError }
 {
     let available_mimes = d.compositor.clipboard_mimes()
+    let redacted = d.holds_redacted_paste()
     let read = d.compositor.read_client_clipboard(mut d.poller, mime, CLIPBOARD_READ_MS) catch {
         e => fail .BackendError { detail: "cannot read the clipboard: $e" }
     }
     let text = match read {
+        .Some(_) if redacted => ""
         .Some(data) => std.text.from_utf8_lossy(data.view_of())
         .None if available_mimes.is_empty() => ""
         .None => fail .InvalidParams { detail: "the clipboard holds no '$mime'" }
@@ -1262,8 +1332,8 @@ priv fn ArgosDaemon.input_window(d: ArgosDaemon, win_id: u64) -> ManagedWindow f
 }
 
 /// Types through the client's text input, or pastes when it has none enabled. A paste leaves `text` on
-/// the session clipboard, because the client reads it only later.
-priv fn ArgosDaemon.type_text(mut d: ArgosDaemon, w: ManagedWindow, text: str)
+/// the session clipboard, because the client reads it only later. If it is `redacted`, it is soon cleared.
+priv fn ArgosDaemon.type_text(mut d: ArgosDaemon, w: ManagedWindow, text: str, redacted: bool)
     needs { std.sys.Clock, bwl.SocketIo }
     fails { ArgosError }
 {
@@ -1272,7 +1342,7 @@ priv fn ArgosDaemon.type_text(mut d: ArgosDaemon, w: ManagedWindow, text: str)
     if typed || text.is_empty() {
         return
     }
-    d.compositor.set_clipboard(ClipboardGetParams {}.mime, std.bytes.of_str(text))
+    d.fill_clipboard(ClipboardGetParams {}.mime, text, redacted)
     let app_id = d.window_info(w)?.app_id
     let mods: Vec<str> = ["Ctrl"]
     for terminal in TERMINAL_APP_IDS {

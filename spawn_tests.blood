@@ -30,8 +30,8 @@ priv fn test_pid_gone(pid: i32) -> bool needs { std.sys.Process } {
 /// Polls `path` for up to five seconds until it holds a complete line.
 priv fn test_wait_line(path: str) -> str needs { std.sys.Fs, std.sys.Clock } {
     for _ in 0..500 {
-        let text = std.sys.Fs.read_text(path) catch { _ => "" }
-        if text.ends_with("\n") {
+        let maybe: Option<str> = try std.sys.Fs.read_text(path)
+        if maybe is .Some(text) && text.ends_with("\n") {
             return text
         }
         std.sys.Clock.sleep(std.time.millis(10))
@@ -156,23 +156,23 @@ test "spawned children see the session, their cwd, and die with their descendant
         assert test_wait_line(std.path.join(root, "env.txt")) == "wayland-0 $root/live $root\n"
         for _ in 0..500 {
             spawner.reap_exited()
-            if spawner.active_count() == 0 {
+            if spawner_active_count(spawner) == 0 {
                 break
             }
             std.sys.Clock.sleep(std.time.millis(10))
         }
-        assert spawner.active_count() == 0
+        assert spawner_active_count(spawner) == 0
         assert test_pid_gone(done.pid)
 
         let tree = test_sh("sleep 30 & echo $$! > grandchild.txt; wait")
         tree.cwd = .Some(root.clone())
         spawner.spawn_app(tree)?
         spawner.spawn_app(test_sh("sleep 30"))?
-        assert spawner.active_count() == 2
+        assert spawner_active_count(spawner) == 2
         let grandchild = std.num.parse_i64(test_wait_line(std.path.join(root, "grandchild.txt")).trim())?.to_i32()
         assert !test_pid_gone(grandchild)
-        spawner.terminate_all()
-        assert spawner.active_count() == 0
+        spawner_terminate_all(mut spawner)
+        assert spawner_active_count(spawner) == 0
         // The grandchild is reaped by init, not by us, so allow it a moment.
         for _ in 0..500 {
             if test_pid_gone(grandchild) {
@@ -198,7 +198,7 @@ test "browser spawns get distinct profiles and a missing program is not tracked"
             assert (try spawner.spawn_app(missing)) is .Err(.SpawnFailed { .. })
             assert std.sys.Fs.exists(std.path.join(paths.profiles_dir, "browser-$n"))?
         }
-        assert spawner.active_count() == 0
+        assert spawner_active_count(spawner) == 0
     }
 }
 
@@ -213,14 +213,14 @@ test "terminate_all kills and reaps a running child" {
         let got = spawner.spawn_app(test_sh("sleep 30"))?
         assert got.pid > 0
         assert got.profile_dir == .None
-        assert spawner.active_count() == 1
+        assert spawner_active_count(spawner) == 1
         assert !test_pid_gone(got.pid)
 
         spawner.reap_exited()
-        assert spawner.active_count() == 1
+        assert spawner_active_count(spawner) == 1
 
-        spawner.terminate_all()
-        assert spawner.active_count() == 0
+        spawner_terminate_all(mut spawner)
+        assert spawner_active_count(spawner) == 0
         assert test_pid_gone(got.pid)
     }
 }

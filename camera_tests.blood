@@ -74,3 +74,76 @@ test "a storyboard survives JSON, and its easing defaults to CubicInOut" {
     let short: CameraTrack = std.json.decode(r#"{"keyframes":[{"at_ms":1,"center_x":2,"center_y":-3.5,"zoom":0.5}]}"#)?
     assert short.keyframes == [CameraKeyframe { at_ms: 1, center_x: 2.0, center_y: -3.5, zoom: 0.5, ease: .CubicInOut }]
 }
+
+test "an animated camera zooms evenly in the logarithm and ends exactly on its target" {
+    let far = Camera { x: 400.0, y: -200.0, zoom: 0.25 }
+    let a = CameraAnimator.new(Camera.identity())
+    assert a.current == Camera.identity() && a.target == Camera.identity() && a.speed == 10.0
+    assert !a.is_animating() && a.advance(16) == Camera.identity()
+
+    a.set_target(far)
+    assert a.is_animating() && a.current == Camera.identity()
+    let before = a.current
+    let crossed_half = false
+    let elapsed: u64 = 0
+    while a.is_animating() {
+        let now = a.advance(16)
+        elapsed += 16
+        assert now == a.current && now.zoom < before.zoom && now.x > before.x && now.y < before.y
+        assert now.zoom >= far.zoom && now.x <= far.x && now.y >= far.y
+        // Half the way in the logarithm is half the way of the center.
+        if std.f64.abs(now.zoom - 0.5) < 0.05 {
+            crossed_half = true
+            assert std.f64.abs(now.x - 200.0) < 40.0
+        }
+        before = now
+        assert elapsed < 2000
+    }
+    assert crossed_half && elapsed > 300 && a.current == far && a.advance(16) == far
+
+    // After one time constant, the zoom has gone the same share of its logarithm as the center of its way.
+    let b = CameraAnimator.new(Camera.identity())
+    b.set_target(far)
+    let share = 1.0 - std.f64.exp(-1.0)
+    let mid = b.advance(100)
+    assert near(mid.x, 400.0 * share) && near(mid.zoom, std.f64.exp(std.f64.ln(0.25) * share))
+}
+
+test "an animation does not depend on the frame rate, and a stall never overshoots" {
+    let far = Camera { x: 1000.0, y: 500.0, zoom: 4.0 }
+    let (once, often, stalled, longest) = (
+        CameraAnimator.new(Camera.identity()), CameraAnimator.new(Camera.identity()),
+        CameraAnimator.new(Camera.identity()), CameraAnimator.new(Camera.identity()),
+    )
+    once.set_target(far)
+    often.set_target(far)
+    stalled.set_target(far)
+    longest.set_target(far)
+    let one = once.advance(200)
+    for _ in 0..20 { often.advance(10) }
+    assert near(one.x, often.current.x) && near(one.zoom, often.current.zoom)
+    let late = stalled.advance(std.u64.MAX)
+    assert late == longest.advance(250) && stalled.is_animating() && late.x < far.x && late.zoom < far.zoom
+}
+
+test "a snap ends the animation at once, and a zoom of zero is lifted" {
+    let a = CameraAnimator.new(Camera.identity())
+    a.set_target(Camera { x: 900.0, y: 0.0, zoom: 0.1 })
+    a.advance(50)
+    let held = Camera { x: 30.0, y: 40.0, zoom: 0.7 }
+    a.snap(held)
+    assert !a.is_animating() && a.current == held && a.target == held && a.advance(50) == held
+    a.set_target(Camera { x: 30.0, y: 40.0, zoom: 0.0 })
+    assert a.target.zoom == 0.0001 && a.is_animating()
+    for _ in 0..100 { a.advance(100) }
+    assert a.current == a.target
+}
+
+test "content that moves takes a glide along" {
+    let a = CameraAnimator.new(Camera.identity())
+    a.set_target(Camera { x: 100.0, y: 0.0, zoom: 1.0 })
+    let before = a.advance(50)
+    a.shift(7.0, -3.0)
+    assert a.current == Camera { x: before.x + 7.0, y: before.y - 3.0, zoom: 1.0 }
+    assert a.target == Camera { x: 107.0, y: -3.0, zoom: 1.0 }
+}

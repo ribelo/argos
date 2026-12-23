@@ -11,8 +11,8 @@ priv fn small() -> CanvasLayout {
 
 /// The first broken layout invariant, checked against the raw rectangles.
 priv fn broken_invariant(layout: CanvasLayout) -> Option<str> {
-    if layout.has_overlap() { return .Some("overlap") }
-    if !layout.respects_gap() { return .Some("gap") }
+    if canvas_has_overlap(layout) { return .Some("overlap") }
+    if !canvas_respects_gap(layout) { return .Some("gap") }
     for i in 0..layout.nodes.len() {
         let node = layout.nodes[i]
         let r = node.rect
@@ -146,10 +146,10 @@ test "the overlap and gap checks see planted faults" {
     l.insert_window(id(1), 100.0, 50.0, .None, 0)
     l.insert_window(id(2), 100.0, 50.0, .None, 0)
     l.nodes[1].rect.x = 109.0
-    assert !l.has_overlap()
-    assert !l.respects_gap()
+    assert !canvas_has_overlap(l)
+    assert !canvas_respects_gap(l)
     l.nodes[1].rect.x = 99.0
-    assert l.has_overlap()
+    assert canvas_has_overlap(l)
 }
 
 test "hit test gives local coordinates and misses the gap" {

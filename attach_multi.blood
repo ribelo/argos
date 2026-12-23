@@ -20,6 +20,12 @@ priv const LATE_FRAMES_MAX: u64 = 2
 /// How long a daemon may take to answer one request. A session that hangs stalls the scene once for as long.
 priv const SESSION_REPLY_LIMIT_MS: u64 = 5_000
 
+/// How often the file of the camera track is read.
+priv const TRACK_LOOK_MS: u64 = 100
+
+/// Damping rate of the camera on a track, which must keep close to a target that moves by itself.
+priv const TRACK_ANIMATION_SPEED: f64 = 14.0
+
 /// A viewer's connection to one daemon, which holds the human's locks only while it is open.
 priv linear struct SessionLink {
     sock: std.os.Fd
@@ -69,7 +75,10 @@ priv struct RowUpdate {
 pub struct MultiSessionScene {
     priv rows: Vec<SessionRow>
     priv row_gap: f64
+    /// Its camera is where the view shall be.
     priv ctrl: AttachController
+    /// Glides the camera an interactive viewer shows to that of `ctrl`. A film shows that of `ctrl` itself.
+    priv anim: CameraAnimator
     priv layout: CanvasLayout
     priv tiles: Vec<CanvasTileFrame>
     /// Whether the tiles changed since the last drawing.
@@ -356,10 +365,12 @@ pub fn MultiSessionScene.connect(sessions: [AttachSessionTarget], row_gap: f64, 
     fails { ArgosError }
 {
     let layout = CanvasLayout.new(CanvasConfig {})
+    let ctrl = AttachController.new(width, height, .None, layout)
     let m = MultiSessionScene {
         rows: Vec.new_linear(),
         row_gap,
-        ctrl: AttachController.new(width, height, .None, layout),
+        ctrl,
+        anim: CameraAnimator.new(ctrl.camera),
         layout,
         tiles: [],
         dirty: true,
@@ -578,6 +589,7 @@ priv fn MultiSessionScene.settle(mut m: MultiSessionScene, held_at: Option<(f64,
             .Some((x, y)) => if held_at is .Some((old_x, old_y)) {
                 m.ctrl.camera.x += x - old_x
                 m.ctrl.camera.y += y - old_y
+                m.anim.shift(x - old_x, y - old_y)
             }
             .None => {
                 m.ctrl.mode = .Overview
@@ -696,24 +708,138 @@ priv fn MultiSessionScene.on_input(mut m: MultiSessionScene, event: bwl.ClientEv
         .PointerEnter { sx, sy } | .PointerMotion { sx, sy, .. } => {
             m.ctrl.on_pointer_move(sx.to_f64(), sy.to_f64(), m.layout, mut out)
         }
-        .PointerButton { button, pressed, .. } => m.ctrl.on_pointer_button(button, pressed, m.layout, mut out)
+        .PointerButton { button, pressed, .. } => {
+            let was_panning = m.ctrl.panning
+            m.ctrl.on_pointer_button(button, pressed, m.layout, mut out)
+            if m.ctrl.panning && !was_panning {
+                // The human drags what he sees, which may still glide.
+                m.ctrl.camera = m.anim.current
+            }
+        }
         .PointerScroll { dx, dy, .. } => m.ctrl.on_pointer_scroll(dx.to_f64(), dy.to_f64(), m.layout, mut out)
         .PointerLeave | .KeyboardLeave | .Configured { .. } | .Modifiers { .. } | .FrameDone { .. } => ()
     }
 }
 
-priv fn MultiSessionScene.view(m: MultiSessionScene) -> (Camera, u32, u32) {
-    (m.ctrl.camera, m.ctrl.viewport_w, m.ctrl.viewport_h)
+/// Whether the picture through `shown` differs from the last one drawn, as it does in every step of a glide.
+pub fn MultiSessionScene.needs_drawing(m: MultiSessionScene, shown: Camera) -> bool {
+    m.dirty || m.drawn != .Some((shown, m.ctrl.viewport_w, m.ctrl.viewport_h))
 }
 
-pub fn MultiSessionScene.needs_drawing(m: MultiSessionScene) -> bool {
-    m.dirty || m.drawn != .Some(m.view())
-}
-
-pub fn MultiSessionScene.draw(mut m: MultiSessionScene, theme: CanvasTheme) -> CapturedFrame {
+pub fn MultiSessionScene.draw(mut m: MultiSessionScene, shown: Camera, theme: CanvasTheme) -> CapturedFrame {
     m.dirty = false
-    m.drawn = .Some(m.view())
-    render_canvas(m.ctrl.viewport_w, m.ctrl.viewport_h, m.ctrl.camera, m.tiles, theme)
+    m.drawn = .Some((shown, m.ctrl.viewport_w, m.ctrl.viewport_h))
+    render_canvas(m.ctrl.viewport_w, m.ctrl.viewport_h, shown, m.tiles, theme)
+}
+
+/// The camera that fits `window` with a margin, never enlarged.
+priv fn window_camera(window: CanvasRect, viewport_w: u32, viewport_h: u32) -> Camera {
+    let alone = CanvasLayout.new(CanvasConfig {})
+    alone.nodes.push(TileNode { win_id: WinId { raw: 0 }, rect: window, parent: .None, group: 0 })
+    overview_camera(alone, viewport_w, viewport_h)
+}
+
+/// A window of a live session that waits in handoff, and the camera that shows it whole with its decorations. As
+/// long as the window of `followed` waits, it is the one, and its popups do not move the camera.
+priv fn MultiSessionScene.handoff_view(m: MultiSessionScene, followed: Option<(WinId, Camera)>) -> Option<(WinId, Camera)> {
+    let current: Option<WinId> = if followed is .Some((id, _)) { .Some(id) } else { .None }
+    let found: Option<(WinId, Camera)> = .None
+    for at in 0..m.rows.len() {
+        if m.rows[at].state() == .Dead {
+            continue
+        }
+        for w in m.rows[at].windows {
+            let id = scene_id(at, w.win_id)
+            if w.handoff_reason.is_none() || found.is_some() && current != .Some(id) {
+                continue
+            }
+            if current == .Some(id) && w.popup_count > 0 {
+                return followed
+            }
+            let .Some(rect) = m.layout.window_rect(id) else { continue }
+            found = .Some((id, window_camera(rect, m.ctrl.viewport_w, m.ctrl.viewport_h)))
+        }
+    }
+    found
+}
+
+/// Moves the camera of `argos attach --all` by itself: along camera tracks, and onto windows in handoff. A human
+/// who took a window over or drags the canvas goes first.
+pub struct CameraPilot {
+    priv follow_handoff: bool
+    priv track_path: Option<str>
+    /// The track file as last read; empty while there is none.
+    priv track_text: str
+    priv next_look_ms: u64
+    /// The track being played, and when it started.
+    priv playing: Option<(CameraTrack, u64)>
+    /// The window in handoff that the camera went to, and how. It goes there once, so that the human can move on.
+    priv followed: Option<(WinId, Camera)>
+}
+
+pub fn CameraPilot.new(config: MultiSessionAttachConfig) -> CameraPilot {
+    CameraPilot {
+        follow_handoff: config.follow_handoff,
+        track_path: config.camera_track_path.clone(),
+        track_text: "",
+        next_look_ms: 0,
+        playing: .None,
+        followed: .None,
+    }
+}
+
+/// Starts the track in the track file when that is new or changed. A file that holds no track, such as one half
+/// written, is left alone until it changes.
+priv fn CameraPilot.look_for_track(mut p: CameraPilot, now_ms: u64) needs { std.sys.Fs } {
+    let .Some(path) = p.track_path else { return }
+    if now_ms < p.next_look_ms {
+        return
+    }
+    p.next_look_ms = now_ms + TRACK_LOOK_MS
+    let text = std.sys.Fs.read_text(path) ?? ""
+    if text == p.track_text {
+        return
+    }
+    if (try std.json.decode<CameraTrack>(text)) is .Ok(track) && !track.keyframes.is_empty() {
+        p.playing = .Some((track, now_ms))
+    }
+    p.track_text = text
+}
+
+/// Sets the camera of `m` for the moment `now_ms`, unless nothing calls for a change.
+pub fn CameraPilot.steer(mut p: CameraPilot, mut m: MultiSessionScene, now_ms: u64) needs { std.sys.Fs } {
+    p.look_for_track(now_ms)
+    let taken = m.ctrl.mode is .Takeover { .. }
+    if p.playing is .Some((track, started_ms)) {
+        let elapsed = now_ms - started_ms
+        let over = elapsed > track.duration_ms()
+        if !taken && !m.ctrl.panning {
+            m.ctrl.camera = track.sample(elapsed)
+        }
+        m.anim.speed = if over { ANIMATION_SPEED } else { TRACK_ANIMATION_SPEED }
+        if over {
+            p.playing = .None
+        }
+        p.followed = .None
+        return
+    }
+    if !p.follow_handoff || m.ctrl.panning {
+        return
+    }
+    if taken {
+        p.followed = .None
+        return
+    }
+    let wanted = m.handoff_view(p.followed)
+    if wanted == p.followed {
+        return
+    }
+    m.ctrl.camera = if wanted is .Some((_, camera)) {
+        camera
+    } else {
+        overview_camera(m.layout, m.ctrl.viewport_w, m.ctrl.viewport_h)
+    }
+    p.followed = wanted
 }
 
 /// Shows all sessions of `config` in one window until the human detaches, the window closes, or SIGINT or
@@ -747,6 +873,7 @@ pub fn run_attach_multi(config: MultiSessionAttachConfig)
     defer bwl.WaylandWindow.close(move window, mut poller)
     let (width, height) = window.size()
     scene.ctrl.on_resize(width, height, scene.layout)
+    scene.anim = CameraAnimator.new(scene.ctrl.camera)
     show_sessions(config, signals, mut scene, mut window, mut poller)?
 }
 
@@ -763,8 +890,10 @@ priv fn show_sessions(
 {
     let interval_ms = 1_000 / std.num.clamp(config.fps, 1, 120).to_u64()
     let next_frame_ms = monotonic_ms()
+    let shown_at_ms = next_frame_ms
     // Whether the host still owes the `FrameDone` of the last frame.
     let host_busy = false
+    let pilot = CameraPilot.new(config)
     let events: Vec<bwl.ClientEvent> = []
     let commands: Vec<AttachCommand> = []
     loop {
@@ -787,6 +916,7 @@ priv fn show_sessions(
                 .KeyboardLeave => scene.on_keyboard_leave()
                 _ => scene.on_input(event, mut commands)
             }
+            scene.anim.follow(scene.ctrl)
             if scene.run_commands(mut commands) {
                 return
             }
@@ -799,8 +929,12 @@ priv fn show_sessions(
         if !host_busy && now >= next_frame_ms {
             next_frame_ms = now + interval_ms
             scene.refresh(.None)
-            if scene.needs_drawing() {
-                let frame = scene.draw(config.theme)
+            pilot.steer(mut scene, now)
+            scene.anim.follow(scene.ctrl)
+            let shown = scene.anim.advance(now - shown_at_ms)
+            shown_at_ms = now
+            if scene.needs_drawing(shown) {
+                let frame = scene.draw(shown, config.theme)
                 let canvas = bwl.PixelCanvas { width: frame.width, height: frame.height, rgba: frame.rgba }
                 window.present_rgba(canvas) catch { e => fail client_error(e) }
                 host_busy = true
@@ -917,8 +1051,8 @@ priv fn film_sessions(
         } else if news {
             scene.refresh(.None)
         }
-        if scene.needs_drawing() {
-            frame = scene.draw(config.theme)
+        if scene.needs_drawing(scene.ctrl.camera) {
+            frame = scene.draw(scene.ctrl.camera, config.theme)
         }
         encoder.write_all(frame.rgba) catch { e => fail io_error("send a frame to ffmpeg", e) }
     }

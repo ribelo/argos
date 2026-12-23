@@ -668,7 +668,7 @@ priv fn begin_handoff(mut d: ArgosDaemon, fd: std.os.Fd, params: HandoffParams)
     send_request(fd, 50, "handoff", std.json.encode(params))?
     for _ in 0..100 {
         d.step(.Some(10_000_000))?
-        if d.waits.any({ w => w.kind is .Handoff { .. } }) {
+        if d.waits.any({ w => w.pending.kind is .Handoff { .. } }) {
             return
         }
     }
@@ -889,6 +889,208 @@ read line; printf '\033]52;c;%s\a' "$(printf 'copied by foot: żółw' | base64 
         assert damages >= 5 && handoffs == 6
         let exported = export_psychoscript(records)
         assert exported.contains("await argos.handoff({") && exported.contains("typed a text that was redacted")
+    }
+}
+
+/// Spawns `foot` running the shell script `script`, whose `$0` is `path`, and returns its window once it is quiet.
+priv fn foot_running(mut d: ArgosDaemon, script: str, path: str) -> u64
+    needs {
+        std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env,
+        bwl.ScmSys, bwl.SocketIo
+    }
+    fails { ArgosError, std.sys.IoError, std.Malformed, jsonrpc.Error }
+{
+    let argv: Vec<str> = ["foot", "--config", "/dev/null", "--", "sh", "-c", script.clone(), path.clone()]
+    assert daemon_error(mut d, "spawn", std.json.encode(SpawnParams { argv }))? == 0
+    let wait = WaitWindowParams { app_id: .Some("foot"), timeout_ms: 20000 }
+    let mapped: WindowInfo = daemon_call(mut d, "wait_window", std.json.encode(wait))?.decode_result()?
+    let idle = std.json.encode(WaitIdleParams { win_id: mapped.win_id, quiet_ms: 300, timeout_ms: 15000 })
+    let settled: WindowInfo = daemon_call(mut d, "wait_idle", idle)?.decode_result()?
+    settled.win_id
+}
+
+/// The text `clipboard_get` returns.
+priv fn clipboard_text(mut d: ArgosDaemon) -> str
+    needs {
+        std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env,
+        bwl.ScmSys, bwl.SocketIo
+    }
+    fails { ArgosError, std.sys.IoError, std.Malformed, jsonrpc.Error }
+{
+    let clip: ClipboardResult = daemon_call(mut d, "clipboard_get", "{}")?.decode_result()?
+    clip.text.clone()
+}
+
+/// Steps the daemon for `ms` milliseconds.
+priv fn step_for(mut d: ArgosDaemon, ms: u64)
+    needs {
+        std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env,
+        bwl.ScmSys, bwl.SocketIo
+    }
+    fails { ArgosError }
+{
+    let start = monotonic_ms()
+    while monotonic_ms() - start < ms {
+        d.step(.Some(10_000_000))?
+    }
+}
+
+@timeout(ms: 60000)
+test "daemon live: a handoff lasts while the human uses its window, and ends when they stop" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live
+    } {
+        let dir = std.r#test.TempDir.with_prefix("argos-u")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let d = test_daemon(dir.path())?
+        defer ArgosDaemon.close(move d)
+        let win_id = foot_running(mut d, "exec cat", "sh")?
+
+        let agent = std.sys.Unix.connect(d.config.paths.rpc_socket)?
+        defer std.sys.Net.close_quiet(move agent)
+        std.sys.Net.set_nonblocking(agent, true)?
+        let viewer = std.sys.Unix.connect(d.config.paths.admin_socket)?
+        defer std.sys.Net.close_quiet(move viewer)
+        std.sys.Net.set_nonblocking(viewer, true)?
+        assert viewer_call(mut d, viewer, "viewer_attach", "{}")?.is_ok()
+
+        let short = HandoffParams { win_id, reason: "log in", timeout_ms: 250 }
+        let press = std.json.encode(ViewerKeyParams { win_id, key: 30, pressed: true })
+        let release = std.json.encode(ViewerKeyParams { win_id, key: 30, pressed: false })
+        let mods = std.json.encode(ViewerModifiersParams { win_id, depressed: 0, latched: 0, locked: 0, group: 0 })
+        let motion = std.json.encode(ViewerPointerParams { win_id, kind: "move", local_x: 40.0, local_y: 60.0 })
+        // Each kind of input alone keeps the handoff alive for twice its time.
+        let kinds: Vec<(str, Vec<str>)> = [
+            ("viewer_key", [press, release]),
+            ("viewer_modifiers", [mods]),
+            ("viewer_pointer", [motion.clone()]),
+        ]
+        for (method, inputs) in kinds {
+            let started = monotonic_ms()
+            begin_handoff(mut d, agent, short)?
+            for _ in 0..5 {
+                step_for(mut d, 100)?
+                for params in inputs {
+                    assert viewer_call(mut d, viewer, method, params)?.is_ok()
+                }
+                assert d.waits.len() == 1 && only_window(mut d)?.handoff_reason == .Some("log in")
+                assert daemon_error(mut d, "key", std.json.encode(KeyParams { win_id, key: "b" }))? == -32002
+            }
+            let held = monotonic_ms() - started
+            std.sys.Stdio.eprintln("a handoff of 250 ms still waits after $held ms of $method")
+            assert held >= 500
+            assert admin_call(mut d, "resume", std.json.encode(ResumeParams { win_id }))?.is_ok()
+            let done: WindowInfo = jsonrpc.parse_response(await_reply(mut d, agent, "handoff")?)?.decode_result()?
+            assert done.win_id == win_id && done.handoff_reason is .None && !done.human_control
+        }
+
+        // Its time counts from the last input. Input that is refused, or for another window, does not count.
+        begin_handoff(mut d, agent, short)?
+        step_for(mut d, 150)?
+        let last_input = monotonic_ms()
+        assert viewer_call(mut d, viewer, "viewer_pointer", motion)?.is_ok()
+        step_for(mut d, 150)?
+        let refused = std.json.encode(ViewerPointerParams { win_id, kind: "click", local_x: 1.0, local_y: 1.0 })
+        assert error_code(viewer_call(mut d, viewer, "viewer_pointer", refused)?) == -32602
+        let elsewhere = std.json.encode(ViewerKeyParams { win_id: 99, key: 30, pressed: true })
+        assert error_code(viewer_call(mut d, viewer, "viewer_key", elsewhere)?) == -32001
+        assert error_code(jsonrpc.parse_response(await_reply(mut d, agent, "handoff")?)?) == -32003
+        let quiet = monotonic_ms() - last_input
+        std.sys.Stdio.eprintln("the handoff timed out $quiet ms after the last input")
+        assert quiet >= 250 && quiet < 390
+        let freed = only_window(mut d)?
+        assert freed.handoff_reason is .None && !freed.human_control
+
+        // Nobody comes.
+        let alone = monotonic_ms()
+        assert daemon_error(mut d, "handoff", std.json.encode(short))? == -32003
+        assert monotonic_ms() - alone >= 250 && !only_window(mut d)?.human_control
+    }
+}
+
+@timeout(ms: 60000)
+test "daemon live: redacted text that is pasted reaches the application alone, and leaves the clipboard" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live
+    } {
+        let dir = std.r#test.TempDir.with_prefix("argos-r")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let secret = "hunter2-żółw"
+        let journal = {
+            let d = test_daemon(dir.path())?
+            defer ArgosDaemon.close(move d)
+            let mime = ClipboardGetParams {}.mime
+
+            // With no window, wait or journal record to wake it, one long step still ends in time to clear the text.
+            d.compositor.set_clipboard(mime, std.bytes.of_str(secret))
+            d.redacted_paste = .Queued
+            assert d.journal_buffer.is_empty() && d.windows.is_empty() && d.waits.is_empty()
+            let idle_from = monotonic_ms()
+            d.step(.Some(5_000_000_000))?
+            let idled = monotonic_ms() - idle_from
+            assert idled >= REDACT_CLIPBOARD_CLEAR_MS && idled < 1_000
+            assert d.compositor.get_clipboard(mime) is .Some(left) && left.is_empty()
+
+            let typed_path = std.path.join(dir.path(), "typed")
+            // Turns off foot's text input (mode 737769), so that text is pasted. Stores each line, and answers "copy" by filling the clipboard as an application.
+            let script = r#"printf '\033[?737769l'
+while read -r line; do printf '%s\n' "$line" >>"$0"
+if [ "$line" = copy ]; then sleep 0.1; printf '\033]52;c;%s\a' "$(printf 'copied by foot' | base64 -w0)"; fi; done"#
+            let win_id = foot_running(mut d, script, typed_path)?
+            let password = std.json.encode(TypeParams { win_id, text: secret.clone(), redact: true })
+            let enter = std.json.encode(KeyParams { win_id, key: "Return" })
+
+            // One batch reads the clipboard before the paste even goes out.
+            let batch = "[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"type\",\"params\":$password},{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"clipboard_get\"}]"
+            let replies = daemon_exchange(mut d, batch, false)?
+            assert !replies.contains("hunter2") && !replies.contains("error") && replies.contains(r#""text":"""#)
+            assert clipboard_text(mut d)? == ""
+            // It was there all along: foot has no text input to type through.
+            assert d.compositor.get_clipboard(mime) is .Some(held) && held.len() == secret.len()
+
+            let start = monotonic_ms()
+            while d.compositor.get_clipboard(mime) is .Some(held) && !held.is_empty() {
+                d.step(.Some(20_000_000_000))?
+            }
+            let cleared = monotonic_ms() - start
+            std.sys.Stdio.eprintln("the clipboard was cleared after $cleared ms")
+            assert cleared < 1_000 && clipboard_text(mut d)? == ""
+            assert daemon_error(mut d, "key", enter)? == 0
+            assert await_text(mut d, typed_path, "\n")? == "$secret\n"
+
+            // What replaces the text before it is cleared stays: from an agent, from another `type`, from an application.
+            assert daemon_error(mut d, "type", password)? == 0
+            assert daemon_error(mut d, "clipboard_set", std.json.encode(ClipboardSetParams { text: "kept" }))? == 0
+            assert clipboard_text(mut d)? == "kept"
+            step_for(mut d, 400)?
+            assert clipboard_text(mut d)? == "kept"
+
+            assert daemon_error(mut d, "type", password)? == 0
+            step_for(mut d, 50)?
+            assert daemon_error(mut d, "type", std.json.encode(TypeParams { win_id, text: " in the open" }))? == 0
+            step_for(mut d, 400)?
+            assert clipboard_text(mut d)? == " in the open"
+            assert daemon_error(mut d, "key", enter)? == 0
+            assert await_text(mut d, typed_path, "open\n")?.ends_with("$secret in the open\n")
+
+            for key in ["c", "o", "p", "y"] {
+                assert daemon_error(mut d, "key", std.json.encode(KeyParams { win_id, key: key.clone() }))? == 0
+            }
+            // foot copies 0.1 s after this line, while the redacted text is on the clipboard.
+            assert daemon_error(mut d, "key", enter)? == 0
+            assert daemon_error(mut d, "type", password)? == 0
+            let asked = monotonic_ms()
+            while !(d.compositor.get_clipboard(mime) is .None) && monotonic_ms() - asked < 10_000 {
+                d.step(.Some(5_000_000))?
+            }
+            step_for(mut d, 400)?
+            assert clipboard_text(mut d)? == "copied by foot"
+            d.config.paths.journal_path.clone()
+        }
+        let text = std.sys.Fs.read_text(journal)?
+        assert text.contains("<redacted>") && text.contains(" in the open") && !text.contains("hunter2")
     }
 }
 

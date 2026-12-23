@@ -26,3 +26,13 @@ pub struct CameraKeyframe {
 pub struct CameraTrack {
     pub keyframes: Vec<CameraKeyframe>
 }
+
+/// Frame-rate-independent exponential logarithmic-zoom camera smoother for live interactive viewers
+/// (`argos attach`, `argos attach --all`, and future `vein`).
+@derive(Copy, std.Eq, std.Show)
+pub struct CameraAnimator {
+    pub current: Camera
+    pub target: Camera
+    /// Exponential damping rate (1/s); higher is snappier (`10.0` settles smoothly in ~300 ms).
+    pub speed: f64 = 10.0
+}

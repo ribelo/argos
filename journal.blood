@@ -37,7 +37,7 @@ pub struct JournalRecord {
 }
 
 /// Outcome of replaying a recorded journal against a live or mock `argos` session.
-@derive(std.Eq, std.Show)
+@derive(Copy, std.Eq, std.Show)
 pub struct ReplayReport {
     pub actions_replayed: u64
     pub sync_waits_matched: u64

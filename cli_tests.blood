@@ -147,6 +147,8 @@ test "attach for several sessions and record-canvas parse with their defaults an
         width: base.width,
         height: base.height,
         display: .None,
+        follow_handoff: false,
+        camera_track_path: .None,
     }
     assert parse_words("attach --all")? == all && parse_words("--all attach")? == all
     assert build_cli_rpc_request(all)? is .None
@@ -157,9 +159,12 @@ test "attach for several sessions and record-canvas parse with their defaults an
         width: 800,
         height: 600,
         display: .Some("wayland-1"),
+        follow_handoff: true,
+        camera_track_path: .Some("t.json"),
     }
     let line = "attach --sessions s1,s2 --runtime-dir /run/x --fps 60 --width 800 --height 600 --display wayland-1"
-    assert parse_words(line)? == picked && parse_words("$line --all")? == picked
+    let steered = "--follow-handoff --camera-track t.json"
+    assert parse_words("$line $steered")? == picked && parse_words("$steered $line --all")? == picked
 
     let film = parse_words("record-canvas --out a.mp4")?
     assert film == .RecordCanvas {
@@ -187,7 +192,7 @@ test "attach for several sessions and record-canvas parse with their defaults an
 }
 
 test "invalid arguments fail with a message that names them" {
-    let cases: [(str, str); 51] = [
+    let cases: [(str, str); 55] = [
         ("--session s1", "missing command"),
         ("frobnicate", "unknown command 'frobnicate'"),
         ("windows --verbose", "unknown option '--verbose'"),
@@ -231,6 +236,10 @@ test "invalid arguments fail with a message that names them" {
         ("attach --all=1", "unknown option '--all=1'"),
         ("attach --all --session s1", "option '--session' does not apply to 'attach' for several sessions"),
         ("attach --all --win-id 1", "option '--win-id' does not apply to 'attach' for several sessions"),
+        ("attach --follow-handoff", "option '--follow-handoff' does not apply to 'attach'"),
+        ("attach --camera-track a", "option '--camera-track' does not apply to 'attach'"),
+        ("attach --all --follow-handoff=1", "unknown option '--follow-handoff=1'"),
+        ("attach --all --camera-track", "option '--camera-track' needs a value"),
         ("attach --all --out a", "option '--out' does not apply to 'attach'"),
         ("attach --sessions a,,b", "--sessions has an empty name in 'a,,b'"),
         ("attach --sessions a,b,a", "--sessions names 'a' twice"),

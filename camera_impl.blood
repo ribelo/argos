@@ -1,8 +1,18 @@
-/// Playback of the camera tracks in `camera.blood`.
+/// Playback of the camera tracks in `camera.blood`, and the smoothing of a live viewer's camera.
 namespace argos
 
-/// The smallest zoom a track reaches, so that its logarithm is finite.
+/// The smallest zoom a track or an animation reaches, so that its logarithm is finite.
 priv const TRACK_ZOOM_MIN: f64 = 0.0001
+
+/// Damping rate of a glide, in 1/s, which settles in some 300 ms.
+priv const ANIMATION_SPEED: f64 = 10.0
+
+/// The longest step of an animation. A viewer that stalled goes on gliding instead of jumping to the end.
+priv const ANIMATION_STEP_MAX_MS: u64 = 250
+
+/// How near the target counts as there: in canvas units, and in the logarithm of the zoom.
+priv const SETTLED_DISTANCE: f64 = 0.25
+priv const SETTLED_LN_ZOOM: f64 = 0.001
 
 /// The camera at zoom one centered on the world's origin.
 pub fn Camera.identity() -> Camera {
@@ -29,7 +39,12 @@ pub fn CameraEase.apply(ease: CameraEase, u: f64) -> f64 {
 }
 
 priv fn CameraKeyframe.camera(k: CameraKeyframe) -> Camera {
-    Camera { x: k.center_x, y: k.center_y, zoom: std.f64.max(k.zoom, TRACK_ZOOM_MIN) }
+    Camera { x: k.center_x, y: k.center_y, zoom: k.zoom }.lifted()
+}
+
+/// `cam` with a zoom whose logarithm is finite.
+priv fn Camera.lifted(cam: Camera) -> Camera {
+    Camera { zoom: std.f64.max(cam.zoom, TRACK_ZOOM_MIN), ..cam }
 }
 
 /// The camera at `t_ms`: the first keyframe before the track, the last one after it, and in between a move
@@ -63,4 +78,58 @@ pub fn CameraTrack.sample(track: CameraTrack, t_ms: u64) -> Camera {
 /// When the last keyframe is reached; zero for an empty track.
 pub fn CameraTrack.duration_ms(track: CameraTrack) -> u64 {
     if track.keyframes.is_empty() { 0 } else { track.keyframes[track.keyframes.len() - 1].at_ms }
+}
+
+/// Starts at rest on `initial`.
+pub fn CameraAnimator.new(initial: Camera) -> CameraAnimator {
+    let cam = initial.lifted()
+    CameraAnimator { current: cam, target: cam, speed: ANIMATION_SPEED }
+}
+
+/// Glides to `target` from wherever the camera is now.
+pub fn CameraAnimator.set_target(mut a: CameraAnimator, target: Camera) { a.target = target.lifted() }
+
+/// Jumps to `cam` and rests there, as a drag that must stick to the pointer does.
+pub fn CameraAnimator.snap(mut a: CameraAnimator, cam: Camera) {
+    a.target = cam.lifted()
+    a.current = a.target
+}
+
+/// Whether the camera is still visibly away from its target.
+pub fn CameraAnimator.is_animating(a: CameraAnimator) -> bool {
+    std.f64.abs(a.current.x - a.target.x) >= SETTLED_DISTANCE
+        || std.f64.abs(a.current.y - a.target.y) >= SETTLED_DISTANCE
+        || std.f64.abs(std.f64.ln(a.current.zoom / a.target.zoom)) >= SETTLED_LN_ZOOM
+}
+
+/// Moves on by `dt_ms` and returns the camera to show, which ends exactly on the target.
+///
+/// The distance left shrinks by the same factor in equal times, whatever the frame rate; that of the zoom is
+/// measured in its logarithm.
+pub fn CameraAnimator.advance(mut a: CameraAnimator, dt_ms: u64) -> Camera {
+    if a.is_animating() {
+        let seconds = std.num.min(dt_ms, ANIMATION_STEP_MAX_MS).to_f64() / 1000.0
+        let alpha = 1.0 - std.f64.exp(0.0 - a.speed * seconds)
+        let (from, to) = (a.current, a.target)
+        let ln_from = std.f64.ln(from.zoom)
+        a.current = Camera {
+            x: from.x + (to.x - from.x) * alpha,
+            y: from.y + (to.y - from.y) * alpha,
+            zoom: std.f64.exp(ln_from + (std.f64.ln(to.zoom) - ln_from) * alpha),
+        }
+    }
+    if !a.is_animating() { a.current = a.target }
+    a.current
+}
+
+/// Takes over where the controller of a viewer wants its camera: at once while the human drags the canvas, else
+/// in a glide.
+pub fn CameraAnimator.follow(mut a: CameraAnimator, ctrl: AttachController) {
+    if ctrl.panning { a.snap(ctrl.camera) } else { a.set_target(ctrl.camera) }
+}
+
+/// Moves the whole glide, for a canvas whose content moved by as much.
+pub fn CameraAnimator.shift(mut a: CameraAnimator, dx: f64, dy: f64) {
+    a.current = Camera { x: a.current.x + dx, y: a.current.y + dy, ..a.current }
+    a.target = Camera { x: a.target.x + dx, y: a.target.y + dy, ..a.target }
 }

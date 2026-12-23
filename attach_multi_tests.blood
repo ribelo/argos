@@ -63,6 +63,102 @@ test "a film of an impossible shape, or of nothing, is refused" {
     }
 }
 
+/// Lets the camera of `m` glide, a frame every 16 ms, until it rests. Returns how many frames that took.
+priv fn glide(mut m: MultiSessionScene) -> u64 {
+    m.anim.follow(m.ctrl)
+    let frames: u64 = 0
+    let left = std.f64.abs(std.f64.ln(m.anim.current.zoom / m.anim.target.zoom))
+    while m.anim.is_animating() {
+        m.anim.advance(16)
+        frames += 1
+        let now = std.f64.abs(std.f64.ln(m.anim.current.zoom / m.anim.target.zoom))
+        assert now <= left && frames < 200
+        left = now
+    }
+    assert m.anim.current == m.ctrl.camera
+    frames
+}
+
+test "the camera on a window in handoff shows it whole, with a margin and never enlarged" {
+    let window = CanvasRect { x: 100.0, y: 900.0, w: 1280.0, h: 800.0 }
+    for (vw, vh) in [(1280u32, 800u32), (700, 1400), (300, 200)] {
+        let camera = window_camera(window, vw, vh)
+        let (w, h) = (vw.to_f64(), vh.to_f64())
+        let (left, top) = camera.world_to_screen(window.x, window.y, w, h)
+        let (right, bottom) = camera.world_to_screen(window.x + window.w, window.y + window.h, w, h)
+        assert camera.zoom < 1.0 && camera.x == 740.0 && camera.y == 1300.0
+        assert left >= 31.9 && top >= 31.9 && right <= w - 31.9 && bottom <= h - 31.9
+    }
+    assert window_camera(window, 3000, 2000).zoom == 1.0
+}
+
+/// A scene without sessions, for the camera alone.
+priv fn empty_scene() -> MultiSessionScene {
+    let layout = CanvasLayout.new(CanvasConfig {})
+    let ctrl = AttachController.new(1280, 800, .None, layout)
+    MultiSessionScene {
+        rows: Vec.new_linear(), row_gap: 64.0, ctrl, anim: CameraAnimator.new(ctrl.camera), layout, tiles: [], dirty: false, drawn: .None,
+    }
+}
+
+test "the camera track plays when its file appears or changes, and its last camera stays" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live } {
+        let dir = std.r#test.TempDir.with_prefix("argos-t")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "track.json")
+        let m = empty_scene()
+        defer MultiSessionScene.close(move m)
+        let start = m.ctrl.camera
+        let pilot = CameraPilot.new(MultiSessionAttachConfig { sessions: [], camera_track_path: .Some(path.clone()) })
+        let first = CameraKeyframe { at_ms: 0, center_x: 500.0, center_y: 0.0, zoom: 0.5 }
+        let last = CameraKeyframe { at_ms: 1000, center_x: 900.0, center_y: 100.0, zoom: 0.25 }
+        let track = CameraTrack { keyframes: [first, last] }
+        let json = std.json.encode(track)
+
+        // Neither a missing file, nor half of one, nor a track of nothing moves the camera.
+        pilot.steer(mut m, 1000)
+        std.sys.write_text(path, json[0..json.len() / 2])?
+        pilot.steer(mut m, 1100)
+        std.sys.write_text(path, r#"{"keyframes":[]}"#)?
+        pilot.steer(mut m, 1200)
+        assert m.ctrl.camera == start && pilot.playing.is_none()
+
+        std.sys.write_text(path, json)?
+        pilot.steer(mut m, 1250)
+        assert m.ctrl.camera == start
+        pilot.steer(mut m, 1300)
+        assert m.ctrl.camera == track.sample(0) && m.anim.speed == 14.0
+        // The view glides to the first keyframe instead of jumping there.
+        m.anim.follow(m.ctrl)
+        assert m.anim.current == start
+        let shown = m.anim.advance(16)
+        assert shown.x > 0.0 && shown.x < 500.0 && shown.zoom < 1.0 && shown.zoom > 0.5
+        pilot.steer(mut m, 1800)
+        assert m.ctrl.camera == track.sample(500)
+
+        // A window taken over keeps its camera; afterwards the track goes on where it is by then.
+        let own = Camera { x: 1.0, y: 2.0, zoom: 1.0 }
+        m.ctrl.camera = own
+        m.ctrl.mode = .Takeover { win_id: scene_id(0, 1) }
+        pilot.steer(mut m, 1900)
+        assert m.ctrl.camera == own
+        m.ctrl.mode = .Overview
+        pilot.steer(mut m, 2300)
+        assert m.ctrl.camera == track.sample(1000) && pilot.playing.is_some()
+        pilot.steer(mut m, 2301)
+        assert m.ctrl.camera == track.sample(1000) && pilot.playing.is_none() && m.anim.speed == 10.0
+        glide(mut m)
+
+        // The same file does not start it again; then the human moves on freely.
+        m.ctrl.camera = own
+        pilot.steer(mut m, 2500)
+        assert m.ctrl.camera == own
+        std.sys.write_text(path, "$json\n")?
+        pilot.steer(mut m, 2600)
+        assert m.ctrl.camera == track.sample(0)
+    }
+}
+
 /// Whether red, green and blue are equal in every pixel.
 priv fn is_grey(rgba: [u8]) -> bool {
     for i in 0..rgba.len() / 4 {
@@ -174,7 +270,7 @@ test "live: a session that ends turns grey while the other one stays live and ca
         assert m.tiles[1].rect.y >= m.tiles[0].rect.y + m.tiles[0].rect.h
         assert !m.tiles[0].rect.overlaps(m.tiles[1].rect)
         assert !is_grey(m.tiles[0].frame.rgba) && !is_grey(m.tiles[1].frame.rgba)
-        let view = m.draw(theme)
+        let view = m.draw(m.ctrl.camera, theme)
         std.sys.Fs.write(proof_path("argos-m6-live.png", dir.path()), encode_shot_bytes(view, "png")?)?
 
         // A camera on session 1 leaves the frame of session 2 as it is, until that comes into view.
@@ -191,7 +287,11 @@ test "live: a session that ends turns grey while the other one stays live and ca
         m.refresh(.Some(m.viewed()))
         assert m.tiles[1].frame.damage_seq > old.1
 
-        // A handoff in session 2 marks its window alone.
+        // A handoff in session 2 marks its window alone, and draws the camera that follows handoffs there.
+        let pilot = CameraPilot.new(MultiSessionAttachConfig { sessions: [], follow_handoff: true })
+        m.anim.snap(overview)
+        pilot.steer(mut m, 0)
+        assert m.ctrl.camera == overview && glide(mut m) == 0
         let asked = session_process(program, dir.path(), "s2", ["handoff", "1", "--reason", "look here"])?
         defer std.sys.IoChild.abort(move asked)
         for _ in 0..500 {
@@ -200,10 +300,22 @@ test "live: a session that ends turns grey while the other one stays live and ca
             std.sys.Clock.sleep(std.time.millis(10))
         }
         assert m.tiles[1].human_control && !m.tiles[0].human_control
+        pilot.steer(mut m, 0)
+        // The whole frame, decorations included.
+        assert m.ctrl.camera == window_camera(m.tiles[1].rect, 1280, 800)
+        assert m.ctrl.camera.zoom > overview.zoom && m.ctrl.camera.zoom <= 1.0
+        assert glide(mut m) > 10
+        // It goes there once: the human may look elsewhere during the handoff.
+        let elsewhere = Camera { x: 0.0, y: 0.0, zoom: 0.3 }
+        m.ctrl.camera = elsewhere
+        pilot.steer(mut m, 0)
+        assert m.ctrl.camera == elsewhere
         session_call(s2.admin_socket, "resume", std.json.encode(ResumeParams { win_id: 1 }))?
         assert asked.wait_within(10_000_000_000)? is .Some(.Code { code: 0 })
         m.refresh(.None)
         assert !m.tiles[1].human_control
+        pilot.steer(mut m, 0)
+        assert m.ctrl.camera == overview && glide(mut m) > 10
 
         // The human clicks on the window of session 2: only that session is locked.
         let middle = m.tiles[1].rect
@@ -240,7 +352,7 @@ test "live: a session that ends turns grey while the other one stays live and ca
         m.ctrl.on_pointer_button(BTN_LEFT, true, m.layout, mut commands)
         assert m.ctrl.mode is .Takeover { .. }
         assert !m.run_commands(mut commands) && m.ctrl.mode is .Overview
-        let after = m.draw(theme)
+        let after = m.draw(m.ctrl.camera, theme)
         std.sys.Fs.write(proof_path("argos-m6-dead.png", dir.path()), encode_shot_bytes(after, "png")?)?
         end_session(s2, mut two)?
     }
@@ -314,6 +426,22 @@ test "live: record-canvas films two sessions through a storyboard as H.264" {
     }
 }
 
+/// What the host compositor shows of `window`.
+priv fn capture_host(host: bwl.Compositor, window: bwl.SurfaceId) -> CapturedFrame needs { bwl.ScmSys } fails { bwl.CompositorError } {
+    let shown = host.capture_window(window, true)?.canvas
+    CapturedFrame { width: shown.width, height: shown.height, damage_seq: 0, rgba: shown.rgba.clone() }
+}
+
+/// How many pixels show the empty canvas.
+priv fn backdrop_pixels(frame: CapturedFrame) -> u64 {
+    count_color(image.Image { w: frame.width, h: frame.height, pixels: frame.rgba.clone() }, 0x1e, 0x23, 0x26)
+}
+
+/// How many pixels have the color that marks human control.
+priv fn coral_pixels(frame: CapturedFrame) -> u64 {
+    count_color(image.Image { w: frame.width, h: frame.height, pixels: frame.rgba.clone() }, 0xe6, 0x98, 0x75)
+}
+
 @timeout(ms: 180000)
 test "live: attach --all shows both sessions in one host window, routes input to one, and lets go when killed" {
     provide {
@@ -345,14 +473,56 @@ test "live: attach --all shows both sessions in one host window, routes input to
         let display = std.path.join(dir.path(), "host-0")
         let host = bwl.Compositor.bind(display, bwl.CompositorConfig { focus_policy: .SingleActive }, mut poller)?
         defer bwl.Compositor.close(move host, mut poller)
+        let track_path = std.path.join(dir.path(), "track.json")
         let argv: Vec<str> = [
             program.clone(), "attach", "--all", "--runtime-dir", root.clone(), "--display", display.clone(),
+            "--follow-handoff", "--camera-track", track_path.clone(),
         ]
         let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }
         let viewer = std.sys.spawn_io(std.sys.argv_command(argv), options)?
         defer std.sys.IoChild.abort(move viewer)
         let window = host_window(mut host, mut poller, "argos-attach")?
         run_host(mut host, mut poller, 500)?
+
+        // During a handoff the viewer shows that window large, and all of it.
+        let calm = capture_host(host, window)?
+        let asked = session_process(program, root, "s2", ["handoff", "1", "--reason", "look here"])?
+        defer std.sys.IoChild.abort(move asked)
+        // Its border grows step by step on the way.
+        let sizes: Set<u64> = Set.new()
+        for _ in 0..100 {
+            run_host(mut host, mut poller, 20)?
+            sizes.insert(coral_pixels(capture_host(host, window)?))
+        }
+        std.sys.Stdio.eprintln("glide to the handoff: ${sizes.len()} sizes of the border")
+        assert sizes.len() >= 5
+        let near_view = capture_host(host, window)?
+        std.sys.Fs.write(proof_path("argos-follow-handoff.png", dir.path()), encode_shot_bytes(near_view, "png")?)?
+        let border = coral_pixels(near_view)
+        session_call(s2.admin_socket, "resume", std.json.encode(ResumeParams { win_id: 1 }))?
+        run_host(mut host, mut poller, 2000)?
+        std.sys.Stdio.eprintln("handoff: $border coral pixels")
+        // The border of a window 1:1 but for its margins; in the overview it is half as long.
+        assert coral_pixels(calm) == 0 && border > 6_000 && coral_pixels(capture_host(host, window)?) == 0
+
+        // A track leads to an empty part of the canvas and leaves the camera there, until Ctrl+0 fits the canvas.
+        let away = CameraTrack {
+            keyframes: [
+                CameraKeyframe { at_ms: 0, center_x: 0.0, center_y: 0.0, zoom: 1.0 },
+                CameraKeyframe { at_ms: 500, center_x: -90000.0, center_y: 0.0, zoom: 1.0 },
+            ],
+        }
+        std.sys.write_text(track_path, std.json.encode(away))?
+        run_host(mut host, mut poller, 3000)?
+        assert backdrop_pixels(capture_host(host, window)?) == 1280 * 800
+        run_host(mut host, mut poller, 500)?
+        assert backdrop_pixels(capture_host(host, window)?) == 1280 * 800
+        for (depressed, pressed) in [(MOD_CTRL, true), (0, false)] {
+            host.inject_modifiers(window, bwl.ModifierState { depressed, latched: 0, locked: 0, group: 0 })?
+            host.inject_key(window, 1, KEY_0, pressed)?
+        }
+        run_host(mut host, mut poller, 1000)?
+        assert backdrop_pixels(capture_host(host, window)?) < 1_000_000
 
         let (fx, fy) = (bwl.Fixed.from_f64(x), bwl.Fixed.from_f64(y))
         host.inject_pointer_move(window, 1, fx, fy)?
@@ -361,10 +531,8 @@ test "live: attach --all shows both sessions in one host window, routes input to
         }
         run_host(mut host, mut poller, 500)?
         assert session_window(s2)?.human_control && !session_window(s1)?.human_control
-        let shown = host.capture_window(window, true)?.canvas
-        let picture = image.Image { w: shown.width, h: shown.height, pixels: shown.rgba.clone() }
-        assert count_color(picture, 0xe6, 0x98, 0x75) > 2_000
-        let proof = CapturedFrame { width: shown.width, height: shown.height, damage_seq: 0, rgba: shown.rgba.clone() }
+        let proof = capture_host(host, window)?
+        assert coral_pixels(proof) > 2_000
         std.sys.Fs.write(proof_path("argos-m6-attach-all.png", dir.path()), encode_shot_bytes(proof, "png")?)?
 
         std.sys.Process.kill(viewer.pid().to_u64(), std.os.SIGTERM)?

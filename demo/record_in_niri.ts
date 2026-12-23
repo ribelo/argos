@@ -1,7 +1,8 @@
 /**
- * Records `argos attach --all` live inside the real niri desktop: a control terminal on the left keeps niri's
- * focus while the canvas on the right grows from one Chrome to eight, all drawing one diagram. An operator takes
- * one of them over, and one session is killed without the others noticing.
+ * Records BLOOD ARENA live inside the real niri desktop: a control terminal on the left keeps niri's focus while
+ * `argos attach --all` on the right grows from one Chrome to eight, which fight with strokes over one whiteboard. An
+ * operator takes the rogue among them over, one session is killed without the others noticing, and at the end the
+ * viewer fills the screen and its camera flies into one Chrome, across the canvas, and out again.
  *
  * It works on niri's empty trailing workspace only, stops at once when the picture would show anything else,
  * and always goes back to the workspace it started from. Whatever the control terminal shows is what the
@@ -10,17 +11,18 @@
  *
  * The drawing driver follows run_demo.ts, which runs its own film when imported and therefore shares nothing.
  */
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { connect, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { BOARD, BoardMirror, GATE, followBoard, type Point, type StrokeKind } from "./whiteboard_server.ts";
+import { COLORS, DUEL_PATIENCE_MS, GATED, amends, duel, raid, signature, storm, victory, type Job } from "./arena.ts";
+import { BLOOD, BOARD, BoardMirror, GATE, followBoard, type Point } from "./whiteboard_server.ts";
 
 const USAGE = `usage: bun record_in_niri.ts [options]
 
   --argos-bin PATH         argos binary (default: argos on PATH)
-  --out PATH               MP4 to write (default: ./argos-in-niri-raw.mp4); five stills go beside it
+  --out PATH               MP4 to write (default: ./argos-in-niri-raw.mp4); six stills go beside it
   --sessions N             argos sessions, at least 2 (default: 4)
   --chromes-per-session M  Chromes in each session (default: 2)
   --dry-run                check the options, tools and choreography, and leave niri alone
@@ -32,18 +34,23 @@ Needs niri, wf-recorder, google-chrome-stable, foot, dbus-run-session, ffmpeg an
 `;
 
 const TOOLS = ["niri", "wf-recorder", "google-chrome-stable", "foot", "tail", "dbus-run-session", "ffmpeg", "ffprobe"];
-const GATED = "Agent-3";
-const COLORS = ["#a7c080", "#7fbbb3", "#dbbc7f", "#d699b6", "#e67e80", "#83c092", "#d3c6aa", "#a39ddb"];
 const HUMAN_CONTROL_LOCKED = -32002;
 const CONTROL_TITLE = "argos control";
 const VIEWER_APP_ID = "argos-attach";
 
 /** Moments of the acts, in milliseconds on the choreography's clock. */
-const ACT = { scale: 11_000, takeover: 24_000, crash: 35_000, bomb: 36_000, maximize: 44_500, restore: 50_500, end: 51_000 };
+const ACT = { scale: 11_000, takeover: 24_000, crash: 35_000, bomb: 35_600, maximize: 44_000, tour: 45_000, end: 56_000 };
 /** When the clock waits for windows that are not up yet. */
 const HOLD_MS = ACT.takeover - 200;
-/** When each still is taken: one Chrome, the whole crew, the locked window, a dead session, the full canvas. */
-const STILLS_MS = [9_500, HOLD_MS + 100, ACT.takeover + 3_600, ACT.bomb + 3_000, ACT.maximize + 3_000];
+/** The camera's stations in act 5, on the viewer's clock from the moment it gets its track. */
+const TOUR = { closeUp: 2_400, pan: 4_800, out: 7_400, end: 9_800 };
+/** The stills: the signature, the turf war, the locked rogue, the dead session, the close-up, the full canvas. */
+const STILLS_MS = [10_700, HOLD_MS + 100, ACT.takeover + 3_600, ACT.bomb + 5_600, ACT.tour + TOUR.closeUp + 100, ACT.tour + TOUR.out + 1_500];
+/** The act, from 1, that each still belongs to. */
+const STILL_ACTS = [1, 2, 3, 4, 5, 5];
+/** Vertical distance between two sessions on the viewer's canvas. */
+const ROW_GAP = 64;
+const STATISTICS_TITLE = "arena statistics";
 
 interface Options {
   /** The binary, or null when there is none at the given place. */
@@ -148,6 +155,7 @@ interface NiriWindow {
   title: string | null;
   app_id: string | null;
   workspace_id: number | null;
+  layout: { window_size: [width: number, height: number] };
 }
 
 const niriJson = async (...query: string[]): Promise<any> =>
@@ -273,6 +281,9 @@ interface WindowInfo {
   title: string;
   width: number;
   height: number;
+  /** Its place on the session's own canvas. */
+  canvas_x: number;
+  canvas_y: number;
   human_control: boolean;
 }
 
@@ -338,6 +349,7 @@ class Session {
   startMemory = "";
   /** Whether the demo killed the daemon, which from then on fails every call. */
   killed = false;
+  #windows: WindowInfo[] = [];
 
   /** The session lives in `base`/argos, where the command line looks for it when `base` is $XDG_RUNTIME_DIR. */
   constructor(readonly argos: string, readonly name: string, readonly base: string) {}
@@ -380,6 +392,12 @@ class Session {
     const { result, error } = await this.cli(...args);
     check(!error, `argos ${args.join(" ")} on ${this.name}: ${error?.code} ${error?.message}`);
     return result;
+  }
+
+  /** The session's windows; once it is killed, those it had. */
+  async windows(): Promise<WindowInfo[]> {
+    if (!this.killed) this.#windows = await this.rpc.call("windows");
+    return this.#windows;
   }
 
   waitWindow(title: string): Promise<WindowInfo> {
@@ -425,68 +443,31 @@ class Observer {
 
 // --- choreography --------------------------------------------------------------------------------
 
-interface Job {
-  /** Number of the agent that does it, from 1. */
-  agent: number;
-  /** Earliest start on the choreography's clock. */
-  at: number;
-  ms: number;
-  kind: StrokeKind;
-  path: Point[];
-  label?: string;
-}
-
-const box = (agent: number, at: number, ms: number, label: string, from: Point, to: Point): Job =>
-  ({ agent, at, ms, kind: "box", path: [from, to], label });
-const arrow = (agent: number, at: number, from: Point, to: Point): Job =>
-  ({ agent, at, ms: 550, kind: "arrow", path: [from, to] });
-/** A hand-drawn wave of `turns` periods along the horizontal line from `x0` to `x1`. */
-const wave = (agent: number, at: number, ms: number, x0: number, x1: number, y: number, height: number, turns: number): Job => {
-  const path = Array.from({ length: 61 }, (_, i): Point => [
-    x0 + ((x1 - x0) * i) / 60,
-    y + height * Math.sin((i / 60) * turns * 2 * Math.PI),
-  ]);
-  return { agent, at, ms, kind: "pen", path };
-};
+/** Those who are left after act 4. */
+const SURVIVORS = [3, 4, 5, 6, 7, 8];
+/** Agent-3's strokes from here on belong to the time after its takeover. */
+const RESUMED_MS = ACT.takeover + 1_000;
 
 /**
- * The diagram wayland -> bwl -> argos -> vein. Agent-1 begins it alone, and each later agent adds its part as
- * soon as it is up. Agent-3 is gated, so the arrow from argos to vein is missing until the operator lets it through.
+ * Agent-1 signs the board in peace. Then everybody who opens goes for a rival, and Agent-3 for the drop, until the
+ * operator stops it; it comes back on Blood's side. After the kill the survivors, who are in the middle of a cut,
+ * celebrate in crimson and write the logo anew. They fight on around it while the camera tours the canvas.
  */
-const DIAGRAM: Job[] = [
-  box(1, 2_800, 900, "wayland", [90, 70], [350, 170]),
-  arrow(1, 5_000, [220, 180], [220, 260]),
-  box(1, 6_300, 1_100, "bwl", [90, 270], [350, 410]),
-  wave(1, 9_000, 1_300, 130, 310, 150, 5, 4),
-  wave(1, 13_000, 1_300, 130, 310, 386, 5, 4),
-  box(2, 12_000, 1_000, "argos", [510, 270], [770, 410]),
-  arrow(2, 14_500, [360, 340], [500, 340]),
-  wave(2, 17_000, 1_300, 550, 730, 386, 5, 4),
-  box(4, 14_500, 1_000, "vein", [930, 270], [1190, 410]),
-  wave(4, 19_000, 1_300, 970, 1150, 386, 5, 4),
-  box(5, 16_500, 900, "agents", [510, 70], [770, 170]),
-  arrow(5, 19_000, [640, 180], [640, 260]),
-  wave(5, 21_000, 1_300, 550, 730, 150, 5, 4),
-  box(6, 17_500, 900, "chrome", [380, 520], [590, 620]),
-  arrow(6, 20_000, [500, 510], [590, 420]),
-  wave(6, 22_000, 1_300, 420, 550, 602, 4, 3),
-  box(7, 19_500, 900, "foot", [690, 520], [900, 620]),
-  arrow(7, 21_500, [780, 510], [690, 420]),
-  wave(7, 23_000, 1_300, 730, 860, 602, 4, 3),
-  box(8, 20_500, 900, "human", [930, 70], [1190, 170]),
-  arrow(8, 22_500, [925, 178], [775, 262]),
-  wave(8, 24_000, 1_300, 970, 1150, 150, 5, 4),
-  arrow(3, ACT.takeover, [780, 340], [920, 340]),
-];
-
-/**
- * The survivors' waves. They are in the middle of the first when the bomb falls, braid it with the second, and
- * draw the third in full view.
- */
-const FINALE = [
-  { at: ACT.bomb - 300, ms: 2_600, y: 674, height: 14 },
-  { at: ACT.bomb + 3_200, ms: 2_600, y: 674, height: -14 },
-  { at: ACT.maximize + 800, ms: 2_600, y: 32, height: 14 },
+const BATTLE: Job[] = [
+  ...signature(1, 400, 1),
+  ...duel(1, 2, ACT.scale + 1_900, ACT.bomb + 1_000, RESUMED_MS),
+  ...duel(3, 4, ACT.scale + 3_800, ACT.takeover - 200, RESUMED_MS),
+  ...duel(5, 6, ACT.scale + 6_000, ACT.crash, RESUMED_MS),
+  ...duel(7, 8, ACT.scale + 8_200, ACT.crash, RESUMED_MS),
+  raid(3, ACT.takeover + 100, 650),
+  ...storm([4], ACT.takeover, ACT.crash, false),
+  ...amends(3, RESUMED_MS, 1_700),
+  ...storm(SURVIVORS, ACT.bomb - 200, ACT.bomb + 2_400, true),
+  ...victory(SURVIVORS, ACT.bomb + 2_800, 2_200),
+  ...storm(SURVIVORS, ACT.bomb + 5_900, ACT.maximize - 100, true),
+  ...duel(3, 4, ACT.maximize + 300, ACT.end - 400, 0),
+  ...duel(5, 6, ACT.maximize + 700, ACT.end - 400, 0),
+  ...duel(7, 8, ACT.maximize + 1_100, ACT.end - 400, 0),
 ];
 
 const mix = (a: Point, b: Point, t: number): Point => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
@@ -494,12 +475,6 @@ const ease = (t: number) => {
   const u = Math.min(Math.max(t, 0), 1);
   return u * u * (3 - 2 * u);
 };
-const along = (path: Point[], t: number): Point => {
-  const at = t * (path.length - 1);
-  const i = Math.min(Math.floor(at), path.length - 2);
-  return mix(path[i], path[i + 1], at - i);
-};
-
 /** Time since the choreography began. It stands still while the film waits for something slow. */
 class Clock {
   #start = performance.now();
@@ -611,11 +586,27 @@ class Agent {
     }, 30);
   }
 
+  /** Draws through every point of `path` in `ms`, several at a time, because a frame is too short for one by one. */
+  async trace(clock: Clock, ms: number, path: Point[]): Promise<void> {
+    const start = clock.now();
+    for (let next = start, drawn = 0; ; ) {
+      const t = Math.min((clock.now() - start) / ms, 1);
+      const reached = Math.floor(ease(t) * (path.length - 1));
+      await Promise.all(path.slice(drawn + 1, reached + 1).map((point) => this.pointer("move", point)));
+      if (t === 1) return;
+      drawn = reached;
+      next = Math.max(next + 1000 / 60, clock.now());
+      await clock.at(next);
+    }
+  }
+
   async draw(clock: Clock, job: Job): Promise<void> {
+    await this.key(job.blood ? "r" : "o"); // the ink
     await this.key(job.kind[0]); // p, b or a picks the tool
     await this.pointer("move", job.path[0]);
     await this.pointer("down", job.path[0]);
-    await this.follow(clock, job.ms, (t) => along(job.path, ease(t)));
+    if (job.kind === "pen") await this.trace(clock, job.ms, job.path);
+    else await this.follow(clock, job.ms, (t) => mix(job.path[0], job.path[1], ease(t)));
     await this.pointer("up", job.path.at(-1)!);
     if (job.label === undefined) return;
     for (const letter of job.label) {
@@ -625,30 +616,27 @@ class Agent {
     await this.key("Return");
   }
 
-  /** Does the jobs, then drifts until the end. An agent whose session the demo killed just stops. */
-  async perform(clock: Clock, jobs: Job[]): Promise<void> {
+  /** Does the jobs, then drifts until `until`. An agent whose session the demo killed just stops. */
+  async perform(clock: Clock, jobs: Job[], until: number): Promise<void> {
     try {
       for (const job of jobs) {
-        if (clock.now() > ACT.end - job.ms) break;
+        if (clock.now() > until - job.ms) break;
+        if (job.duel && clock.now() > job.at + DUEL_PATIENCE_MS) continue;
         await this.drift(clock, job.at, job.path[0]);
         await this.draw(clock, job);
       }
-      if (clock.now() < ACT.end) await this.drift(clock, ACT.end);
+      if (clock.now() < until) await this.drift(clock, until);
     } catch (error) {
       if (!this.session.killed) throw error;
     }
   }
 }
 
-/** Gives every agent its jobs. With fewer than eight agents, those present share the diagram. */
-function assignJobs(agents: Agent[], doomed: Session): Map<Agent, Job[]> {
+/** Gives every agent its jobs. With fewer than eight agents, those present share the fight. */
+function assignJobs(agents: Agent[]): Map<Agent, Job[]> {
   const free = agents.filter((agent) => agent.name !== GATED);
-  const survivors = agents.filter((agent) => agent.session !== doomed);
-  const width = (BOARD.w - 180) / survivors.length;
-  const finale = FINALE.flatMap(({ at, ms, y, height }) => survivors.map((agent, i) =>
-    wave(agent.number, at + i * 100, ms, 90 + i * width, 90 + (i + 1) * width, y, height, 2)));
   const jobs = new Map<Agent, Job[]>(agents.map((agent) => [agent, []]));
-  for (const job of [...DIAGRAM, ...finale].sort((a, b) => a.at - b.at)) {
+  for (const job of [...BATTLE].sort((a, b) => a.at - b.at)) {
     const agent = agents[job.agent - 1] ?? free[(job.agent - 1) % free.length];
     jobs.get(agent)!.push(job);
   }
@@ -667,7 +655,7 @@ interface Stage {
 function planStages(sessions: Session[], agents: Agent[]): Stage[] {
   const middle = Math.floor(sessions.length / 2);
   return sessions.map((session, i) => ({
-    at: i === 0 ? ACT.scale + 900 : ACT.scale + 2_600 + (5_200 * (i - 1)) / Math.max(sessions.length - 2, 1),
+    at: i === 0 ? ACT.scale + 700 : ACT.scale + 1_900 + (4_600 * (i - 1)) / Math.max(sessions.length - 2, 1),
     session,
     agents: agents.slice(1).filter((agent) => agent.session === session),
     terminal: i === middle - 1 || i === middle,
@@ -685,7 +673,7 @@ async function showFocus(control: Control): Promise<void> {
 /** Act 1, on the left: what runs, who draws, and that niri's focus stays here. */
 async function introduce(clock: Clock, control: Control, agent: Agent, url: string): Promise<void> {
   const { session } = agent;
-  control.say(paint(YELLOW, "argos: isolated desktops for AI agents", true));
+  control.say(`${paint(BLOOD, "BLOOD ARENA", true)}  isolated desktops for AI agents`);
   await clock.at(500);
   control.act(`# 1. Start a headless Wayland desktop (${session.startMemory} MB RSS)`);
   await clock.at(1_200);
@@ -698,7 +686,7 @@ async function introduce(clock: Clock, control: Control, agent: Agent, url: stri
   await clock.at(4_300);
   control.say(`  ${paint(BLUE, `window ${agent.win.win_id}`)}: a full Chrome, running headless`);
   await clock.at(5_800);
-  control.say(`  ${paint(agent.color, agent.name)} draws with argos pointer + key input`);
+  control.say(`  ${paint(agent.color, agent.name)} draws in peace, by argos input`);
   await clock.at(7_600);
   control.say();
   await showFocus(control);
@@ -710,7 +698,7 @@ async function scaleOut(
 ): Promise<void> {
   await clock.at(ACT.scale);
   const agents = stages.flatMap((stage) => stage.agents);
-  control.act(`# 2. Scale live: ${stages.length} compositors, ${agents.length + 1} isolated Chromes`);
+  control.act(`# 2. Turf war: ${stages.length} compositors, ${agents.length + 1} Chromes`);
   await Promise.all(stages.map(async ({ at, session, agents, terminal }) => {
     await clock.at(at);
     // One after another, so that each window gets the same place in every run.
@@ -720,7 +708,7 @@ async function scaleOut(
       await openChrome(agent, url);
       await agent.calibrate(observer);
       const seconds = ((performance.now() - began) / 1000).toFixed(1);
-      control.say(`  ${paint(agent.color, agent.name)} joined from ${session.name} after ${seconds} s`);
+      control.say(`  ${paint(agent.color, agent.name)} invades from ${session.name} after ${seconds} s`);
       join(agent);
     }
     if (terminal) {
@@ -728,40 +716,47 @@ async function scaleOut(
       await openTerminal(session, url);
     }
   }));
-  const windows = await Promise.all(stages.map(({ session }) => session.run("windows")));
+  const windows = await Promise.all(stages.map(({ session }) => session.windows()));
   control.say(`  ${paint(GREEN, String(windows.flat().length), true)} windows in ${stages.length} sessions, on one canvas`);
   await showFocus(control);
 }
 
-/** Act 3: the agent hands its window over, and the operator passes the gate and gives it back. */
-async function takeover(clock: Clock, control: Control, observer: Observer, agent: Agent): Promise<void> {
+/** Act 3: once the agent's raid has ended, it hands its window over, and the operator passes the gate and gives it back. */
+async function takeover(clock: Clock, control: Control, observer: Observer, url: string, agent: Agent, raided?: Promise<void>): Promise<void> {
   const { session, win } = agent;
   const win_id = win.win_id;
   const id = String(win_id);
   const isLocked = async () => {
-    const windows: WindowInfo[] = await session.rpc.call("windows");
-    return windows.find((w) => w.win_id === win_id)!.human_control;
+    return (await session.windows()).find((w) => w.win_id === win_id)!.human_control;
   };
 
   await clock.at(ACT.takeover);
   const viewer = await Rpc.open(session.socket("admin"));
   await viewer.call("viewer_attach");
-  await clock.at(ACT.takeover + 300);
-  control.act(`# 3. ${agent.name} hits a gate -> hand off to human`);
+  await clock.at(ACT.takeover + 200);
+  control.act(`# 3. ${agent.name} goes rogue -> human referee`);
+  control.command("argos attach --all --follow-handoff", "right");
   await clock.at(ACT.takeover + 1_000);
-  const reason = "approval needed";
+  await raided;
+  await fetch(new URL("/gate-request", url), { method: "POST", body: JSON.stringify({ user: agent.name }) });
+  await session.waitWindow(`| ${agent.name} | GATE`);
+  const reason = "rogue strike";
   control.command(`argos --session ${session.name} handoff ${id} \\`);
   control.say(`    --reason "${reason}"`);
   const handoff = session.run("handoff", id, "--reason", reason, "--timeout-ms", "60000");
   handoff.catch(() => {}); // reported where it is awaited
   await poll(5_000, "the handoff's lock", isLocked);
-  control.say(`  ${paint(ORANGE, "window locked, waiting for the operator")}`);
+  control.say(`  ${paint(ORANGE, "window locked, waiting for the referee")}`);
 
-  await clock.at(ACT.takeover + 2_600);
-  control.command(`argos --session ${session.name} type ${id} "bypass"`);
-  const { error } = await session.cli("type", id, "bypass");
-  check(error?.code === HUMAN_CONTROL_LOCKED, `agent input during the handoff gave ${JSON.stringify(error ?? "a result")}`);
-  control.say(`  ${paint(RED, `ERROR ${error.code}: HumanControlLocked`, true)}`);
+  // The rogue strikes on, and every blow bounces off the lock.
+  for (const [at, target] of [[2_500, [280, 400]], [3_100, [330, 330]]] as [number, Point][]) {
+    await clock.at(ACT.takeover + at);
+    const [x, y] = agent.pixel(target).map((v) => String(Math.round(v)));
+    control.command(`argos --session ${session.name} click ${id} ${x} ${y}`);
+    const { error } = await session.cli("click", id, x, y);
+    check(error?.code === HUMAN_CONTROL_LOCKED, `agent input during the handoff gave ${JSON.stringify(error ?? "a result")}`);
+    control.say(`  ${paint(RED, `ERROR ${error.code}: HumanControlLocked`, true)}`);
+  }
   const refused = clock.now();
 
   const pointer = (kind: "move" | "button", at: Point, pressed = false) => {
@@ -802,7 +797,7 @@ async function takeover(clock: Clock, control: Control, observer: Observer, agen
   await click([GATE.confirm.x, GATE.confirm.y]);
   await observer.until("the gate", ({ peers }) => peers.get(agent.name)?.gate === "verified");
   await session.waitWindow(`| ${agent.name} | LIVE`);
-  control.say(`  ${paint(ORANGE, "operator approved")}`);
+  control.say(`  ${paint(ORANGE, "referee approved")}`);
 
   control.command(`argos --session ${session.name} resume ${id}`);
   await session.run("resume", id);
@@ -810,40 +805,96 @@ async function takeover(clock: Clock, control: Control, observer: Observer, agen
   check(!(await isLocked()), `${agent.name} is still locked after resume`);
   await viewer.call("viewer_detach");
   viewer.close();
-  control.say(`  ${paint(GREEN, "resumed!", true)}`);
+  control.say(`  ${paint(GREEN, "resumed!", true)} ${agent.name} now fights for Blood`);
   log(`the operator gave ${agent.name} back at ${Math.round(clock.now())} ms`);
 }
 
 /** Act 4: one daemon dies the hard way. Its children go to `orphans`, because nobody else would end them. */
 async function dropBomb(clock: Clock, control: Control, sessions: Session[], orphans: Set<string>): Promise<void> {
   await clock.at(ACT.crash);
-  control.act("# 4. Kill one compositor mid-flight (SIGKILL)");
+  control.act("# 4. Eliminate team 1 mid-flight (SIGKILL)");
   const [doomed, ...survivors] = sessions;
   const { pid } = doomed.daemon!;
   await clock.at(ACT.bomb);
   control.command(`kill -9 ${pid}`, doomed.name);
   for (const process of descendants(pid)) orphans.add(identity(process));
+  await doomed.windows(); // the viewer goes on showing them
   doomed.killed = true;
   process.kill(pid, "SIGKILL");
   await within(2_000, `the end of ${doomed.name}`, doomed.daemon!.exited);
-  control.say(`  ${paint(RED, `${doomed.name}: dead`, true)}`);
+  control.say(`  ${paint(RED, `${doomed.name}: eliminated`, true)}`);
   await clock.at(ACT.bomb + 1_200);
-  const windows = await Promise.all(survivors.map((session) => session.run("windows")));
+  const windows = await Promise.all(survivors.map((session) => session.windows()));
   const names = survivors.length === 1 ? survivors[0].name : `${survivors[0].name}..${sessions.length}`;
   control.say(`  ${paint(GREEN, `${names}: alive`, true)} (${windows.flat().length} windows)`);
 }
 
-/** Act 5: the canvas takes the whole screen for a while. */
-async function maximize(clock: Clock, control: Control, viewer: number): Promise<void> {
+interface CameraKeyframe {
+  at_ms: number;
+  center_x: number;
+  center_y: number;
+  zoom: number;
+  ease: "Linear" | "CubicInOut" | "QuintOut";
+}
+
+/** What `--camera-track` reads: CameraTrack in camera.blood. */
+interface CameraTrack {
+  keyframes: CameraKeyframe[];
+}
+
+/**
+ * The flight of act 5 for a viewer of `viewport` pixels: from the whole canvas into the window of `star` at one to one,
+ * across to the statistics beside it, and out again. `rows` holds every session's windows, which the viewer stacks.
+ */
+function planTour(rows: WindowInfo[][], star: { row: number; win_id: number }, [width, height]: [number, number]): CameraTrack {
+  let top = 0;
+  const tiles = rows.flatMap((windows, row) => {
+    const y = top;
+    if (windows.length > 0) top += Math.max(...windows.map((w) => w.canvas_y + w.height)) + ROW_GAP;
+    return windows.map((w) => ({ row, win_id: w.win_id, title: w.title, x: w.canvas_x, y: y + w.canvas_y, w: w.width, h: w.height }));
+  });
+  const [x0, y0] = [Math.min(...tiles.map((t) => t.x)), Math.min(...tiles.map((t) => t.y))];
+  const [x1, y1] = [Math.max(...tiles.map((t) => t.x + t.w)), Math.max(...tiles.map((t) => t.y + t.h))];
+  const MARGIN = 32; // what the viewer's overview leaves around the canvas
+  const overview = {
+    center_x: (x0 + x1) / 2,
+    center_y: (y0 + y1) / 2,
+    zoom: Math.min((width - 2 * MARGIN) / (x1 - x0), (height - 2 * MARGIN) / (y1 - y0), 1),
+  };
+  const oneToOne = (tile: (typeof tiles)[number]) => ({ center_x: tile.x + tile.w / 2, center_y: tile.y + tile.h / 2, zoom: 1 });
+  const closeUp = tiles.find((t) => t.row === star.row && t.win_id === star.win_id);
+  check(closeUp, "the window for the close-up is gone");
+  const terminals = tiles.filter((t) => t.title === STATISTICS_TITLE);
+  const terminal = terminals.find((t) => t.row === star.row) ?? terminals[0];
+  check(terminal, "no statistics terminal is on the canvas");
+  return {
+    keyframes: [
+      { at_ms: 0, ...overview, ease: "CubicInOut" },
+      { at_ms: TOUR.closeUp, ...oneToOne(closeUp), ease: "CubicInOut" },
+      { at_ms: TOUR.pan, ...oneToOne(terminal), ease: "CubicInOut" },
+      { at_ms: TOUR.out, ...overview, ease: "CubicInOut" },
+      { at_ms: TOUR.end, ...overview, ease: "Linear" },
+    ],
+  };
+}
+
+/** Act 5: the canvas takes the whole screen, and its camera flies the track that appears at `trackPath`. */
+async function flyTour(clock: Clock, control: Control, sessions: Session[], star: Agent, viewer: number, trackPath: string): Promise<void> {
   await clock.at(ACT.maximize - 1_300);
-  control.act("# 5. The whole canvas, live inside niri");
+  control.act("# 5. Fly over the live canvas inside niri");
   control.command("niri msg action maximize-column");
   await clock.at(ACT.maximize);
   await focusWindow(viewer);
   await niriAction("maximize-column");
-  await clock.at(ACT.restore);
+  await clock.at(ACT.tour); // niri's animation has ended
   checkRunning();
-  await niriAction("maximize-column");
+  const [rows, windows] = await Promise.all([Promise.all(sessions.map((session) => session.windows())), niriWindows()]);
+  const viewport = windows.find((w) => w.id === viewer)!.layout.window_size;
+  const track = planTour(rows, { row: sessions.indexOf(star.session), win_id: star.win.win_id }, viewport);
+  // Renamed into place, so that the viewer never reads half a track.
+  writeFileSync(`${trackPath}.new`, JSON.stringify(track, null, 2));
+  renameSync(`${trackPath}.new`, trackPath);
+  log(`the camera flies over ${viewport.join("x")} pixels from ${Math.round(clock.now())} ms on`);
 }
 
 // --- processes -----------------------------------------------------------------------------------
@@ -917,22 +968,20 @@ const FOOT_STYLE = ["--config=/dev/null", "--override=locked-title=yes", "--over
 /** Opens the agent's Chrome, with its tabs and address bar, and waits until the page is ready. */
 async function openChrome(agent: Agent, url: string): Promise<void> {
   checkRunning();
-  const gated = agent.name === GATED;
   const page = new URL("/", url);
-  page.search = new URLSearchParams({ user: agent.name, color: agent.color, gate: gated ? "1" : "0" }).toString();
+  page.search = new URLSearchParams({ user: agent.name, color: agent.color }).toString();
   await agent.session.run("spawn", "google-chrome-stable", page.toString(), "--window-size=900,560",
     "--disable-extensions", "--disable-background-networking", "--disable-component-update", "--disable-sync");
   // The page names its state in the title once a frame shows it.
-  agent.win = await agent.session.waitWindow(`| ${agent.name} | ${gated ? "GATE" : "LIVE"}`);
+  agent.win = await agent.session.waitWindow(`| ${agent.name} | LIVE`);
 }
 
 /** Opens a terminal with the whiteboard's live statistics. */
 async function openTerminal(session: Session, url: string): Promise<void> {
   checkRunning();
-  const title = "whiteboard statistics";
-  await session.run("spawn", "foot", ...FOOT_STYLE, `--title=${title}`, "--font=monospace:size=20",
+  await session.run("spawn", "foot", ...FOOT_STYLE, `--title=${STATISTICS_TITLE}`, "--font=monospace:size=20",
     "--override=pad=24x24", process.execPath, BOARD_SCRIPT, "watch", url);
-  await session.waitWindow(title);
+  await session.waitWindow(STATISTICS_TITLE);
 }
 
 /** Ends the recording so that wf-recorder completes the file. */
@@ -1024,8 +1073,10 @@ async function main(options: Options, argos: string): Promise<void> {
       "tail", "-n", "+1", "-f", control.path], { stdout: "ignore", stderr: "inherit" });
     const left = await newWindow(known, target.id, "the control terminal", (w) => w.title === CONTROL_TITLE);
     checkRunning();
+    const trackPath = join(base, "tour.json");
     viewer = Bun.spawn([argos, "attach", "--all", "--runtime-dir", join(base, "argos"),
-      "--sessions", sessions.map((session) => session.name).join(","), "--fps", "60", "--width", "1600", "--height", "1000"],
+      "--sessions", sessions.map((session) => session.name).join(","), "--fps", "60", "--width", "1600", "--height", "1000",
+      "--follow-handoff", "--camera-track", trackPath],
       { stdout: "ignore", stderr: "inherit" });
     const right = await newWindow(known, target.id, "the argos viewer", (w) => w.app_id === VIEWER_APP_ID);
     await focusWindow(left.id);
@@ -1067,20 +1118,23 @@ async function main(options: Options, argos: string): Promise<void> {
     clock = new Clock();
     const lead = performance.now() - filming;
     log("recording");
-    const jobs = assignJobs(agents, sessions[0]);
+    const jobs = assignJobs(agents);
+    const gated = agents.find((agent) => agent.name === GATED)!;
     const performers: Promise<void>[] = [];
-    const begin = (agent: Agent) => {
-      const performer = agent.perform(clock, jobs.get(agent)!);
+    const begin = (agent: Agent, own = jobs.get(agent)!, until = ACT.end) => {
+      const performer = agent.perform(clock, own, until);
       performer.catch(broken.reject); // at once, though it is awaited only at the end
       performers.push(performer);
+      return performer;
     };
     begin(first);
     let complete = false;
+    let raided: Promise<void> | undefined;
     const crew = scaleOut(clock, control, observer, planStages(sessions, agents), url, (agent) => {
-      // The operator's cursor waits in the corner until the takeover.
-      if (agent.name === GATED) void agent.pointer("move", [BOARD.w - 14, BOARD.h - 8]).catch(broken.reject);
+      if (agent === gated) raided = begin(agent, jobs.get(agent)!.filter((job) => job.at < RESUMED_MS), RESUMED_MS);
       else begin(agent);
     }).then(() => { complete = true; });
+    const star = agents.find((agent) => agent.number > 3 && agent.session !== sessions[0]) ?? agents.at(-1)!;
     await Promise.all([
       introduce(clock, control, first, url),
       crew,
@@ -1090,12 +1144,11 @@ async function main(options: Options, argos: string): Promise<void> {
         await clock.hold(crew);
       }),
       crew.then(async () => {
-        const gated = agents.find((agent) => agent.name === GATED)!;
-        await takeover(clock, control, observer, gated);
-        begin(gated);
+        await takeover(clock, control, observer, url, gated, raided);
+        begin(gated, jobs.get(gated)!.filter((job) => job.at >= RESUMED_MS));
       }),
       dropBomb(clock, control, sessions, orphans),
-      maximize(clock, control, right.id),
+      flyTour(clock, control, sessions, star, right.id, trackPath),
     ]);
     await Promise.all(performers);
     await clock.at(ACT.end);
@@ -1103,7 +1156,7 @@ async function main(options: Options, argos: string): Promise<void> {
 
     const planned = [...jobs.values()].flat().length;
     const drawn = [...observer.board.strokes.values()].filter((stroke) => stroke.done).length;
-    log(`recorded; ${drawn} of ${planned} strokes finished`);
+    log(`recorded; ${drawn} of ${planned} strokes finished, ${observer.board.splashes} clashes`);
     return { lead, clock, drawn, planned };
   };
 
@@ -1168,7 +1221,7 @@ function rehearse(options: Options): void {
   const sessions = Array.from({ length: options.sessions }, (_, i) => new Session("argos", `demo-${i + 1}`, "/nowhere"));
   const agents = Array.from({ length: options.sessions * options.chromesPerSession }, (_, i) =>
     new Agent(i + 1, sessions[Math.floor(i / options.chromesPerSession)]));
-  const jobs = assignJobs(agents, sessions[0]);
+  const jobs = assignJobs(agents);
   // When each agent can start to draw, if every window takes WINDOW_MS to open.
   const WINDOW_MS = 1_300;
   const joins = new Map<Agent, number>([[agents[0], 0]]);
@@ -1177,31 +1230,50 @@ function rehearse(options: Options): void {
     stage.agents.forEach((agent, i) => joins.set(agent, stage.at + (i + 1) * WINDOW_MS));
     crewed = Math.max(crewed, stage.at + (stage.agents.length + Number(stage.terminal)) * WINDOW_MS);
   }
-  joins.set(agents.find((agent) => agent.name === GATED)!, ACT.takeover + 8_500);
+  const RESUMED = ACT.takeover + 8_500; // when the operator gives the rogue back
   if (crewed > HOLD_MS) log(`with ${agents.length} Chromes, the film waits for windows before act 3`);
+  let dropped = 0;
   for (const [agent, own] of jobs) {
     let free = joins.get(agent)!;
     for (const job of own) {
       check(job.path.every(([x, y]) => x >= 0 && x <= BOARD.w && y >= 0 && y <= BOARD.h), `${agent.name} draws off the board`);
+      if (agent.name === GATED && job.at >= RESUMED_MS) free = Math.max(free, RESUMED);
+      if (job.duel && free > job.at + DUEL_PATIENCE_MS) {
+        dropped += 1;
+        continue;
+      }
       const start = Math.max(job.at, free + 250);
-      const inFinale = FINALE.some(({ at }) => job.at >= at);
-      check(!inFinale || start - job.at < 300 || agents.length < 8, `${agent.name} comes late to the finale`);
       free = start + job.ms + 60 * (job.label?.length ?? 0) + 100;
+      // With fewer agents each has more to do, and the killed ones finish nothing after the bomb.
+      if (agents.length < 8 || (agent.session === sessions[0] && job.at >= ACT.crash)) continue;
+      const due = agent.name === GATED && job.at === RESUMED_MS ? RESUMED : job.at;
+      // The fights of act 2 go on through act 3, for all but the rogue.
+      const ends = [ACT.scale, ...(agent.name === GATED ? [RESUMED_MS] : []), ACT.crash, ACT.maximize, ACT.end];
+      const end = ends.find((moment) => due < moment)!;
+      check(free <= end + 300, `${agent.name}'s stroke of ${job.at} ms ends only at ${Math.round(free)} ms`);
     }
-    const last = agent.session === sessions[0] ? ACT.bomb : ACT.end;
-    check(free <= last || agents.length < 8, `${agent.name} is not done in time`);
   }
+  const window = (win_id: number, title: string, canvas_x: number): WindowInfo =>
+    ({ win_id, title, width: 1312, height: 842, canvas_x, canvas_y: 0, human_control: false });
+  const row = [window(1, "a", 0), window(2, "b", 1336), window(3, STATISTICS_TITLE, 2672)];
+  const track = planTour([row, row, row, row], { row: 1, win_id: 2 }, [2528, 1384]);
+  const [out, closeUp, pan, back, hold] = track.keyframes;
+  check(out.zoom < 0.5 && back.zoom === out.zoom && hold.zoom === out.zoom, "the tour must begin and end with the whole canvas");
+  check(closeUp.zoom === 1 && pan.zoom === 1 && closeUp.center_y === pan.center_y && pan.center_x > closeUp.center_x, "the tour must pan at one to one");
+  check(track.keyframes.every((k, i) => i === 0 || k.at_ms > track.keyframes[i - 1].at_ms), "the tour's moments must rise");
+  check(ACT.tour + hold.at_ms <= ACT.end, "the tour must end within the film");
   check(processes().some(({ pid }) => pid === process.pid), "cannot read the process table");
 
   const missing = TOOLS.filter((tool) => !Bun.which(tool));
   if (!options.argos) missing.unshift("argos (give --argos-bin)");
   if (missing.length > 0) log(`a real run still needs: ${missing.join(", ")}`);
   const starts = [0, ACT.scale, ACT.takeover, ACT.crash, ACT.maximize, ACT.end];
-  const acts = STILLS_MS.map((still, i) => {
-    check(starts[i] < still && still < starts[i + 1], `still ${i + 1} is not in its act`);
-    return [starts[i] / 1000, starts[i + 1] / 1000];
+  STILLS_MS.forEach((still, i) => {
+    const act = STILL_ACTS[i];
+    check(starts[act - 1] < still && still < starts[act], `still ${i + 1} is not in act ${act}`);
   });
-  console.log(JSON.stringify({ dry_run: "ok", ...options, acts, crewed: crewed / 1000, strokes: [...jobs.values()].flat().length, seconds: ACT.end / 1000, missing }));
+  const acts = starts.slice(1).map((to, i) => [starts[i] / 1000, to / 1000]);
+  console.log(JSON.stringify({ dry_run: "ok", ...options, acts, crewed: crewed / 1000, strokes: [...jobs.values()].flat().length, dropped, track, seconds: ACT.end / 1000, missing }));
 }
 
 let options: Options;

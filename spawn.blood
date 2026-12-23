@@ -11,7 +11,7 @@ priv const HOST_ENV_KEYS: [str; 4] = ["DISPLAY", "WAYLAND_SOCKET", "DBUS_SESSION
 /// For a Chromium-like program every isolation switch appears exactly once, right after the
 /// program. A caller's own spelling of one of them is replaced, so it can neither duplicate a
 /// switch nor point the browser at a host profile. Arguments after `--` are kept verbatim.
-pub fn build_isolated_argv(
+priv fn build_isolated_argv(
     argv: [str],
     isolate_browser: bool,
     profile_dir: str,
@@ -188,7 +188,7 @@ pub fn LiveSpawner.reap_exited(mut s: LiveSpawner) needs { std.sys.Process } {
 }
 
 /// Kills every tracked process group and reaps its leader. The spawner stays usable.
-pub fn LiveSpawner.terminate_all(mut s: LiveSpawner) needs { std.sys.Process } {
+priv fn spawner_terminate_all(mut s: LiveSpawner) needs { std.sys.Process } {
     abort_children(std.mem.replace(mut s.children, Vec.new_linear<std.sys.IoChild>()))
 }
 
@@ -203,6 +203,6 @@ priv fn abort_children(move children: Vec<std.sys.IoChild>) needs { std.sys.Proc
 }
 
 /// Number of children not yet reaped by `reap_exited` or `terminate_all`.
-pub fn LiveSpawner.active_count(s: LiveSpawner) -> u64 {
+priv fn spawner_active_count(s: LiveSpawner) -> u64 {
     s.children.len()
 }

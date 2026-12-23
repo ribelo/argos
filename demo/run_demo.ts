@@ -1,6 +1,6 @@
 /**
- * The four-act argos demo: isolated Chromes in several argos sessions draw one diagram together on a
- * local whiteboard, an operator takes one of them over, and argos records the canvas to an MP4.
+ * BLOOD ARENA in 22 seconds: isolated Chromes in several argos sessions fight with strokes over one shared
+ * whiteboard, an operator takes the rogue among them over, and argos records the canvas to an MP4.
  *
  * Everything on the board is drawn by real pointer and key input sent through argos.
  */
@@ -9,7 +9,8 @@ import { connect, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { BOARD, BoardMirror, GATE, followBoard, type Point, type StrokeKind } from "./whiteboard_server.ts";
+import { COLORS, DUEL_PATIENCE_MS, GATED, amends, duel, raid, signature, storm, victory, type Job } from "./arena.ts";
+import { BOARD, BoardMirror, GATE, followBoard, type Point } from "./whiteboard_server.ts";
 
 const USAGE = `usage: bun run_demo.ts [options]
 
@@ -28,10 +29,8 @@ const FRAME = { w: 1920, h: 1080 };
 const DURATION_MS = 22_000;
 /** Vertical distance between two sessions on the recorded canvas; argos uses the same. */
 const ROW_GAP = 64;
-const GATED = "Agent-3";
-const COLORS = ["#a7c080", "#7fbbb3", "#dbbc7f", "#d699b6", "#e67e80", "#83c092", "#d3c6aa", "#a39ddb"];
 /** When in the recording each still is taken: one for each act. */
-const STILLS_MS = [3_900, 9_200, 12_050, 21_500];
+const STILLS_MS = [3_900, 9_200, 12_600, 21_500];
 const HUMAN_CONTROL_LOCKED = -32002;
 
 interface Options {
@@ -224,64 +223,33 @@ class Observer {
 
 // --- choreography --------------------------------------------------------------------------------
 
-interface Job {
-  /** Number of the agent that does it, from 1. */
-  agent: number;
-  /** Earliest start on the recording's clock. */
-  at: number;
-  ms: number;
-  kind: StrokeKind;
-  path: Point[];
-  label?: string;
-}
+const EVERYBODY = [1, 2, 3, 4, 5, 6, 7, 8];
+/** Agent-3's strokes from here on belong to the time after the takeover. */
+const RESUMED_MS = 12_500;
 
-const box = (agent: number, at: number, ms: number, label: string, from: Point, to: Point): Job =>
-  ({ agent, at, ms, kind: "box", path: [from, to], label });
-const arrow = (agent: number, at: number, from: Point, to: Point): Job =>
-  ({ agent, at, ms: 550, kind: "arrow", path: [from, to] });
-/** A hand-drawn wave of `turns` periods along the horizontal line from `x0` to `x1`. */
-const wave = (agent: number, at: number, ms: number, x0: number, x1: number, y: number, height: number, turns: number): Job => {
-  const path = Array.from({ length: 61 }, (_, i): Point => [
-    x0 + ((x1 - x0) * i) / 60,
-    y + height * Math.sin((i / 60) * turns * 2 * Math.PI),
-  ]);
-  return { agent, at, ms, kind: "pen", path };
-};
-
-/** The diagram bwl -> argos -> vein, split over eight agents; Agent-3's part has to wait for the operator. */
-const DIAGRAM: Job[] = [
-  box(1, 300, 700, "wayland", [90, 70], [350, 170]),
-  box(1, 1_900, 800, "bwl", [90, 270], [350, 410]),
-  arrow(1, 3_300, [220, 180], [220, 260]),
-  wave(4, 5_400, 900, 130, 310, 150, 5, 4),
-  box(2, 5_600, 900, "argos", [510, 270], [770, 410]),
-  box(8, 5_800, 800, "agents", [510, 70], [770, 170]),
-  box(7, 6_000, 800, "foot", [690, 520], [900, 620]),
-  box(5, 6_200, 900, "vein", [930, 270], [1190, 410]),
-  box(6, 6_400, 800, "chrome", [380, 520], [590, 620]),
-  wave(1, 6_600, 900, 130, 310, 386, 5, 4),
-  arrow(4, 7_500, [360, 340], [500, 340]),
-  arrow(8, 7_900, [640, 180], [640, 260]),
-  arrow(7, 8_100, [780, 510], [690, 420]),
-  arrow(6, 8_300, [500, 510], [590, 420]),
-  wave(2, 8_000, 900, 550, 730, 386, 5, 4),
-  arrow(3, 0, [780, 340], [920, 340]),
-  wave(3, 0, 700, 970, 1150, 386, 5, 4),
+/**
+ * Agent-1 signs the board in peace, then everybody goes for everybody. Agent-3 raids the drop and has to wait for
+ * the operator, changes sides, and in the end all cut in crimson around a new logo.
+ */
+const BATTLE: Job[] = [
+  ...signature(1, 200, 0.5),
+  ...duel(1, 2, 5_500, 16_200, 12_000),
+  ...duel(3, 4, 5_700, 11_000, 12_000),
+  ...duel(5, 6, 5_900, 16_200, 12_000),
+  ...duel(7, 8, 6_100, 16_200, 12_000),
+  raid(3, 11_100, 500),
+  ...storm([4], 11_600, 16_200, false),
+  ...amends(3, RESUMED_MS, 1_200),
+  ...victory([3, 4, 5, 6, 7, 8], 16_500, 1_500),
+  ...storm([1, 2], 16_500, 18_600, true),
+  ...storm(EVERYBODY, 18_800, 21_300, true),
 ];
-
-const FINALE_MS = 18_000;
 
 const mix = (a: Point, b: Point, t: number): Point => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
 const ease = (t: number) => {
   const u = Math.min(Math.max(t, 0), 1);
   return u * u * (3 - 2 * u);
 };
-const along = (path: Point[], t: number): Point => {
-  const at = t * (path.length - 1);
-  const i = Math.min(Math.floor(at), path.length - 2);
-  return mix(path[i], path[i + 1], at - i);
-};
-
 /** Time since the first recorded frame. */
 class Clock {
   readonly #start = performance.now();
@@ -304,6 +272,8 @@ class Agent {
   win!: WindowInfo;
   map!: WindowMap;
   at: Point = [BOARD.w / 2, BOARD.h / 2];
+  /** How many strokes it finished. */
+  drawn = 0;
 
   constructor(readonly number: number, readonly session: Session) {}
 
@@ -373,12 +343,29 @@ class Agent {
     }, 30);
   }
 
+  /** Draws through every point of `path` in `ms`, several at a time, because a frame is too short for one by one. */
+  async trace(clock: Clock, ms: number, path: Point[]): Promise<void> {
+    const start = clock.now();
+    for (let next = start, drawn = 0; ; ) {
+      const t = Math.min((clock.now() - start) / ms, 1);
+      const reached = Math.floor(ease(t) * (path.length - 1));
+      await Promise.all(path.slice(drawn + 1, reached + 1).map((point) => this.pointer("move", point)));
+      if (t === 1) return;
+      drawn = reached;
+      next = Math.max(next + 1000 / 60, clock.now());
+      await clock.at(next);
+    }
+  }
+
   async draw(clock: Clock, job: Job): Promise<void> {
+    await this.key(job.blood ? "r" : "o"); // the ink
     await this.key(job.kind[0]); // p, b or a picks the tool
     await this.pointer("move", job.path[0]);
     await this.pointer("down", job.path[0]);
-    await this.follow(clock, job.ms, (t) => along(job.path, ease(t)));
+    if (job.kind === "pen") await this.trace(clock, job.ms, job.path);
+    else await this.follow(clock, job.ms, (t) => mix(job.path[0], job.path[1], ease(t)));
     await this.pointer("up", job.path.at(-1)!);
+    this.drawn += 1;
     if (job.label === undefined) return;
     for (const letter of job.label) {
       await this.key(letter);
@@ -403,23 +390,20 @@ class Agent {
     }
   }
 
-  async perform(clock: Clock, jobs: Job[], isRecordingDone: () => boolean): Promise<void> {
+  async perform(clock: Clock, jobs: Job[]): Promise<void> {
     for (const job of jobs) {
+      if (job.duel && clock.now() > job.at + DUEL_PATIENCE_MS) continue;
       await this.drift(clock, job.at, job.path[0]);
       await this.draw(clock, job);
     }
-    await this.driftUntil(clock, isRecordingDone);
   }
 }
 
-/** Gives every agent its jobs. With fewer than eight agents, those present share the diagram. */
+/** Gives every agent its jobs. With fewer than eight agents, those present share the fight. */
 function assignJobs(agents: Agent[]): Map<Agent, Job[]> {
   const free = agents.filter((agent) => agent.name !== GATED);
-  const width = (BOARD.w - 180) / agents.length;
-  const finale = agents.map((agent, i) =>
-    wave(agent.number, FINALE_MS + i * 120, 1_400, 90 + i * width, 90 + (i + 1) * width, 674, 14, 2));
   const jobs = new Map<Agent, Job[]>(agents.map((agent) => [agent, []]));
-  for (const job of [...DIAGRAM, ...finale].sort((a, b) => a.at - b.at)) {
+  for (const job of [...BATTLE].sort((a, b) => a.at - b.at)) {
     const agent = agents[job.agent - 1] ?? free[(job.agent - 1) % free.length];
     jobs.get(agent)!.push(job);
   }
@@ -427,7 +411,7 @@ function assignJobs(agents: Agent[]): Map<Agent, Job[]> {
 }
 
 /** Act 3: the agent hands its window over, and the operator passes the gate and gives it back. */
-async function takeover(clock: Clock, observer: Observer, agent: Agent): Promise<void> {
+async function takeover(clock: Clock, observer: Observer, url: string, agent: Agent): Promise<void> {
   const { session, win } = agent;
   const win_id = win.win_id;
   const isLocked = async () => {
@@ -435,13 +419,17 @@ async function takeover(clock: Clock, observer: Observer, agent: Agent): Promise
     return windows.find((w) => w.win_id === win_id)!.human_control;
   };
 
+  await clock.at(11_750);
+  await fetch(new URL("/gate-request", url), { method: "POST", body: JSON.stringify({ user: agent.name }) });
+  await session.waitWindow(`| ${agent.name} | GATE`);
   await clock.at(12_000);
   const viewer = await Rpc.open(session.socket("admin"));
   await viewer.call("viewer_attach");
-  const handoff = session.run("handoff", String(win_id), "--reason", "approval code needed", "--timeout-ms", "60000");
+  const handoff = session.run("handoff", String(win_id), "--reason", "rogue strike", "--timeout-ms", "60000");
   handoff.catch(() => {}); // reported where it is awaited
   await within(5_000, "the handoff's lock", (async () => { while (!(await isLocked())) await Bun.sleep(5); })());
-  const refused = await session.cli("agent", "type", String(win_id), "agent input");
+  const strike = agent.pixel([280, 400]).map((v) => String(Math.round(v)));
+  const refused = await session.cli("agent", "click", String(win_id), ...strike);
   check(refused.error?.code === HUMAN_CONTROL_LOCKED, `agent input during the handoff gave ${JSON.stringify(refused)}`);
   log(`${agent.name} is under human control; agent input was refused with ${refused.error.code}`);
 
@@ -551,14 +539,14 @@ async function openWindows(session: Session, agents: Agent[], url: string, termi
   // One after another, so that each window gets the same place in every run.
   for (const agent of agents) {
     const page = new URL("/", url);
-    page.search = new URLSearchParams({ user: agent.name, color: agent.color, gate: agent.name === GATED ? "1" : "0" }).toString();
+    page.search = new URLSearchParams({ user: agent.name, color: agent.color }).toString();
     await session.run("spawn", "google-chrome-stable", page.toString(), "--window-size=900,560",
       "--disable-extensions", "--disable-background-networking", "--disable-component-update", "--disable-sync");
     // The page names its state in the title once a frame shows it.
-    agent.win = await session.waitWindow(`| ${agent.name} | ${agent.name === GATED ? "GATE" : "LIVE"}`);
+    agent.win = await session.waitWindow(`| ${agent.name} | LIVE`);
   }
   if (terminal) {
-    const title = "whiteboard statistics";
+    const title = "arena statistics";
     await session.run("spawn", "foot", "--config=/dev/null", `--title=${title}`, "--font=monospace:size=20",
       "--override=locked-title=yes", "--override=pad=24x24", "--override=colors-dark.background=1e2326",
       "--override=colors-dark.foreground=d3c6aa", process.execPath, BOARD_SCRIPT, "watch", url);
@@ -632,8 +620,6 @@ async function main(options: Options): Promise<void> {
       openWindows(session, agents.filter((agent) => agent.session === session), url, withTerminal.has(session))));
     await observer.until("all peers", ({ peers }) => agents.every(({ name }) => peers.has(name)));
     await Promise.all(agents.map((agent) => agent.calibrate(observer)));
-    // The operator's cursor waits in the corner until the takeover.
-    await agents.find((agent) => agent.name === GATED)!.pointer("move", [BOARD.w - 14, BOARD.h - 8]);
     await Promise.all(agents.map((agent) => agent.session.run("wait-idle", String(agent.win.win_id), "--timeout-ms", "15000")));
 
     const storyboardPath = join(runDir, "storyboard.json");
@@ -656,19 +642,22 @@ async function main(options: Options): Promise<void> {
     log("recording");
     const jobs = assignJobs(agents);
     const performers = Promise.all(agents.map(async (agent) => {
-      if (agent.name === GATED) await takeover(clock, observer, agent);
-      await agent.perform(clock, jobs.get(agent)!, () => recordingDone);
+      const own = jobs.get(agent)!;
+      await agent.perform(clock, own.filter((job) => job.at < RESUMED_MS));
+      if (agent.name === GATED) await takeover(clock, observer, url, agent);
+      await agent.perform(clock, own.filter((job) => job.at >= RESUMED_MS));
+      await agent.driftUntil(clock, () => recordingDone);
     }));
-    const drawn = DIAGRAM.length + agents.length;
     await within(120_000, "the end of the recording", recorder.exited);
     await performers;
+    const drawn = agents.reduce((sum, agent) => sum + agent.drawn, 0);
     await observer.until(`${drawn} finished strokes`, ({ strokes }) =>
       strokes.size === drawn && [...strokes.values()].every((stroke) => stroke.done));
     check(observer.board.peers.size === agents.length, "a peer left the board");
-    log(`recorded in ${(clock.now() / 1000).toFixed(1)} s; ${drawn} strokes by ${agents.length} peers`);
+    log(`recorded in ${(clock.now() / 1000).toFixed(1)} s; ${drawn} strokes and ${observer.board.splashes} clashes by ${agents.length} peers`);
 
     const stills = await inspectFilm(options.out);
-    console.log(JSON.stringify({ out: options.out, stills, strokes: drawn, peers: agents.length }));
+    console.log(JSON.stringify({ out: options.out, stills, strokes: drawn, clashes: observer.board.splashes, peers: agents.length }));
   };
 
   try {

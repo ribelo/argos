@@ -30,7 +30,10 @@ priv linear struct ViewerLink {
 
 /// What the viewer shows.
 priv struct ViewerScene {
+    /// Its camera is where the view shall be.
     ctrl: AttachController
+    /// Glides the shown camera to that of `ctrl`.
+    anim: CameraAnimator
     layout: CanvasLayout
     /// The latest frame of each window, in drawing order. `frame.damage_seq` says which one it is.
     tiles: Vec<CanvasTileFrame>
@@ -63,6 +66,7 @@ pub fn run_attach(config: AttachConfig)
     link.call("viewer_attach", "{}")?
     let scene = ViewerScene {
         ctrl: AttachController.new(config.width, config.height, .None, CanvasLayout.new(CanvasConfig {})),
+        anim: CameraAnimator.new(Camera.identity()),
         layout: CanvasLayout.new(CanvasConfig {}),
         tiles: [],
         origins: Map.new(),
@@ -82,6 +86,7 @@ pub fn run_attach(config: AttachConfig)
     let (width, height) = window.size()
     let target: Option<WinId> = config.initial_win_id.map { move raw => WinId { raw } }
     scene.ctrl = AttachController.new(width, height, target, scene.layout)
+    scene.anim = CameraAnimator.new(scene.ctrl.camera)
     if scene.ctrl.mode is .Takeover { win_id } {
         link.call("human_control", std.json.encode(HumanControlParams { win_id: .Some(win_id.raw), active: true }))?
     }
@@ -104,6 +109,7 @@ priv fn show_canvas(
 {
     let interval_ms = 1_000 / std.num.clamp(config.fps, 1, 120).to_u64()
     let next_frame_ms = monotonic_ms()
+    let shown_at_ms = next_frame_ms
     // Whether the host still owes the `FrameDone` of the last frame.
     let host_busy = false
     let events: Vec<bwl.ClientEvent> = []
@@ -133,6 +139,7 @@ priv fn show_canvas(
                 .KeyboardLeave => scene.on_keyboard_leave(mut link)?
                 _ => scene.on_input(event, mut commands)
             }
+            scene.anim.follow(scene.ctrl)
             if link.run_commands(mut commands)? {
                 return
             }
@@ -145,8 +152,11 @@ priv fn show_canvas(
         if !host_busy && now >= next_frame_ms {
             next_frame_ms = now + interval_ms
             scene.refresh(mut link)?
-            if scene.needs_drawing() {
-                let frame = scene.draw(config.theme)
+            scene.anim.follow(scene.ctrl)
+            let shown = scene.anim.advance(now - shown_at_ms)
+            shown_at_ms = now
+            if scene.needs_drawing(shown) {
+                let frame = scene.draw(shown, config.theme)
                 let canvas = bwl.PixelCanvas { width: frame.width, height: frame.height, rgba: frame.rgba }
                 window.present_rgba(canvas) catch { e => fail client_error(e) }
                 host_busy = true
@@ -382,7 +392,14 @@ priv fn ViewerScene.on_input(mut s: ViewerScene, event: bwl.ClientEvent, mut out
         .PointerEnter { sx, sy } | .PointerMotion { sx, sy, .. } => {
             s.ctrl.on_pointer_move(sx.to_f64(), sy.to_f64(), s.layout, mut out)
         }
-        .PointerButton { button, pressed, .. } => s.ctrl.on_pointer_button(button, pressed, s.layout, mut out)
+        .PointerButton { button, pressed, .. } => {
+            let was_panning = s.ctrl.panning
+            s.ctrl.on_pointer_button(button, pressed, s.layout, mut out)
+            if s.ctrl.panning && !was_panning {
+                // The human drags what he sees, which may still glide.
+                s.ctrl.camera = s.anim.current
+            }
+        }
         .PointerScroll { dx, dy, .. } => s.ctrl.on_pointer_scroll(dx.to_f64(), dy.to_f64(), s.layout, mut out)
         .PointerLeave | .KeyboardLeave | .Configured { .. } | .Modifiers { .. } | .FrameDone { .. } => ()
     }
@@ -489,8 +506,11 @@ priv fn ViewerScene.updated_tile(mut s: ViewerScene, mut link: ViewerLink, info:
     }
     if focused && old_origin is .Some((old_left, old_top)) {
         // The layout may push the window aside; the human keeps it where it was on the screen.
-        s.ctrl.camera.x += info.canvas_x - (tile.rect.x - old_left.to_f64())
-        s.ctrl.camera.y += info.canvas_y - (tile.rect.y - old_top.to_f64())
+        let dx = info.canvas_x - (tile.rect.x - old_left.to_f64())
+        let dy = info.canvas_y - (tile.rect.y - old_top.to_f64())
+        s.ctrl.camera.x += dx
+        s.ctrl.camera.y += dy
+        s.anim.shift(dx, dy)
     }
     if tile.rect != rect || tile.human_control != human_control || tile.focused != focused {
         s.dirty = true
@@ -526,16 +546,13 @@ priv fn ViewerScene.fetch_frame(mut s: ViewerScene, mut link: ViewerLink, win_id
     .Some(CapturedFrame { width: result.width, height: result.height, damage_seq: result.damage_seq, rgba })
 }
 
-priv fn ViewerScene.view(s: ViewerScene) -> (Camera, u32, u32) {
-    (s.ctrl.camera, s.ctrl.viewport_w, s.ctrl.viewport_h)
+/// Whether the picture through `shown` differs from the last one drawn, as it does in every step of a glide.
+priv fn ViewerScene.needs_drawing(s: ViewerScene, shown: Camera) -> bool {
+    s.dirty || s.drawn != .Some((shown, s.ctrl.viewport_w, s.ctrl.viewport_h))
 }
 
-priv fn ViewerScene.needs_drawing(s: ViewerScene) -> bool {
-    s.dirty || s.drawn != .Some(s.view())
-}
-
-priv fn ViewerScene.draw(mut s: ViewerScene, theme: CanvasTheme) -> CapturedFrame {
+priv fn ViewerScene.draw(mut s: ViewerScene, shown: Camera, theme: CanvasTheme) -> CapturedFrame {
     s.dirty = false
-    s.drawn = .Some(s.view())
-    render_canvas(s.ctrl.viewport_w, s.ctrl.viewport_h, s.ctrl.camera, s.tiles, theme)
+    s.drawn = .Some((shown, s.ctrl.viewport_w, s.ctrl.viewport_h))
+    render_canvas(s.ctrl.viewport_w, s.ctrl.viewport_h, shown, s.tiles, theme)
 }

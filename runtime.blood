@@ -123,6 +123,8 @@ pub enum CliCommand {
         width: u32
         height: u32
         display: Option<str>
+        follow_handoff: bool
+        camera_track_path: Option<str>
     }
     RecordCanvas {
         runtime_dir: Option<str>

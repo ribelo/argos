@@ -5,8 +5,8 @@ Lock {
       url: "file:///home/ribelo/projects/ribelo/bwl"
       version: "0.1.0"
       ref: "refs/heads/main"
-      commit: "c16a8268fc69a684facea88a9df708511e2a88a9"
-      hash: "blake3:9b07941a7e9d291ac422fc08d0cf93f7dc842ff7e4e3ca2f1e3740c66f90ef4e"
+      commit: "665d6ec63999d1033a25e4c3fa6587baf997bd2a"
+      hash: "blake3:60333eed1e6b919dd366aa21df03fddfca06a57e2ee9ba4bc8d2b7749c77c843"
       deps: ["xml"]
       caps: [.Clock, .Env, .Fs, .Net, .Random, .Stdio]
       allow_ffi: true

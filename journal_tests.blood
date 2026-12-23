@@ -106,8 +106,8 @@ test "every actor and entry variant survives a JSONL round trip" {
     }
     assert r.records[3].actor == .Compositor
     assert r.next_seq == 7
-    assert parse_journal_jsonl(r.to_jsonl())? == r.records
-    assert parse_journal_jsonl("\n  \n${r.to_jsonl()}\r\n\n")? == r.records
+    assert parse_journal_jsonl(journal_to_jsonl(r))? == r.records
+    assert parse_journal_jsonl("\n  \n${journal_to_jsonl(r)}\r\n\n")? == r.records
     assert parse_journal_jsonl("")?.is_empty()
 }
 
@@ -140,7 +140,7 @@ test "journal files write, append and read back" {
             append_journal_file(path, r.records[i])?
         }
         assert read_journal_file(path)? == r.records
-        assert std.sys.Fs.read_text(path)? == r.to_jsonl()
+        assert std.sys.Fs.read_text(path)? == journal_to_jsonl(r)
 
         write_journal_file(path, r.records.view_of()[0..1])?
         assert read_journal_file(path)?.len() == 1
@@ -200,11 +200,11 @@ priv fn record_live_session() -> str
     let r = JournalRecorder.new()
     for (method, params) in SESSION_ACTIONS {
         let record = r.record_action(r.next_seq * 10, .AgentRpc, method, params)
-        let reply = d.handle_json("{\"jsonrpc\":\"2.0\",\"id\":${record.seq},\"method\":\"$method\",\"params\":$params}")
+        let reply = dispatch_json(mut d, "{\"jsonrpc\":\"2.0\",\"id\":${record.seq},\"method\":\"$method\",\"params\":$params}")
         assert jsonrpc.parse_response(reply)?.is_ok()
     }
     let _ = r.record_event(45, "damage", .Some(7), .Some(4), "{}")
-    let reply = d.handle_json(r#"{"jsonrpc":"2.0","id":9,"method":"shot","params":{"win_id":7}}"#)
+    let reply = dispatch_json(mut d, r#"{"jsonrpc":"2.0","id":9,"method":"shot","params":{"win_id":7}}"#)
     let shot: ShotResult = jsonrpc.parse_response(reply)?.decode_result()?
     let _ = r.record_keyframe(50, 7, shot.damage_seq, shot.pixel_hash, shot.format, "/keyframes/a.png")
     write_journal_file("/events.jsonl", r.records)?

@@ -42,7 +42,7 @@ pub enum AttachMode {
 }
 
 /// Outbound control commands emitted by the `attach` viewer state machine toward the `argos` daemon.
-@derive(std.Eq, std.Show)
+@derive(Copy, std.Eq, std.Show)
 pub enum AttachCommand {
     SetHumanControl { win_id: Option<u64>, active: bool }
     ForwardKey { win_id: WinId, key: u32, pressed: bool }
@@ -101,6 +101,10 @@ pub struct MultiSessionAttachConfig {
     pub width: u32 = 1280
     pub height: u32 = 800
     pub row_gap: f64 = 64.0
+    /// Automatically glide 1:1 onto any window entering `handoff` and return to overview on `resume`.
+    pub follow_handoff: bool = false
+    /// Optional path to a JSON [[CameraTrack]] file; when created/updated, glides the live viewer along it.
+    pub camera_track_path: Option<str> = .None
     pub theme: CanvasTheme = CanvasTheme {}
 }
 

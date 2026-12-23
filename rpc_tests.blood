@@ -112,7 +112,7 @@ priv fn call(mut d: ArgosDispatcher, method: str, params: str) -> jsonrpc.Respon
     fails { jsonrpc.Error }
 {
     let request = jsonrpc.encode_request(jsonrpc.Request.with_params_raw(.Int { value: 7 }, method.clone(), params.clone())?)?
-    let response = jsonrpc.parse_response(d.handle_json(request))?
+    let response = jsonrpc.parse_response(dispatch_json(mut d, request))?
     assert response.id == .Int { value: 7 }
     response
 }
@@ -136,7 +136,7 @@ priv fn raw_code(mut d: ArgosDispatcher, request: str) -> i32
     needs { WindowBackend, ProcessSpawner, std.sys.Fs }
     fails { jsonrpc.Error }
 {
-    reply_code(jsonrpc.parse_response(d.handle_json(request))?)
+    reply_code(jsonrpc.parse_response(dispatch_json(mut d, request))?)
 }
 
 test "windows overlays the live takeover lock on backend metadata" {
@@ -367,13 +367,13 @@ test "notifications run unanswered and a batch answers only its requests" {
     provide { RpcCalls.Memory, WindowBackend.Mock, ProcessSpawner.Mock, std.sys.MemFs } {
         let d = test_dispatcher()
         let note = r#"{"jsonrpc":"2.0","method":"type","params":{"win_id":1,"text":"n"}}"#
-        assert d.handle_json(note) == ""
-        assert d.handle_json("[$note,$note]") == ""
+        assert dispatch_json(mut d, note) == ""
+        assert dispatch_json(mut d, "[$note,$note]") == ""
         assert RpcCalls.take().len() == 3
 
         let first = r#"{"jsonrpc":"2.0","id":"a","method":"type","params":{"win_id":2,"text":"b"}}"#
         let last = r#"{"jsonrpc":"2.0","id":2,"method":"nope"}"#
-        let reply = d.handle_json("[$note,$first,$note,$last,$note]")
+        let reply = dispatch_json(mut d, "[$note,$first,$note,$last,$note]")
         let .Batch { responses } = jsonrpc.parse_response_packet(reply)? else {
             assert false
             return

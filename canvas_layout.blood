@@ -184,7 +184,7 @@ priv fn CanvasLayout.resize_at(mut layout: CanvasLayout, index: u64, w: f64, h: 
 }
 
 /// Whether any two tiles overlap with positive area.
-pub fn CanvasLayout.has_overlap(layout: CanvasLayout) -> bool {
+priv fn canvas_has_overlap(layout: CanvasLayout) -> bool {
     for i in 0..layout.nodes.len() {
         for j in i + 1..layout.nodes.len() {
             if layout.nodes[i].rect.overlaps(layout.nodes[j].rect) { return true }
@@ -195,7 +195,7 @@ pub fn CanvasLayout.has_overlap(layout: CanvasLayout) -> bool {
 
 /// Whether every two tiles are at least `config.gap` apart on some axis. A negative or NaN gap
 /// counts as zero.
-pub fn CanvasLayout.respects_gap(layout: CanvasLayout) -> bool {
+priv fn canvas_respects_gap(layout: CanvasLayout) -> bool {
     let gap = layout.config.spacing()
     for i in 0..layout.nodes.len() {
         for j in i + 1..layout.nodes.len() {

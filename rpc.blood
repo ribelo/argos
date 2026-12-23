@@ -134,7 +134,7 @@ pub struct ArgosDispatcher {
 ///
 /// Notifications run but are never answered: a payload holding nothing else returns `""`, and
 /// the transport must then send nothing.
-pub fn ArgosDispatcher.handle_json(mut d: ArgosDispatcher, request_json: str) -> str
+priv fn dispatch_json(mut d: ArgosDispatcher, request_json: str) -> str
     needs { WindowBackend, ProcessSpawner, std.sys.Fs }
 {
     let out = std.bytes.Bytes.new()

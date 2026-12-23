@@ -53,7 +53,7 @@ pub fn main() -> u8
                 })?
             })
         }
-        .AttachAll { runtime_dir, sessions, fps, width, height, display } => provide { bwl.ScmSys } {
+        .AttachAll { runtime_dir, sessions, fps, width, height, display, follow_handoff, camera_track_path } => provide { bwl.ScmSys } {
             finish(try {
                 run_attach_multi(MultiSessionAttachConfig {
                     sessions: discover_session_targets(runtime_root(runtime_dir)?, sessions)?,
@@ -61,16 +61,15 @@ pub fn main() -> u8
                     fps,
                     width,
                     height,
+                    follow_handoff,
+                    camera_track_path: absolute_option(camera_track_path),
                 })?
             })
         }
         .RecordCanvas { runtime_dir, sessions, storyboard_path, out_mp4, fps, width, height, duration_ms } => finish(try {
             run_record_canvas(RecordCanvasConfig {
                 sessions: discover_session_targets(runtime_root(runtime_dir)?, sessions)?,
-                storyboard_path: match storyboard_path {
-                    .Some(path) => .Some(absolute_path(path))
-                    .None => .None
-                },
+                storyboard_path: absolute_option(storyboard_path),
                 out_mp4: absolute_path(out_mp4),
                 fps,
                 width,
@@ -112,6 +111,14 @@ priv fn absolute_path(path: str) -> str needs { std.sys.Env } {
         return path.clone()
     }
     std.path.join(std.sys.Env.var("PWD") ?? "", path)
+}
+
+/// [[absolute_path]] of a path that may not be given.
+priv fn absolute_option(path: Option<str>) -> Option<str> needs { std.sys.Env } {
+    match path {
+        .Some(given) => .Some(absolute_path(given))
+        .None => .None
+    }
 }
 
 /// Where the session directories are, as a daemon in another directory sees it.
