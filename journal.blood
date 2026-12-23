@@ -1,0 +1,75 @@
+/// Deterministic session journal (Record & Replay) and swappable PsychoScript runner contracts.
+///
+/// Covers Invariants 10 and 11 in `AGENTS.md`:
+/// - Every control action (agent JSON-RPC, PsychoScript, or human `attach`) and observable
+///   compositor event is appended as a structured `JournalRecord` (`events.jsonl`).
+/// - `ScriptRunner` is a Blood `service` boundary so an external `psychoscript` adapter runs today
+///   and a pure-Blood QuickJS/PsychoScript runtime swaps in behind one `layer` later.
+namespace argos
+
+/// Who initiated a recorded action or emitted an event.
+@derive(Copy, std.Json, std.Eq, std.Show)
+pub enum ActorKind {
+    AgentRpc
+    PsychoScript
+    HumanAttach
+    Compositor
+}
+
+/// One typed payload inside a session journal record.
+@derive(std.Json, std.Eq, std.Show)
+pub enum JournalEntry {
+    /// Control action entering `argos` (JSON-RPC method + canonical JSON params).
+    Action { method: str, params_json: str }
+    /// Observable compositor state transition (`window_mapped`, `window_unmapped`, `title_changed`, `damage`, `takeover`).
+    Event { kind: str, win_id: Option<u64>, damage_seq: Option<u64>, detail_json: str }
+    /// Content-addressed keyframe reference recorded alongside `shot`.
+    Keyframe { win_id: u64, damage_seq: u64, pixel_hash: str, format: str, path: str }
+}
+
+/// One line in `events.jsonl` (strictly monotonic `seq`, elapsed session time in ms).
+@derive(std.Json, std.Eq, std.Show)
+pub struct JournalRecord {
+    pub seq: u64
+    pub elapsed_ms: u64
+    pub actor: ActorKind
+    pub entry: JournalEntry
+}
+
+/// Outcome of replaying a recorded journal against a live or mock `argos` session.
+@derive(std.Eq, std.Show)
+pub struct ReplayReport {
+    pub actions_replayed: u64
+    pub sync_waits_matched: u64
+    pub keyframes_verified: u64
+    pub keyframe_mismatches: u64
+}
+
+/// Append-only session journal boundary (`events.jsonl` on disk, in-memory in tests).
+pub service SessionJournal {
+    fn append(record: JournalRecord) fails { ArgosError }
+    fn read_all() -> Vec<JournalRecord> fails { ArgosError }
+}
+
+/// Execution limits for one confined PsychoScript run.
+@derive(Copy, std.Json, std.Eq, std.Show)
+pub struct ScriptRunOptions {
+    pub timeout_ms: u64 = 30000
+    pub max_output_bytes: u64 = 1_048_576
+    /// Suspend the VM to bytes when a script requests human takeover (`attach`), allowing exact resume.
+    pub suspend_on_takeover: bool = true
+}
+
+/// Result of running or resuming a confined PsychoScript automation program.
+@derive(std.Json, std.Eq, std.Show)
+pub enum ScriptOutcome {
+    Completed { result_json: str, logs: Vec<str> }
+    Suspended { checkpoint_id: str, reason: str, win_id: Option<u64>, state_base64: str }
+    Failed { kind: str, message: str, logs: Vec<str> }
+}
+
+/// Swappable confined automation VM boundary (exposes only `argos.*` host tools, zero ambient OS access).
+pub service ScriptRunner {
+    fn run(source: str, input_json: str, opts: ScriptRunOptions) -> ScriptOutcome fails { ArgosError }
+    fn resume(state_base64: str, opts: ScriptRunOptions) -> ScriptOutcome fails { ArgosError }
+}
