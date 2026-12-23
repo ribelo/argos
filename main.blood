@@ -18,7 +18,7 @@ priv struct ReadyBanner {
 pub fn main() -> u8
     needs {
         std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Poll,
-        std.sys.Unix, std.sys.Net
+        std.sys.Unix, std.sys.Net, std.sys.Signals
     }
 {
     // A paste target or a reader of our output may close its pipe before we write.
@@ -73,11 +73,11 @@ priv fn absolute_path(path: str) -> str needs { std.sys.Env } {
     std.path.join(std.sys.Env.var("PWD") ?? "", path)
 }
 
-/// Runs the daemon of `session` until `argos stop`. `runtime_dir` holds the session directories.
+/// Runs the daemon of `session` until `argos stop`, SIGTERM or SIGINT. `runtime_dir` holds the session directories.
 priv fn serve_session(session: str, runtime_dir: Option<str>)
     needs {
         std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Poll,
-        std.sys.Unix, std.sys.Net, bwl.ScmSys, bwl.SocketIo
+        std.sys.Unix, std.sys.Net, std.sys.Signals, bwl.ScmSys, bwl.SocketIo
     }
     fails { ArgosError }
 {
@@ -85,6 +85,9 @@ priv fn serve_session(session: str, runtime_dir: Option<str>)
         .Some(root) => SessionPaths.resolve(session, absolute_path(root))?
         .None => default_paths(session)?
     }
+    // Watched from before the first child and socket exist, so that a signal always cleans up both.
+    let signals = std.sys.Signals.open([.Int, .Term]) catch { e => fail io_error("watch signals", e) }
+    defer { std.sys.Signals.close(move signals) ?? () }
     let daemon = ArgosDaemon.start(DaemonConfig { paths: paths.clone() })?
     defer ArgosDaemon.close(move daemon)
     let banner = ReadyBanner {
@@ -95,7 +98,7 @@ priv fn serve_session(session: str, runtime_dir: Option<str>)
         journal_path: paths.journal_path.clone(),
     }
     print_out("${std.json.encode(banner)}\n")?
-    daemon.run_until_shutdown()?
+    daemon.run_until_shutdown(signals)?
 }
 
 /// The session directory clients look in without `--socket`: that of [[resolve_rpc_socket]].
