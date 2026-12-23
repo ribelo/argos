@@ -1,6 +1,7 @@
 /**
- * BLOOD ARENA in 22 seconds: isolated Chromes in several argos sessions fight with strokes over one shared
- * whiteboard, an operator takes the rogue among them over, and argos records the canvas to an MP4.
+ * BLOOD ARENA in 27 seconds: isolated Chromes in several argos sessions write BLOOD on one shared whiteboard, each
+ * in its own color. The camera starts close to the first one and draws back while the others begin, an operator
+ * takes one of them over, and argos records the canvas to an MP4.
  *
  * Everything on the board is drawn by real pointer and key input sent through argos.
  */
@@ -9,7 +10,7 @@ import { connect, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { COLORS, DUEL_PATIENCE_MS, GATED, amends, duel, raid, signature, storm, victory, type Job } from "./arena.ts";
+import { COLORS, DUEL_PATIENCE_MS, GATED, amends, duel, homeOf, lookAt, raid, signature, storm, victory, type Job } from "./arena.ts";
 import { BOARD, BoardMirror, GATE, followBoard, type Point } from "./whiteboard_server.ts";
 
 const USAGE = `usage: bun run_demo.ts [options]
@@ -26,11 +27,11 @@ Needs google-chrome-stable, foot, dbus-run-session, ffmpeg and ffprobe on PATH.
 
 const FPS = 30;
 const FRAME = { w: 1920, h: 1080 };
-const DURATION_MS = 22_000;
+const DURATION_MS = 27_000;
 /** Vertical distance between two sessions on the recorded canvas; argos uses the same. */
 const ROW_GAP = 64;
 /** When in the recording each still is taken: one for each act. */
-const STILLS_MS = [3_900, 9_200, 12_600, 21_500];
+const STILLS_MS = [2_400, 11_900, 15_100, 26_500];
 const HUMAN_CONTROL_LOCKED = -32002;
 
 interface Options {
@@ -224,25 +225,25 @@ class Observer {
 // --- choreography --------------------------------------------------------------------------------
 
 const EVERYBODY = [1, 2, 3, 4, 5, 6, 7, 8];
+/** When Agent-3 hands its window over. */
+const TAKEOVER_MS = 14_000;
 /** Agent-3's strokes from here on belong to the time after the takeover. */
-const RESUMED_MS = 12_500;
+const RESUMED_MS = TAKEOVER_MS + 500;
 
 /**
- * Agent-1 signs the board in peace, then everybody goes for everybody. Agent-3 raids the drop and has to wait for
- * the operator, changes sides, and in the end all cut in crimson around a new logo.
+ * Agent-1 writes alone, then one after another begins, each in its own color and places. Agent-3 starts a logo in
+ * the middle, has to wait for the operator and finishes it, and in the end all write at once.
  */
 const BATTLE: Job[] = [
   ...signature(1, 200, 0.5),
-  ...duel(1, 2, 5_500, 16_200, 12_000),
-  ...duel(3, 4, 5_700, 11_000, 12_000),
-  ...duel(5, 6, 5_900, 16_200, 12_000),
-  ...duel(7, 8, 6_100, 16_200, 12_000),
-  raid(3, 11_100, 500),
-  ...storm([4], 11_600, 16_200, false),
-  ...amends(3, RESUMED_MS, 1_200),
-  ...victory([3, 4, 5, 6, 7, 8], 16_500, 1_500),
-  ...storm([1, 2], 16_500, 18_600, true),
-  ...storm(EVERYBODY, 18_800, 21_300, true),
+  ...duel(1, 2, 5_600, 20_300, TAKEOVER_MS),
+  ...duel(3, 4, 6_800, 13_000, TAKEOVER_MS),
+  ...duel(5, 6, 8_000, 20_300, TAKEOVER_MS),
+  ...duel(7, 8, 9_200, 20_300, TAKEOVER_MS),
+  raid(3, 13_200, 550),
+  ...storm([4], 13_200, 20_300, false),
+  ...amends(3, RESUMED_MS, 2_600),
+  ...victory(EVERYBODY, 20_600, 5_800),
 ];
 
 const mix = (a: Point, b: Point, t: number): Point => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
@@ -250,15 +251,33 @@ const ease = (t: number) => {
   const u = Math.min(Math.max(t, 0), 1);
   return u * u * (3 - 2 * u);
 };
-/** Time since the first recorded frame. */
+/**
+ * The film's own time, in milliseconds. Eight busy Chromes can make the recorder slower than the film, and then the
+ * choreography slows down with it, so that every stroke still meets its place in the film. The recorder's progress
+ * is what it has written, because it sends its encoder raw frames and next to nothing else.
+ */
 class Clock {
-  readonly #start = performance.now();
+  /** When the recorder had written the whole film; from then on real time goes on. */
+  #ended: number | undefined;
+  #last = 0;
+  constructor(readonly recorder: number) {}
+
   now(): number {
-    return performance.now() - this.#start;
+    if (this.#ended === undefined) {
+      try {
+        const written = Number(/^wchar: (\d+)$/m.exec(readFileSync(`/proc/${this.recorder}/io`, "utf8"))![1]);
+        this.#last = Math.min((written / (FRAME.w * FRAME.h * 4) / FPS) * 1000, DURATION_MS);
+      } catch {
+        this.#last = DURATION_MS; // the recorder has ended
+      }
+      if (this.#last === DURATION_MS) this.#ended = performance.now();
+      return this.#last;
+    }
+    return this.#last + performance.now() - this.#ended;
   }
+
   async at(ms: number): Promise<void> {
-    const left = ms - this.now();
-    if (left > 0) await Bun.sleep(left);
+    for (let left; (left = ms - this.now()) > 0; ) await Bun.sleep(Math.max(left, 2));
   }
 }
 
@@ -332,7 +351,7 @@ class Agent {
   async drift(clock: Clock, until: number, end?: Point): Promise<void> {
     const from = this.at;
     const start = clock.now();
-    const ms = Math.max(until - start, 250);
+    const ms = Math.max(until - start, 120);
     const phase = this.number * 2.4;
     const home: Point = [BOARD.w * (0.5 + 0.42 * Math.cos(phase)), BOARD.h * (0.5 + 0.4 * Math.sin(phase))];
     await this.follow(clock, ms, (t) => {
@@ -399,7 +418,7 @@ class Agent {
   }
 }
 
-/** Gives every agent its jobs. With fewer than eight agents, those present share the fight. */
+/** Gives every agent its jobs. With fewer than eight agents, those present share the work. */
 function assignJobs(agents: Agent[]): Map<Agent, Job[]> {
   const free = agents.filter((agent) => agent.name !== GATED);
   const jobs = new Map<Agent, Job[]>(agents.map((agent) => [agent, []]));
@@ -419,17 +438,17 @@ async function takeover(clock: Clock, observer: Observer, url: string, agent: Ag
     return windows.find((w) => w.win_id === win_id)!.human_control;
   };
 
-  await clock.at(11_750);
+  await clock.at(TAKEOVER_MS - 250);
   await fetch(new URL("/gate-request", url), { method: "POST", body: JSON.stringify({ user: agent.name }) });
   await session.waitWindow(`| ${agent.name} | GATE`);
-  await clock.at(12_000);
+  await clock.at(TAKEOVER_MS);
   const viewer = await Rpc.open(session.socket("admin"));
   await viewer.call("viewer_attach");
-  const handoff = session.run("handoff", String(win_id), "--reason", "rogue strike", "--timeout-ms", "60000");
+  const handoff = session.run("handoff", String(win_id), "--reason", "approval needed", "--timeout-ms", "60000");
   handoff.catch(() => {}); // reported where it is awaited
   await within(5_000, "the handoff's lock", (async () => { while (!(await isLocked())) await Bun.sleep(5); })());
-  const strike = agent.pixel([280, 400]).map((v) => String(Math.round(v)));
-  const refused = await session.cli("agent", "click", String(win_id), ...strike);
+  const blocked = agent.pixel([280, 400]).map((v) => String(Math.round(v)));
+  const refused = await session.cli("agent", "click", String(win_id), ...blocked);
   check(refused.error?.code === HUMAN_CONTROL_LOCKED, `agent input during the handoff gave ${JSON.stringify(refused)}`);
   log(`${agent.name} is under human control; agent input was refused with ${refused.error.code}`);
 
@@ -458,15 +477,15 @@ async function takeover(clock: Clock, observer: Observer, url: string, agent: Ag
     await viewer.call("viewer_key", { win_id, key, pressed: false });
   };
 
-  await clock.at(12_500);
+  await clock.at(TAKEOVER_MS + 500);
   await click([GATE.code.x, GATE.code.y]);
   await shift(true);
-  await clock.at(13_300);
+  await clock.at(TAKEOVER_MS + 1_300);
   await press(24); // O
-  await clock.at(13_550);
+  await clock.at(TAKEOVER_MS + 1_550);
   await press(37); // K
   await shift(false);
-  await clock.at(13_900);
+  await clock.at(TAKEOVER_MS + 1_900);
   await click([GATE.confirm.x, GATE.confirm.y]);
   await observer.until("the gate", ({ peers }) => peers.get(agent.name)?.gate === "verified");
   await session.waitWindow(`| ${agent.name} | LIVE`);
@@ -510,22 +529,26 @@ function storyboard(sessions: Session[], rows: Map<number, Rect>[], agents: Agen
     const zoom = Math.min((FRAME.w - 2 * margin) / (x1 - x0), (FRAME.h - 2 * margin) / (y1 - y0));
     return { center_x: (x0 + x1) / 2, center_y: (y0 + y1) / 2, zoom };
   };
-  const first = fit([place(agents[0])], 50);
-  const pair = fit(rows.slice(0, 2).flatMap((row) => [...row.values()]), 50);
+  // Close to the place where the first agent writes.
+  const near = (zoom: number) => {
+    const { x, y, w, h } = place(agents[0]);
+    const [spotX, spotY] = agents[0].pixel(homeOf(1));
+    return { ...lookAt([x + spotX, y + spotY], { x, y, w, h }, { w: FRAME.w / zoom, h: FRAME.h / zoom }), zoom };
+  };
   const gated = agents.find((agent) => agent.name === GATED)!;
   // At zoom 1 every pixel of the window is a pixel of the film.
   const closeUp = { ...fit([place(gated)], 0), zoom: 1 };
   const all = fit(rows.flatMap((row) => [...row.values()]), 50);
   return {
     keyframes: [
-      { at_ms: 0, ...first, zoom: first.zoom * 1.4 },
-      { at_ms: 3_500, ...first },
-      { at_ms: 4_500, ...first },
-      { at_ms: 6_300, ...pair },
-      { at_ms: 9_500, ...pair },
-      { at_ms: 11_000, ...closeUp },
-      { at_ms: 15_500, ...closeUp },
-      { at_ms: 18_000, ...all },
+      { at_ms: 0, ...near(1.5) },
+      { at_ms: 2_500, ...near(1.4), ease: "Linear" },
+      // One slow way back, while one agent after another begins to write.
+      { at_ms: 12_000, ...all },
+      { at_ms: 12_400, ...all },
+      { at_ms: 14_200, ...closeUp },
+      { at_ms: 19_900, ...closeUp },
+      { at_ms: 24_000, ...all },
       { at_ms: DURATION_MS, ...all },
     ],
   };
@@ -638,7 +661,8 @@ async function main(options: Options): Promise<void> {
     // The encoder creates the film's file with the first frames.
     await within(15_000, "the recorder", (async () => { while (!existsSync(options.out)) await Bun.sleep(5); })());
 
-    const clock = new Clock();
+    const clock = new Clock(recorder.pid);
+    const began = performance.now();
     log("recording");
     const jobs = assignJobs(agents);
     const performers = Promise.all(agents.map(async (agent) => {
@@ -654,7 +678,7 @@ async function main(options: Options): Promise<void> {
     await observer.until(`${drawn} finished strokes`, ({ strokes }) =>
       strokes.size === drawn && [...strokes.values()].every((stroke) => stroke.done));
     check(observer.board.peers.size === agents.length, "a peer left the board");
-    log(`recorded in ${(clock.now() / 1000).toFixed(1)} s; ${drawn} strokes and ${observer.board.splashes} clashes by ${agents.length} peers`);
+    log(`recorded in ${((performance.now() - began) / 1000).toFixed(1)} s; ${drawn} strokes and ${observer.board.splashes} clashes by ${agents.length} peers`);
 
     const stills = await inspectFilm(options.out);
     console.log(JSON.stringify({ out: options.out, stills, strokes: drawn, clashes: observer.board.splashes, peers: agents.length }));

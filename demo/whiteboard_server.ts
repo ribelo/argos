@@ -1,6 +1,6 @@
 /**
  * BLOOD ARENA, a local multiplayer whiteboard: one loopback HTTP server, one self-contained page, no dependencies.
- * Where a stroke hits a rival's, the board splashes.
+ * Where a stroke hits another user's, the board splashes. Who writes where they wrote before replaces the old stroke.
  *
  *   bun whiteboard_server.ts            serve on 127.0.0.1:$PORT (a free port by default)
  *   bun whiteboard_server.ts watch URL  show the live state of a running board in a terminal
@@ -13,7 +13,7 @@ export const BOARD = { w: 1280, h: 720 };
 /** Board positions of the gate's controls, for scripts that operate it with a real pointer. */
 export const GATE = { code: { x: 640, y: 374 }, confirm: { x: 640, y: 438 } };
 
-/** The crimson of Blood's logo, and the ink that key r picks. */
+/** The crimson of Blood's logo and of all splashes, and the ink that key r picks. */
 export const BLOOD = "#dc1f3a";
 
 export type Point = [x: number, y: number];
@@ -442,8 +442,6 @@ const FONT = getComputedStyle(document.body).fontFamily;
 const TOOLS = { p: "pen", b: "box", a: "arrow" };
 const BLOOD = "${BLOOD}";
 const INKS = { r: BLOOD, o: color };
-/** Inks that glow. */
-const CRIMSONS = [BLOOD, "#e63950", "#ff4d6a"];
 
 const strokes = new Map();
 const splashes = [];
@@ -469,18 +467,17 @@ function frame() {
   if (flying) settleSplashes();
 }
 
-/** Finished strokes, drawn once: the rivals' ink, and above it the crimson. */
-const layers = { rivals: document.createElement("canvas"), blood: document.createElement("canvas") };
-/** New strokes make old ones fade, rarely but visibly at once: 8-bit colors shift when they fade in tiny steps. */
-const FADE = { rivals: { every: 4, share: .13 }, blood: { every: 12, share: .05 } };
-let settled = 0;
+/** What is finished, drawn once: the splashes, and above them the strokes in the order in which they were done. */
+const layers = { splashes: document.createElement("canvas"), ink: document.createElement("canvas") };
+/** How much older splashes fade when a new one lands. */
+const SPLASH_FADE = .12;
 /** Splashes in flight, or caused by a stroke that is still being drawn, with the time of the hit. */
 let fresh = [];
 const SPLASH_MS = 300;
 
 function resize() {
   const { width, height } = $("stage").getBoundingClientRect();
-  for (const canvas of [$("paper"), $("board"), $("cursors"), layers.rivals, layers.blood]) {
+  for (const canvas of [$("paper"), $("board"), $("cursors"), layers.splashes, layers.ink]) {
     canvas.width = Math.round(width * devicePixelRatio);
     canvas.height = Math.round(height * devicePixelRatio);
   }
@@ -503,37 +500,55 @@ function drawPaper() {
 /** Draws everything finished anew, in the order in which it happened. */
 function settleAll() {
   fresh = [];
-  settled = 0;
   for (const canvas of Object.values(layers)) begin(canvas);
   const hits = Map.groupBy(splashes, (splash) => splash.stroke);
   for (const stroke of strokes.values()) {
+    replaceOld(stroke);
     if (stroke.done) settle(stroke);
-    for (const splash of hits.get(stroke.id) ?? []) drawSplash(brush(layers.rivals), splash, 1);
+    for (const splash of hits.get(stroke.id) ?? []) settleSplash(splash);
   }
   invalidate(true, true);
 }
 
+/** A pen stroke that begins where its user began one before replaces that one, which goes at once. */
+function replaceOld(stroke) {
+  if (stroke.kind !== "pen" || stroke.points.length === 0) return;
+  const [x, y] = stroke.points[0];
+  let old;
+  for (const other of strokes.values()) {
+    if (other === stroke || other.id === stroke.id) break; // only those before it
+    if (other.user === stroke.user && other.kind === "pen" && other.done
+      && Math.hypot(other.points[0][0] - x, other.points[0][1] - y) < 3) old = other;
+  }
+  if (!old) return;
+  const g = brush(layers.ink);
+  g.globalCompositeOperation = "destination-out";
+  drawStroke(g, old);
+  g.globalCompositeOperation = "source-over";
+}
+
 /** Moves a finished stroke to its layer. */
 function settle(stroke) {
-  settled += 1;
-  for (const [name, canvas] of Object.entries(layers)) {
-    if (settled % FADE[name].every !== 0) continue;
-    const g = canvas.getContext("2d");
-    g.save();
-    g.setTransform(1, 0, 0, 1, 0, 0);
-    g.globalCompositeOperation = "destination-out";
-    g.globalAlpha = FADE[name].share;
-    g.fillRect(0, 0, canvas.width, canvas.height);
-    g.restore();
-  }
-  drawStroke(brush(CRIMSONS.includes(stroke.color) ? layers.blood : layers.rivals), stroke);
+  drawStroke(brush(layers.ink), stroke);
+}
+
+/** Moves a splash that has landed to its layer, where the older ones fade. */
+function settleSplash(splash) {
+  const canvas = layers.splashes, g = canvas.getContext("2d");
+  g.setTransform(1, 0, 0, 1, 0, 0);
+  g.globalCompositeOperation = "destination-out";
+  g.globalAlpha = SPLASH_FADE;
+  g.fillRect(0, 0, canvas.width, canvas.height);
+  g.globalCompositeOperation = "source-over";
+  g.globalAlpha = 1;
+  drawSplash(brush(canvas), splash, 1);
 }
 
 /** Moves the splashes that have landed to the layer, once the stroke that caused them is there. */
 function settleSplashes() {
   fresh = fresh.filter(({ splash, since }) => {
     if (performance.now() - since < SPLASH_MS || !strokes.get(splash.stroke).done) return true;
-    drawSplash(brush(layers.rivals), splash, 1);
+    settleSplash(splash);
     return false;
   });
   invalidate(true, true);
@@ -601,12 +616,7 @@ function drawStroke(g, { kind, points, color, label, done }) {
     g.stroke();
     g.strokeStyle = color;
     g.lineWidth = 7;
-    if (CRIMSONS.includes(color)) {
-      g.shadowColor = color;
-      g.shadowBlur = 10;
-    }
     g.stroke();
-    g.shadowBlur = 0;
   }
 }
 
@@ -625,24 +635,24 @@ function drawSplash(g, { at: [x, y], angle, seed }, t) {
     g.fill();
   };
   g.fillStyle = BLOOD;
-  for (let i = 0; i < 5; i++) drop((random() - .5) * 18, (random() - .5) * 18, 5 + random() * 6, 1, 0);
-  for (let i = 0; i < 20; i++) {
+  for (let i = 0; i < 5; i++) drop((random() - .5) * 12, (random() - .5) * 12, 3 + random() * 4, 1, 0);
+  for (let i = 0; i < 14; i++) {
     // Most fly on with the blow, some bounce back.
     const way = angle + (random() - .5) * 1.7 + (random() < .25 ? Math.PI : 0);
-    const far = 18 + 74 * random() ** 1.6;
-    drop(Math.cos(way) * far, Math.sin(way) * far, 1.4 + 4.6 * random() ** 2, 1 + random() * 1.6, way);
+    const far = 12 + 38 * random() ** 1.6;
+    drop(Math.cos(way) * far, Math.sin(way) * far, 1.2 + 3 * random() ** 2, 1 + random() * 1.6, way);
   }
   for (let i = 0; i < 2; i++) {
-    const dx = (random() - .5) * 16, length = 12 + random() * 30, width = 2 + random() * 2.5;
+    const dx = (random() - .5) * 16, length = 8 + random() * 16, width = 1.5 + random() * 2;
     g.fillRect(x + dx - width / 2, y, width, length * flown);
     drop(dx, length, width, 1, 0);
   }
   if (t < 1) {
     g.globalAlpha = 1 - t;
     g.strokeStyle = "#ffc2cc";
-    g.lineWidth = 4;
+    g.lineWidth = 3;
     g.beginPath();
-    g.arc(x, y, 8 + 34 * flown, 0, 2 * Math.PI);
+    g.arc(x, y, 6 + 20 * flown, 0, 2 * Math.PI);
     g.stroke();
     g.globalAlpha = 1;
   }
@@ -751,6 +761,7 @@ $("board").addEventListener("pointerdown", (event) => {
   active = { id: me + ":" + crypto.randomUUID(), user: me, color: ink, kind: tool, points: [at], label: "", done: false };
   own.set(active.id, 0);
   strokes.set(active.id, active);
+  replaceOld(active);
   sendStroke(active);
   showStatus();
 });
@@ -814,7 +825,9 @@ on("snapshot", (state) => {
 on("stroke", (delta) => {
   // This window already shows its own strokes, possibly newer than the echo.
   if (own.has(delta.id)) return;
+  const isNew = !strokes.has(delta.id);
   applyStroke(strokes, delta);
+  if (isNew) replaceOld(strokes.get(delta.id));
   if (delta.done) settle(strokes.get(delta.id));
   invalidate(true, false);
 });
