@@ -5,14 +5,60 @@ Headless, window-centric virtual Wayland window manager for AI agents ("tmux for
 ## Dev environment & verification
 
 ```sh
-nix develop --accept-flake-config -c blood test
 nix develop --accept-flake-config -c blood check
+nix develop --accept-flake-config -c blood test
 nix develop --accept-flake-config -c blood lint
 ```
 
-## Architecture rules
+Run memory-scrubbed native tests before finishing a milestone:
 
-- One isolated daemon per agent: dedicated `WAYLAND_DISPLAY`, `wl_seat`, JSON-RPC control socket, `dbus-run-session`, and per-agent browser `--user-data-dir`.
-- Window-centric and headless-first: no tiling/layout required in v1; every window stays activated with synthetic `wl_surface.frame` callbacks and direct unoccluded `shot`, `type` (`zwp_text_input_v3` + clipboard fallback), `key`, `click`, `scroll`, `wait_damage`, and `clipboard_get`/`set`.
-- Prove every milestone end to end against real Wayland clients (`foot` and `google-chrome-stable --ozone-platform=wayland --disable-gpu`).
-- No backward-compatibility shims; keep `pub`/`priv` explicit.
+```sh
+BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 nix develop --accept-flake-config -c blood test
+```
+
+## Core invariants
+
+### 1. Reusable foundation for `vein`
+- `bwl` owns Wayland wire transport, protocol bindings, surface/shm/seat state machines, and software/GPU compositing.
+- `argos` keeps its spatial canvas layout, focus policy, and god-mode agent JSON-RPC control strictly separated behind Blood `service` boundaries so a future `vein` (niri-style scrollable tiling compositor) reuses the canvas/strip layout, scene graph, and `bwl` core without rewriting.
+
+### 2. Infinite non-overlapping tiled canvas
+- Every mapped window occupies a unique, non-overlapping logical rectangle at its own virtual size on an infinite tiled canvas (no window ever occludes another).
+- From an agent's perspective, window placement and viewport camera are irrelevant: every capture and input command targets a stable `win_id` in window-local coordinates.
+- From a human viewer's perspective (`attach`), the infinite canvas provides a live pan-and-zoom overview of all agent windows tiled cleanly, plus 1:1 zoom into any window for interactive takeover.
+
+### 3. Focus spoofing and rendering liveness
+- Under `argos`'s default `PerClientSpoofed` focus policy, every mapped `xdg_toplevel` stays permanently `ACTIVATED`, and each client receives independent synthetic `wl_keyboard.enter`, `zwp_text_input_v3.enter`, and `wl_pointer.enter` state on the advertised `wl_seat` so multiple Chrome/Electron/GTK/Qt windows believe they are simultaneously focused and accept concurrent input.
+- Every mapped window receives paced synthetic `wl_surface.frame` callbacks so Chromium/Blink/Electron never throttle rendering or freeze timers while running headless.
+
+### 4. Direct per-window input
+- Agents can send keyboard events, key chords, UTF-8 text (`zwp_text_input_v3` `commit_string` with automatic clipboard+paste fallback), pointer motion, clicks, drags, and scroll directly to any `win_id` without shifting focus away from or disturbing other windows.
+- Popup and subsurface hit-testing resolves cleanly in the parent window's coordinate space so dropdowns (`<select>`), context menus, and tooltips are clickable.
+
+### 5. Unoccluded per-window capture
+- `shot <win_id>` captures directly from the window's committed buffer tree (root surface, ordered `wl_subsurface`s, and active `xdg_popup`s), never occluded by other windows and without PipeWire or desktop portals.
+- Transient child dialogs (`xdg_toplevel.set_parent`) are linked to their parent `win_id` in `windows` metadata.
+- `shot` returns frame metadata (`damage_seq`, pixel hash / dirty bounds) alongside PNG/WebP output so agents can skip redundant vision passes on unchanged frames.
+
+### 6. Synchronization without sleeps
+- Every `wl_surface.commit` with damage or a new buffer increments a monotonic per-window `damage_seq`.
+- Agents synchronize deterministically via `wait_damage <win_id>`, `wait_idle <win_id>` (no damage for a quiet window), and `wait_window` (wait for a newly spawned app matching `app_id`/`title` to map) rather than blind sleeps.
+
+### 7. Unconditional, session-isolated clipboard
+- `clipboard_get` and `clipboard_set` succeed at any time regardless of window focus (ignoring standard Wayland focus gating), while remaining strictly isolated from the host compositor (`niri`) and all other `argos` sessions.
+
+### 8. Per-session isolation and clean teardown
+- One lightweight `argos` daemon runs per agent session (`$XDG_RUNTIME_DIR/argos/<session>/`), owning a dedicated `WAYLAND_DISPLAY`, `wl_seat`, JSON-RPC control socket, and `dbus-run-session`.
+- `spawn` enforces per-session browser isolation (`--user-data-dir`, `--ozone-platform=wayland`, `--password-store=basic`, plus `--disable-gpu` in Phase 1 `wl_shm` mode) so Chrome/Electron instances never connect to host Chrome via `SingletonSocket` or escape into host `niri`.
+- Stopping a session cleanly terminates its entire child process group/cgroup and removes its runtime sockets.
+
+### 9. Live preview and human takeover (`attach` / `detach`)
+- `attach` opens a viewer window inside the host compositor (`niri`) showing the session's infinite tiled canvas or a single target window and forwarding human keyboard/pointer input.
+- While a human holds takeover control on a window (`human_control = true`), conflicting agent input on that window is explicitly blocked or queued until the human releases control or detaches.
+- Closing or detaching the viewer never terminates the background `argos` daemon or any running apps inside the session.
+
+## Engineering workflow
+
+- **Contract-first development:** Vlad or `openai/gpt-6.3-astra` (`high` effort) authors all public contracts (structs, enums, `service`/effect boundaries, and invariants) before delegating implementation, glue code, and tests to auto-routed Subagents.
+- **Explicit visibility, zero shims:** Keep `pub`/`priv` explicit, zero `unsafe` in `argos`, and zero backward-compatibility shims or dead code.
+- **End-to-end proof:** Every milestone must be verified against real Wayland clients (`foot` and `google-chrome-stable --ozone-platform=wayland --disable-gpu`).
