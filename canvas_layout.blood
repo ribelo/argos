@@ -1,0 +1,342 @@
+/// Placement, reflow, hit-testing and camera math for the canvas in `canvas.blood`.
+///
+/// Every tile keeps `x >= 0` and `y >= 0`, and ends within `config.max_row_width` unless it starts
+/// its row at `x == 0`. A tile moves only when a resize needs its space.
+namespace argos
+
+/// Smallest tile side, in logical pixels.
+priv const MIN_EXTENT: f64 = 1.0
+
+/// Largest tile side and gap, so that sums of coordinates keep sub-pixel precision.
+priv const MAX_EXTENT: f64 = 2147483647.0
+
+/// Zoom range of `fit_camera`.
+priv const FIT_ZOOM_MIN: f64 = 0.05
+priv const FIT_ZOOM_MAX: f64 = 1.0
+
+/// Zoom range of `zoom_at`; the lower end is the floor `Camera.screen_to_world` divides by.
+priv const ZOOM_MIN: f64 = 0.0001
+priv const ZOOM_MAX: f64 = 10000.0
+
+/// `v` as a usable tile side: `fallback` when `v` is not positive (or is NaN), then clamped.
+priv fn clean_extent(v: f64, fallback: f64) -> f64 {
+    let base = if v > 0.0 { v } else if fallback > 0.0 { fallback } else { MIN_EXTENT }
+    std.f64.min(std.f64.max(base, MIN_EXTENT), MAX_EXTENT)
+}
+
+/// The separation the layout keeps: `config.gap`, or zero when that is negative or NaN.
+priv fn CanvasConfig.spacing(c: CanvasConfig) -> f64 {
+    if c.gap > 0.0 { std.f64.min(c.gap, MAX_EXTENT) } else { 0.0 }
+}
+
+/// The first x at which a tile may stand to the right of `r`.
+priv fn CanvasRect.next_x(r: CanvasRect, gap: f64) -> f64 { r.x + r.w + gap }
+
+/// The first y at which a tile may stand below `r`.
+priv fn CanvasRect.next_y(r: CanvasRect, gap: f64) -> f64 { r.y + r.h + gap }
+
+/// Whether `a` and `b` are at least `gap` apart on some axis.
+priv fn CanvasRect.separated(a: CanvasRect, b: CanvasRect, gap: f64) -> bool {
+    a.next_x(gap) <= b.x || b.next_x(gap) <= a.x || a.next_y(gap) <= b.y || b.next_y(gap) <= a.y
+}
+
+/// Whether a tile `w` wide may stand at `x`: inside the row width, or alone at the row's start.
+priv fn CanvasLayout.row_allows(layout: CanvasLayout, x: f64, w: f64) -> bool {
+    x == 0.0 || x + w <= layout.config.max_row_width
+}
+
+priv fn CanvasLayout.index_of(layout: CanvasLayout, win_id: WinId) -> Option<u64> {
+    for i in 0..layout.nodes.len() {
+        if layout.nodes[i].win_id == win_id { return .Some(i) }
+    }
+    .None
+}
+
+/// The first tile marked in `settled` that stands closer than the gap to `rect`.
+priv fn CanvasLayout.blocker(layout: CanvasLayout, rect: CanvasRect, settled: [bool]) -> Option<CanvasRect> {
+    let gap = layout.config.spacing()
+    for i in 0..layout.nodes.len() {
+        if settled[i] && !layout.nodes[i].rect.separated(rect, gap) {
+            return .Some(layout.nodes[i].rect)
+        }
+    }
+    .None
+}
+
+/// The leftmost free place for a `w` by `h` tile whose top is at `y`.
+priv fn CanvasLayout.place_on_shelf(layout: CanvasLayout, y: f64, w: f64, h: f64, settled: [bool]) -> Option<CanvasRect> {
+    let gap = layout.config.spacing()
+    let rect = CanvasRect { x: 0.0, y, w, h }
+    while layout.row_allows(rect.x, w) {
+        let .Some(hit) = layout.blocker(rect, settled) else { return .Some(rect) }
+        rect.x = hit.next_x(gap)
+    }
+    .None
+}
+
+/// A free place right of `near`, else directly below it.
+priv fn CanvasLayout.place_near(layout: CanvasLayout, near: CanvasRect, w: f64, h: f64, settled: [bool]) -> Option<CanvasRect> {
+    let gap = layout.config.spacing()
+    let beside = CanvasRect { x: near.next_x(gap), y: near.y, w, h }
+    if layout.row_allows(beside.x, w) && layout.blocker(beside, settled).is_none() { return .Some(beside) }
+    let below = CanvasRect { x: near.x, y: near.next_y(gap), w, h }
+    if layout.row_allows(below.x, w) && layout.blocker(below, settled).is_none() { return .Some(below) }
+    .None
+}
+
+/// The first shelf below `after`: the top of a tile, or a row start, which is a y just past one
+/// tile that no other tile crosses. The row below every tile is always one.
+priv fn CanvasLayout.next_shelf(layout: CanvasLayout, after: f64, settled: [bool]) -> f64 {
+    let gap = layout.config.spacing()
+    let best: f64 = after
+    for i in 0..layout.nodes.len() {
+        if settled[i] { best = std.f64.max(best, layout.nodes[i].rect.next_y(gap)) }
+    }
+    for i in 0..layout.nodes.len() {
+        if settled[i] {
+            let r = layout.nodes[i].rect
+            if r.y > after && r.y < best { best = r.y }
+            let start = r.next_y(gap)
+            if start > after && start < best && layout.starts_row(start, settled) { best = start }
+        }
+    }
+    best
+}
+
+/// Whether no tile, with the gap below it, crosses `y`.
+priv fn CanvasLayout.starts_row(layout: CanvasLayout, y: f64, settled: [bool]) -> bool {
+    let gap = layout.config.spacing()
+    for i in 0..layout.nodes.len() {
+        let r = layout.nodes[i].rect
+        if settled[i] && r.y < y && y < r.next_y(gap) { return false }
+    }
+    true
+}
+
+/// A free place among the `settled` tiles: near `parent`, else on the topmost shelf with room.
+/// Shelves start at the topmost tile, so placement does not depend on how far down the canvas the
+/// tiles stand. An empty canvas starts at `y == 0`.
+priv fn CanvasLayout.place(layout: CanvasLayout, w: f64, h: f64, parent: Option<WinId>, settled: [bool]) -> CanvasRect {
+    if parent is .Some(id) && layout.index_of(id) is .Some(i) && settled[i] {
+        if layout.place_near(layout.nodes[i].rect, w, h, settled) is .Some(rect) { return rect }
+    }
+    let top: Option<f64> = .None
+    for i in 0..layout.nodes.len() {
+        if settled[i] {
+            let y = layout.nodes[i].rect.y
+            top = .Some(std.f64.min(top.unwrap_or(y), y))
+        }
+    }
+    let shelf = top.unwrap_or(0.0)
+    loop {
+        if layout.place_on_shelf(shelf, w, h, settled) is .Some(rect) { return rect }
+        shelf = layout.next_shelf(shelf, settled)
+    }
+}
+
+/// Moves every tile the tile at `anchor` now crowds, in reading order, and the tiles those crowd
+/// in turn. A tile moves right or down past each blocker, whichever is shorter, and down when the
+/// row has no room. It never moves left or up, so it passes each blocker at most once.
+priv fn CanvasLayout.push_clear(mut layout: CanvasLayout, anchor: u64) {
+    let gap = layout.config.spacing()
+    let settled: Vec<bool> = []
+    let order: Vec<u64> = []
+    for i in 0..layout.nodes.len() {
+        settled.push(i == anchor)
+        if i != anchor { order.push(i) }
+    }
+    order.sort_by { a, b =>
+        let ra = layout.nodes[a].rect
+        let rb = layout.nodes[b].rect
+        if ra.y != rb.y { std.Ord.cmp(ra.y, rb.y) }
+        else if ra.x != rb.x { std.Ord.cmp(ra.x, rb.x) }
+        else { std.Ord.cmp(a, b) }
+    }
+    for i in order {
+        let rect = layout.nodes[i].rect
+        while layout.blocker(rect, settled) is .Some(hit) {
+            let right = hit.next_x(gap)
+            let down = hit.next_y(gap)
+            if right - rect.x <= down - rect.y && layout.row_allows(right, rect.w) {
+                rect.x = right
+            } else {
+                rect.y = down
+            }
+        }
+        layout.nodes[i].rect = rect
+        settled[i] = true
+    }
+}
+
+/// Resizes the tile at `index` in place and pushes others clear, or moves the tile itself when it
+/// no longer fits its row.
+priv fn CanvasLayout.resize_at(mut layout: CanvasLayout, index: u64, w: f64, h: f64) -> CanvasRect {
+    let old = layout.nodes[index].rect
+    if layout.row_allows(old.x, w) {
+        layout.nodes[index].rect = CanvasRect { x: old.x, y: old.y, w, h }
+        layout.push_clear(index)
+    } else {
+        let settled: Vec<bool> = []
+        for i in 0..layout.nodes.len() { settled.push(i != index) }
+        layout.nodes[index].rect = layout.place(w, h, layout.nodes[index].parent, settled)
+    }
+    layout.nodes[index].rect
+}
+
+/// Whether any two tiles overlap with positive area.
+pub fn CanvasLayout.has_overlap(layout: CanvasLayout) -> bool {
+    for i in 0..layout.nodes.len() {
+        for j in i + 1..layout.nodes.len() {
+            if layout.nodes[i].rect.overlaps(layout.nodes[j].rect) { return true }
+        }
+    }
+    false
+}
+
+/// Whether every two tiles are at least `config.gap` apart on some axis. A negative or NaN gap
+/// counts as zero.
+pub fn CanvasLayout.respects_gap(layout: CanvasLayout) -> bool {
+    let gap = layout.config.spacing()
+    for i in 0..layout.nodes.len() {
+        for j in i + 1..layout.nodes.len() {
+            if !layout.nodes[i].rect.separated(layout.nodes[j].rect, gap) { return false }
+        }
+    }
+    true
+}
+
+/// Places `win_id` without moving any other tile, and returns its rectangle. The place is beside
+/// `parent`, else directly below it, else on the topmost row with room, else on a new row.
+///
+/// A side that is not positive takes the config default; a side below one pixel becomes one pixel.
+/// A `parent` that is `win_id` itself or not on the canvas is stored as `None`. When `win_id` is
+/// already placed, its parent and group are updated and it is resized as by `resize_window`.
+pub fn CanvasLayout.insert_window(
+    mut layout: CanvasLayout,
+    win_id: WinId,
+    w: f64,
+    h: f64,
+    parent: Option<WinId>,
+    group: u32,
+) -> CanvasRect {
+    let cw = clean_extent(w, layout.config.default_w)
+    let ch = clean_extent(h, layout.config.default_h)
+    let known: Option<WinId> = .None
+    if parent is .Some(id) && id != win_id && layout.index_of(id).is_some() { known = parent }
+    if layout.index_of(win_id) is .Some(index) {
+        layout.nodes[index].parent = known
+        layout.nodes[index].group = group
+        return layout.resize_at(index, cw, ch)
+    }
+    let settled: Vec<bool> = []
+    for _ in 0..layout.nodes.len() { settled.push(true) }
+    let rect = layout.place(cw, ch, known, settled)
+    layout.nodes.push(TileNode { win_id, rect, parent: known, group })
+    rect
+}
+
+/// Resizes `win_id`, returning its new rectangle, or `None` when it is not on the canvas.
+///
+/// The tile keeps its origin and pushes crowded tiles right or down. When it no longer fits its row
+/// it moves to a free place instead, and no other tile moves. A side that is not positive keeps its
+/// current value.
+pub fn CanvasLayout.resize_window(mut layout: CanvasLayout, win_id: WinId, new_w: f64, new_h: f64) -> Option<CanvasRect> {
+    let .Some(index) = layout.index_of(win_id) else { return .None }
+    let old = layout.nodes[index].rect
+    .Some(layout.resize_at(index, clean_extent(new_w, old.w), clean_extent(new_h, old.h)))
+}
+
+/// Removes `win_id`, returning whether it was on the canvas. No other tile moves. Its children pass
+/// to its own parent, as `xdg_toplevel.set_parent` specifies for an unmapped parent.
+pub fn CanvasLayout.remove_window(mut layout: CanvasLayout, win_id: WinId) -> bool {
+    let .Some(index) = layout.index_of(win_id) else { return false }
+    let heir = layout.nodes[index].parent
+    let kept: Vec<TileNode> = []
+    for i in 0..layout.nodes.len() {
+        if i != index {
+            let node = layout.nodes[i]
+            if node.parent == .Some(win_id) {
+                node.parent = if heir == .Some(node.win_id) { .None } else { heir }
+            }
+            kept.push(node)
+        }
+    }
+    layout.nodes = kept
+    true
+}
+
+/// The rectangle of `win_id`.
+pub fn CanvasLayout.window_rect(layout: CanvasLayout, win_id: WinId) -> Option<CanvasRect> {
+    let .Some(index) = layout.index_of(win_id) else { return .None }
+    .Some(layout.nodes[index].rect)
+}
+
+/// The tile under a world point, and the point in that tile's own coordinates.
+pub fn CanvasLayout.hit_test(layout: CanvasLayout, world_x: f64, world_y: f64) -> Option<CanvasHit> {
+    for i in 0..layout.nodes.len() {
+        let node = layout.nodes[i]
+        if node.rect.contains(world_x, world_y) {
+            return .Some(CanvasHit { win_id: node.win_id, local_x: world_x - node.rect.x, local_y: world_y - node.rect.y })
+        }
+    }
+    .None
+}
+
+/// The tile under a screen point of a `vw` by `vh` viewport seen through `cam`.
+pub fn CanvasLayout.hit_test_screen(layout: CanvasLayout, cam: Camera, sx: f64, sy: f64, vw: f64, vh: f64) -> Option<CanvasHit> {
+    let (wx, wy) = cam.screen_to_world(sx, sy, vw, vh)
+    layout.hit_test(wx, wy)
+}
+
+/// The tight bounding box of every tile, or `None` for an empty canvas.
+pub fn CanvasLayout.bounds(layout: CanvasLayout) -> Option<CanvasRect> {
+    if layout.nodes.is_empty() { return .None }
+    let first = layout.nodes[0].rect
+    let left = first.x
+    let top = first.y
+    let right = first.x + first.w
+    let bottom = first.y + first.h
+    for i in 1..layout.nodes.len() {
+        let r = layout.nodes[i].rect
+        left = std.f64.min(left, r.x)
+        top = std.f64.min(top, r.y)
+        right = std.f64.max(right, r.x + r.w)
+        bottom = std.f64.max(bottom, r.y + r.h)
+    }
+    .Some(CanvasRect { x: left, y: top, w: right - left, h: bottom - top })
+}
+
+/// A camera centered on all tiles, zoomed out until they fit with `margin` screen pixels on each
+/// side. Zoom stays within `0.05..=1.0`, so a canvas over twenty times the viewport is cropped. An
+/// empty canvas gives the origin at zoom one.
+pub fn CanvasLayout.fit_camera(layout: CanvasLayout, viewport_w: f64, viewport_h: f64, margin: f64) -> Camera {
+    let .Some(b) = layout.bounds() else { return Camera { x: 0.0, y: 0.0, zoom: FIT_ZOOM_MAX } }
+    let zoom = std.f64.min((viewport_w - margin * 2.0) / b.w, (viewport_h - margin * 2.0) / b.h)
+    Camera {
+        x: b.x + b.w * 0.5,
+        y: b.y + b.h * 0.5,
+        zoom: std.f64.min(std.f64.max(zoom, FIT_ZOOM_MIN), FIT_ZOOM_MAX),
+    }
+}
+
+/// A camera at zoom one centered on `win_id`, or `None` when it is not on the canvas.
+pub fn CanvasLayout.focus_camera(layout: CanvasLayout, win_id: WinId) -> Option<Camera> {
+    let .Some(r) = layout.window_rect(win_id) else { return .None }
+    .Some(Camera { x: r.x + r.w * 0.5, y: r.y + r.h * 0.5, zoom: 1.0 })
+}
+
+/// Drags the canvas by a screen distance: content moves by `(screen_dx, screen_dy)` pixels, so the
+/// world point under a dragging pointer stays under it.
+pub fn Camera.pan(cam: Camera, screen_dx: f64, screen_dy: f64) -> Camera {
+    let z = std.f64.max(cam.zoom, ZOOM_MIN)
+    Camera { x: cam.x - screen_dx / z, y: cam.y - screen_dy / z, zoom: cam.zoom }
+}
+
+/// Multiplies the zoom by `factor`, keeping the world point under `(screen_x, screen_y)` in place.
+/// Zoom stays within `0.0001..=10000`; a factor that is not positive leaves the camera unchanged.
+pub fn Camera.zoom_at(cam: Camera, factor: f64, screen_x: f64, screen_y: f64, vw: f64, vh: f64) -> Camera {
+    if !(factor > 0.0) { return cam }
+    let (wx, wy) = cam.screen_to_world(screen_x, screen_y, vw, vh)
+    let zoom = std.f64.min(std.f64.max(cam.zoom * factor, ZOOM_MIN), ZOOM_MAX)
+    Camera { x: wx - (screen_x - vw * 0.5) / zoom, y: wy - (screen_y - vh * 0.5) / zoom, zoom }
+}

@@ -1,0 +1,354 @@
+/// JSON-RPC 2.0 control dispatcher for one argos session: request routing, `shot` encoding and
+/// human takeover arbitration. Sans-I/O apart from the services it names; transports own framing.
+namespace argos
+
+/// Attaches or detaches the human viewer. Detaching releases every takeover lock, so agents can
+/// never stay blocked by a viewer that is gone.
+pub fn TakeoverState.set_attached(mut t: TakeoverState, attached: bool) {
+    t.human_attached = attached
+    if !attached {
+        t.session_locked = false
+        t.locked_windows.clear()
+    }
+}
+
+/// Acquires or releases human control of `params.win_id`, or of the whole session when it is `.None`.
+///
+/// Releasing the session also releases every individually locked window. Releasing one window
+/// leaves a session-wide lock in force.
+pub fn TakeoverState.apply_control(mut t: TakeoverState, params: HumanControlParams) {
+    let .Some(raw) = params.win_id else {
+        t.session_locked = params.active
+        if !params.active {
+            t.locked_windows.clear()
+        }
+        return
+    }
+    let win_id = WinId { raw }
+    let kept: Vec<WinId> = []
+    for id in t.locked_windows {
+        if id != win_id {
+            kept.push(id)
+        }
+    }
+    if params.active {
+        kept.push(win_id)
+    }
+    t.locked_windows = kept
+}
+
+priv fn TakeoverState.check_agent_input(t: TakeoverState, win_id: u64) fails { ArgosError } {
+    if t.is_locked(WinId { raw: win_id }) {
+        fail .HumanControlLocked { win_id }
+    }
+}
+
+priv fn check_frame(frame: CapturedFrame) fails { ArgosError } {
+    let pixels = frame.width.to_u64() * frame.height.to_u64()
+    if pixels == 0 || pixels > image.MAX_RASTER_PIXELS || frame.rgba.len() != pixels * 4 {
+        fail .BackendError {
+            detail: "captured frame ${frame.width}x${frame.height} has ${frame.rgba.len()} RGBA bytes",
+        }
+    }
+}
+
+/// Copies `crop` out of `frame` as tightly packed RGBA8, keeping the frame's `damage_seq`.
+/// An empty crop, or one reaching outside the frame, fails `InvalidParams`; it is never clamped.
+pub fn crop_rgba(frame: CapturedFrame, crop: CropRect) -> CapturedFrame fails { ArgosError } {
+    check_frame(frame)?
+    let right = crop.x.to_u64() + crop.width.to_u64()
+    let bottom = crop.y.to_u64() + crop.height.to_u64()
+    if crop.width == 0 || crop.height == 0 || right > frame.width.to_u64() || bottom > frame.height.to_u64() {
+        fail .InvalidParams {
+            detail: "crop ${crop.width}x${crop.height}+${crop.x}+${crop.y} is empty or outside frame ${frame.width}x${frame.height}",
+        }
+    }
+    let row_bytes = crop.width.to_u64() * 4
+    let stride = frame.width.to_u64() * 4
+    let out = std.bytes.Bytes.with_capacity(row_bytes * crop.height.to_u64())
+    for y in crop.y.to_u64()..bottom {
+        let start = y * stride + crop.x.to_u64() * 4
+        out.push_bytes(frame.rgba[start..start + row_bytes])
+    }
+    CapturedFrame {
+        width: crop.width,
+        height: crop.height,
+        damage_seq: frame.damage_seq,
+        rgba: std.bytes.Bytes.into_vec(move out),
+    }
+}
+
+/// First 128 bits of the pixels' BLAKE3 digest as 32 lowercase hex digits. Equal hashes at equal
+/// dimensions mean an unchanged frame, whichever image format carried it.
+pub fn hash_rgba_hex(rgba: [u8]) -> str {
+    let digest = std.hash.blake3(rgba)
+    std.enc.hex_str(digest[0..16])
+}
+
+priv fn check_format(format: str) fails { ArgosError } {
+    if format != "png" && format != "webp" {
+        fail .InvalidParams { detail: "unknown image format '$format', expected 'png' or 'webp'" }
+    }
+}
+
+/// Losslessly encodes `frame` as `"png"` or `"webp"`; any other format fails `InvalidParams`.
+pub fn encode_shot_bytes(frame: CapturedFrame, format: str) -> Vec<u8> fails { ArgosError } {
+    check_format(format)?
+    check_frame(frame)?
+    let img = image.Image { w: frame.width, h: frame.height, pixels: frame.rgba.clone() }
+    try {
+        if format == "webp" { image.webp_encode(img)? } else { image.png_encode(img)? }
+    } catch {
+        image.Error.PixelLimit { w, h } => fail .BackendError { detail: "$format encoder refused ${w}x${h} pixels" }
+        image.Error.Malformed => fail .BackendError { detail: "$format encoder refused the frame as malformed" }
+        image.Error.Unsupported => fail .BackendError {
+            detail: "$format encoder does not support a ${frame.width}x${frame.height} frame",
+        }
+    }
+}
+
+/// Fixed identity of the session a dispatcher serves.
+pub struct ArgosSessionMeta {
+    pub session: str
+    pub wayland_display: str
+    pub rpc_socket: str
+    pub runtime_dir: str
+}
+
+/// Result of `human_control`: takeover state after the change.
+@derive(Copy, std.Json, std.Eq, std.Show)
+pub struct HumanControlResult {
+    pub human_attached: bool
+    pub session_locked: bool
+}
+
+/// JSON-RPC 2.0 request handler of one session. The viewer transport drives `takeover` directly
+/// through `TakeoverState.set_attached`.
+pub struct ArgosDispatcher {
+    pub meta: ArgosSessionMeta
+    pub takeover: TakeoverState
+}
+
+/// Handles one JSON-RPC 2.0 payload (request, notification or batch) and returns the reply.
+///
+/// Notifications run but are never answered: a payload holding nothing else returns `""`, and
+/// the transport must then send nothing.
+pub fn ArgosDispatcher.handle_json(mut d: ArgosDispatcher, request_json: str) -> str
+    needs { WindowBackend, ProcessSpawner, std.sys.Fs }
+{
+    let out = std.bytes.Bytes.new()
+    let incoming = try {
+        jsonrpc.parse_incoming(request_json)?
+    } catch {
+        jsonrpc.Error { code, message, .. } => {
+            jsonrpc.encode_error_into(.Null, jsonrpc.RpcError.new(code, message), mut out)
+            return out.into_str_lossy()
+        }
+    }
+    match move incoming {
+        .Single { item } => handle_item(mut d, move item, mut out)
+        .Batch { items } => {
+            for item in move items {
+                let mark = out.len()
+                out.push_byte(if mark == 0 { '[' } else { ',' })
+                let body = out.len()
+                handle_item(mut d, move item, mut out)
+                if out.len() == body {
+                    out.truncate(mark)
+                }
+            }
+            if out.len() > 0 {
+                out.push_byte(']')
+            }
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Appends the response of one payload item to `out`; a notification appends nothing.
+priv fn handle_item(mut d: ArgosDispatcher, move item: jsonrpc.IncomingItem, mut out: std.bytes.Bytes)
+    needs { WindowBackend, ProcessSpawner, std.sys.Fs }
+{
+    match move item {
+        .Invalid { id, error } => jsonrpc.encode_error_into(id, error, mut out)
+        .Request { request } => run_call(mut d, request, mut out)
+        .Notification { notification } => {
+            let ignored = std.bytes.Bytes.new()
+            let request = jsonrpc.Request { id: .Null, method: notification.method, params: notification.params }
+            run_call(mut d, request, mut ignored)
+        }
+    }
+}
+
+priv fn run_call(mut d: ArgosDispatcher, req: jsonrpc.Request, mut out: std.bytes.Bytes)
+    needs { WindowBackend, ProcessSpawner, std.sys.Fs }
+{
+    let outcome: Result<bool, ArgosError> = try dispatch(mut d, req, mut out)
+    match outcome {
+        .Ok(known) => if !known {
+            jsonrpc.encode_error_into(req.id, jsonrpc.RpcError.method_not_found_name(req.method), mut out)
+        }
+        .Err(e) => {
+            let err = jsonrpc.RpcError.new(e.rpc_code().to_i32(), error_message(e))
+            jsonrpc.encode_error_into(req.id, err, mut out)
+        }
+    }
+}
+
+priv fn error_message(e: ArgosError) -> str {
+    match e {
+        .WindowNotFound { win_id } => "window $win_id not found"
+        .HumanControlLocked { win_id } => "window $win_id is under human control"
+        .Timeout { op } => "$op timed out"
+        .InvalidParams { detail } => "invalid params: $detail"
+        .BackendError { detail } => "backend error: $detail"
+        .SpawnFailed { detail } => "spawn failed: $detail"
+    }
+}
+
+/// Runs `req` and appends its success response. Returns `false` for an unknown method; on failure or
+/// an unknown method `out` is untouched.
+priv fn dispatch(mut d: ArgosDispatcher, req: jsonrpc.Request, mut out: std.bytes.Bytes) -> bool
+    needs { WindowBackend, ProcessSpawner, std.sys.Fs }
+    fails { ArgosError }
+{
+    match req.method {
+        "windows" => jsonrpc.encode_result_into(req.id, list_windows(d.takeover)?, mut out)
+        "shot" => jsonrpc.encode_result_into(req.id, take_shot(decode_params(req)?)?, mut out)
+        "type" => {
+            let p: TypeParams = decode_params(req)?
+            d.takeover.check_agent_input(p.win_id)?
+            WindowBackend.inject_text(WinId { raw: p.win_id }, p.text)?
+            jsonrpc.encode_result_null_into(req.id, mut out)
+        }
+        "key" => {
+            let p: KeyParams = decode_params(req)?
+            d.takeover.check_agent_input(p.win_id)?
+            check_key(p)?
+            WindowBackend.inject_key(WinId { raw: p.win_id }, p.key, p.mods, p.action)?
+            jsonrpc.encode_result_null_into(req.id, mut out)
+        }
+        "pointer" => {
+            let p: PointerParams = decode_params(req)?
+            d.takeover.check_agent_input(p.win_id)?
+            check_pointer(p)?
+            WindowBackend.inject_pointer(p)?
+            jsonrpc.encode_result_null_into(req.id, mut out)
+        }
+        "clipboard_get" => {
+            let p: ClipboardGetParams = if req.params is .None { ClipboardGetParams {} } else { decode_params(req)? }
+            jsonrpc.encode_result_into(req.id, WindowBackend.clipboard_get(p.mime)?, mut out)
+        }
+        "clipboard_set" => {
+            let p: ClipboardSetParams = decode_params(req)?
+            WindowBackend.clipboard_set(p.mime, p.text)?
+            jsonrpc.encode_result_null_into(req.id, mut out)
+        }
+        "spawn" => {
+            let p: SpawnParams = decode_params(req)?
+            if p.argv.is_empty() || p.argv[0].is_empty() {
+                fail .InvalidParams { detail: "argv must name a program" }
+            }
+            jsonrpc.encode_result_into(req.id, ProcessSpawner.spawn(p)?, mut out)
+        }
+        "human_control" => {
+            d.takeover.apply_control(decode_params(req)?)
+            let state = HumanControlResult {
+                human_attached: d.takeover.human_attached,
+                session_locked: d.takeover.session_locked,
+            }
+            jsonrpc.encode_result_into(req.id, state, mut out)
+        }
+        "session_info" => {
+            let info = SessionInfoResult {
+                session: d.meta.session.clone(),
+                wayland_display: d.meta.wayland_display.clone(),
+                rpc_socket: d.meta.rpc_socket.clone(),
+                runtime_dir: d.meta.runtime_dir.clone(),
+                window_count: WindowBackend.list_windows()?.len(),
+                human_attached: d.takeover.human_attached,
+            }
+            jsonrpc.encode_result_into(req.id, info, mut out)
+        }
+        _ => return false
+    }
+    true
+}
+
+priv fn decode_params<P: std.Json>(req: jsonrpc.Request) -> P fails { ArgosError } {
+    let .Some(raw) = req.params else { fail .InvalidParams { detail: "missing params" } }
+    try {
+        std.json.decode<P>(raw)?
+    } catch {
+        std.json.Bad { at, .. } => fail .InvalidParams { detail: "params do not match '${req.method}' at byte $at" }
+    }
+}
+
+priv fn list_windows(takeover: TakeoverState) -> Vec<WindowInfo> needs { WindowBackend } fails { ArgosError } {
+    let windows = WindowBackend.list_windows()?
+    for w in mut windows {
+        w.human_control = takeover.is_locked(WinId { raw: w.win_id })
+    }
+    windows
+}
+
+/// Captures one window. Takeover never blocks it: agents may keep watching what the human does.
+priv fn take_shot(p: ShotParams) -> ShotResult needs { WindowBackend, std.sys.Fs } fails { ArgosError } {
+    check_format(p.format)?
+    if p.out_path is .Some(path) && path.is_empty() {
+        fail .InvalidParams { detail: "out_path is empty" }
+    }
+    let full = WindowBackend.capture_frame(WinId { raw: p.win_id }, p.include_popups)?
+    let frame = match p.crop {
+        .Some(crop) => crop_rgba(full, crop)?
+        .None => full
+    }
+    let encoded = encode_shot_bytes(frame, p.format)?
+    let base64: Option<str> = match p.out_path {
+        .Some(path) => {
+            write_image(path, encoded)?
+            .None
+        }
+        .None => .Some(std.enc.base64_str(encoded, .Standard))
+    }
+    ShotResult {
+        win_id: p.win_id,
+        width: frame.width,
+        height: frame.height,
+        damage_seq: frame.damage_seq,
+        pixel_hash: hash_rgba_hex(frame.rgba),
+        format: p.format.clone(),
+        out_path: p.out_path.clone(),
+        base64,
+    }
+}
+
+priv fn write_image(path: str, encoded: Vec<u8>) needs { std.sys.Fs } fails { ArgosError } {
+    std.sys.Fs.write(path, encoded) catch {
+        std.sys.IoError { .. } => fail .BackendError { detail: "cannot write image to '$path'" }
+    }
+}
+
+priv fn check_key(p: KeyParams) fails { ArgosError } {
+    if p.key.is_empty() {
+        fail .InvalidParams { detail: "key is empty" }
+    }
+    match p.action {
+        "tap" | "down" | "up" => ()
+        _ => fail .InvalidParams { detail: "unknown key action '${p.action}'" }
+    }
+}
+
+priv fn check_pointer(p: PointerParams) fails { ArgosError } {
+    match p.kind {
+        "move" | "click" | "down" | "up" | "scroll" => ()
+        "drag" => if p.to_x is .None || p.to_y is .None {
+            fail .InvalidParams { detail: "drag needs to_x and to_y" }
+        }
+        _ => fail .InvalidParams { detail: "unknown pointer kind '${p.kind}'" }
+    }
+    match p.button {
+        "left" | "right" | "middle" => ()
+        _ => fail .InvalidParams { detail: "unknown pointer button '${p.button}'" }
+    }
+}

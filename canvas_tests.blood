@@ -1,0 +1,441 @@
+/// Tests for the canvas layout: examples, camera math, random walks and an exhaustive model check.
+namespace argos
+
+priv fn id(raw: u64) -> WinId { WinId { raw } }
+
+priv fn rect(x: f64, y: f64, w: f64, h: f64) -> CanvasRect { CanvasRect { x, y, w, h } }
+
+priv fn small() -> CanvasLayout {
+    CanvasLayout.new(CanvasConfig { gap: 10.0, max_row_width: 330.0, default_w: 100.0, default_h: 50.0 })
+}
+
+/// The first broken layout invariant, checked against the raw rectangles.
+priv fn broken_invariant(layout: CanvasLayout) -> Option<str> {
+    if layout.has_overlap() { return .Some("overlap") }
+    if !layout.respects_gap() { return .Some("gap") }
+    for i in 0..layout.nodes.len() {
+        let node = layout.nodes[i]
+        let r = node.rect
+        if r.x < 0.0 || r.y < 0.0 || r.w < 1.0 || r.h < 1.0 { return .Some("extent") }
+        if r.x > 0.0 && r.x + r.w > layout.config.max_row_width { return .Some("row-width") }
+        for j in i + 1..layout.nodes.len() {
+            if layout.nodes[j].win_id == node.win_id { return .Some("duplicate-id") }
+        }
+        if node.parent is .Some(p) && (p == node.win_id || layout.window_rect(p).is_none()) {
+            return .Some("parent")
+        }
+        let .Some(hit) = layout.hit_test(r.x + r.w * 0.5, r.y + r.h * 0.5) else { return .Some("center-miss") }
+        if hit.win_id != node.win_id { return .Some("center-hit") }
+    }
+    .None
+}
+
+priv fn close_to(a: f64, b: f64) -> bool { (a - b).abs() <= 0.000001 * (1.0 + a.abs() + b.abs()) }
+
+test "tiles fill a row, then wrap below the tallest tile" {
+    let l = small()
+    assert l.insert_window(id(1), 100.0, 50.0, .None, 0) == rect(0.0, 0.0, 100.0, 50.0)
+    assert l.insert_window(id(2), 100.0, 80.0, .None, 0) == rect(110.0, 0.0, 100.0, 80.0)
+    // Ends exactly at the row width.
+    assert l.insert_window(id(3), 110.0, 50.0, .None, 0) == rect(220.0, 0.0, 110.0, 50.0)
+    assert l.insert_window(id(4), 100.0, 50.0, .None, 0) == rect(0.0, 90.0, 100.0, 50.0)
+    // Wider than a whole row: a row of its own.
+    assert l.insert_window(id(5), 500.0, 50.0, .None, 0) == rect(0.0, 150.0, 500.0, 50.0)
+    assert broken_invariant(l) == .None
+    assert l.bounds() == .Some(rect(0.0, 0.0, 500.0, 200.0))
+}
+
+test "sides that are not positive take the defaults" {
+    let l = small()
+    assert l.insert_window(id(1), 0.0, -5.0, .None, 0) == rect(0.0, 0.0, 100.0, 50.0)
+    let nan: f64 = std.f64.from_bits(0x7ff8000000000000)
+    assert l.insert_window(id(2), nan, 0.25, .None, 0) == rect(110.0, 0.0, 100.0, 1.0)
+    assert l.resize_window(id(2), nan, 20.0) == .Some(rect(110.0, 0.0, 100.0, 20.0))
+    assert broken_invariant(l) == .None
+}
+
+test "a child goes beside its parent, then below it, then onto a shelf" {
+    let l = small()
+    l.insert_window(id(1), 150.0, 50.0, .None, 0)
+    l.insert_window(id(2), 150.0, 50.0, .None, 0)
+    l.insert_window(id(3), 150.0, 50.0, .None, 0)
+    assert l.insert_window(id(4), 150.0, 50.0, .Some(id(3)), 7) == rect(160.0, 60.0, 150.0, 50.0)
+    // Beside 2 is past the row and below 2 is taken by 4.
+    assert l.insert_window(id(5), 150.0, 50.0, .Some(id(2)), 0) == rect(0.0, 120.0, 150.0, 50.0)
+    // Beside 4 is past the row, so directly below 4.
+    assert l.insert_window(id(6), 150.0, 50.0, .Some(id(4)), 0) == rect(160.0, 120.0, 150.0, 50.0)
+    assert l.nodes[3].parent == .Some(id(3))
+    assert l.nodes[3].group == 7
+    // An absent parent is not recorded.
+    l.insert_window(id(7), 20.0, 20.0, .Some(id(99)), 0)
+    assert l.nodes[6].parent == .None
+    assert broken_invariant(l) == .None
+}
+
+test "inserting a placed window updates it without a duplicate" {
+    let l = small()
+    l.insert_window(id(1), 100.0, 50.0, .None, 0)
+    l.insert_window(id(2), 100.0, 50.0, .None, 0)
+    assert l.insert_window(id(1), 120.0, 50.0, .Some(id(2)), 3) == rect(0.0, 0.0, 120.0, 50.0)
+    assert l.nodes.len() == 2
+    assert l.nodes[0].parent == .Some(id(2))
+    assert l.nodes[0].group == 3
+    assert l.window_rect(id(2)) == .Some(rect(130.0, 0.0, 100.0, 50.0))
+    l.insert_window(id(1), 120.0, 50.0, .Some(id(1)), 3)
+    assert l.nodes[0].parent == .None
+}
+
+test "growing a tile pushes only the tiles it crowds" {
+    let l = small()
+    l.insert_window(id(1), 100.0, 50.0, .None, 0)
+    l.insert_window(id(2), 100.0, 50.0, .None, 0)
+    l.insert_window(id(3), 100.0, 50.0, .None, 0)
+    l.insert_window(id(4), 100.0, 50.0, .None, 0)
+    // Wider: 2 moves right, 3 has no room left in the row and moves down.
+    assert l.resize_window(id(1), 140.0, 50.0) == .Some(rect(0.0, 0.0, 140.0, 50.0))
+    assert l.window_rect(id(2)) == .Some(rect(150.0, 0.0, 100.0, 50.0))
+    assert l.window_rect(id(3)) == .Some(rect(220.0, 60.0, 100.0, 50.0))
+    assert l.window_rect(id(4)) == .Some(rect(0.0, 60.0, 100.0, 50.0))
+    // Taller: only 4 below it moves.
+    assert l.resize_window(id(1), 140.0, 70.0) == .Some(rect(0.0, 0.0, 140.0, 70.0))
+    assert l.window_rect(id(4)) == .Some(rect(0.0, 80.0, 100.0, 50.0))
+    assert l.window_rect(id(3)) == .Some(rect(220.0, 60.0, 100.0, 50.0))
+    // Smaller: nothing else moves.
+    assert l.resize_window(id(1), 10.0, 10.0) == .Some(rect(0.0, 0.0, 10.0, 10.0))
+    assert l.window_rect(id(2)) == .Some(rect(150.0, 0.0, 100.0, 50.0))
+    assert l.resize_window(id(9), 10.0, 10.0) == .None
+    assert broken_invariant(l) == .None
+}
+
+test "a tile that outgrows its row moves and leaves the others in place" {
+    let l = small()
+    l.insert_window(id(1), 100.0, 50.0, .None, 0)
+    l.insert_window(id(2), 100.0, 50.0, .None, 0)
+    assert l.resize_window(id(2), 300.0, 50.0) == .Some(rect(0.0, 60.0, 300.0, 50.0))
+    assert l.window_rect(id(1)) == .Some(rect(0.0, 0.0, 100.0, 50.0))
+    assert broken_invariant(l) == .None
+}
+
+test "removal keeps the other tiles, hands children up and frees the space" {
+    let l = small()
+    l.insert_window(id(1), 100.0, 50.0, .None, 0)
+    l.insert_window(id(2), 100.0, 50.0, .Some(id(1)), 0)
+    l.insert_window(id(3), 100.0, 50.0, .Some(id(2)), 0)
+    assert l.remove_window(id(2))
+    assert !l.remove_window(id(2))
+    assert l.nodes.len() == 2
+    assert l.window_rect(id(1)) == .Some(rect(0.0, 0.0, 100.0, 50.0))
+    assert l.window_rect(id(2)) == .None
+    assert l.window_rect(id(3)) == .Some(rect(220.0, 0.0, 100.0, 50.0))
+    assert l.nodes[1].parent == .Some(id(1))
+    assert l.insert_window(id(4), 100.0, 50.0, .None, 0) == rect(110.0, 0.0, 100.0, 50.0)
+}
+
+test "a row emptied between two others is filled again" {
+    let l = small()
+    for i in 1..=3u64 { l.insert_window(id(i), 300.0, 50.0, .None, 0) }
+    assert l.remove_window(id(2))
+    // Too tall for the free row.
+    assert l.insert_window(id(4), 300.0, 51.0, .None, 0) == rect(0.0, 180.0, 300.0, 51.0)
+    assert l.insert_window(id(5), 300.0, 50.0, .None, 0) == rect(0.0, 60.0, 300.0, 50.0)
+    assert broken_invariant(l) == .None
+}
+
+test "the overlap and gap checks see planted faults" {
+    let l = small()
+    l.insert_window(id(1), 100.0, 50.0, .None, 0)
+    l.insert_window(id(2), 100.0, 50.0, .None, 0)
+    l.nodes[1].rect.x = 109.0
+    assert !l.has_overlap()
+    assert !l.respects_gap()
+    l.nodes[1].rect.x = 99.0
+    assert l.has_overlap()
+}
+
+test "hit test gives local coordinates and misses the gap" {
+    let l = small()
+    assert l.hit_test(0.0, 0.0) == .None
+    assert l.bounds() == .None
+    l.insert_window(id(1), 100.0, 50.0, .None, 0)
+    l.insert_window(id(2), 100.0, 50.0, .None, 0)
+    assert l.hit_test(115.0, 7.0) == .Some(CanvasHit { win_id: id(2), local_x: 5.0, local_y: 7.0 })
+    assert l.hit_test(110.0, 0.0) == .Some(CanvasHit { win_id: id(2), local_x: 0.0, local_y: 0.0 })
+    assert l.hit_test(100.0, 0.0) == .None
+    assert l.hit_test(105.0, 7.0) == .None
+}
+
+test "camera maps world to screen and back exactly" {
+    let cam = Camera { x: 100.0, y: -40.0, zoom: 0.5 }
+    assert cam.world_to_screen(300.0, 60.0, 800.0, 600.0) == (500.0, 350.0)
+    assert cam.screen_to_world(500.0, 350.0, 800.0, 600.0) == (300.0, 60.0)
+}
+
+test "zoom keeps the hovered point, pan follows the pointer" {
+    let cam = Camera { x: 100.0, y: -40.0, zoom: 0.5 }
+    let near = cam.zoom_at(4.0, 500.0, 350.0, 800.0, 600.0)
+    assert near == Camera { x: 250.0, y: 35.0, zoom: 2.0 }
+    assert near.screen_to_world(500.0, 350.0, 800.0, 600.0) == (300.0, 60.0)
+    assert cam.zoom_at(0.0, 500.0, 350.0, 800.0, 600.0) == cam
+    let moved = cam.pan(30.0, -20.0)
+    assert moved.screen_to_world(530.0, 330.0, 800.0, 600.0) == (300.0, 60.0)
+}
+
+test "fit shows every tile, focus is one to one, and screen hits resolve" {
+    let l = small()
+    assert l.fit_camera(800.0, 600.0, 20.0) == Camera { x: 0.0, y: 0.0, zoom: 1.0 }
+    l.insert_window(id(1), 100.0, 50.0, .None, 0)
+    // Never magnified.
+    assert l.fit_camera(800.0, 600.0, 20.0) == Camera { x: 50.0, y: 25.0, zoom: 1.0 }
+    l.insert_window(id(2), 1520.0, 550.0, .None, 0)
+    let cam = l.fit_camera(800.0, 600.0, 20.0)
+    assert cam == Camera { x: 760.0, y: 305.0, zoom: 0.5 }
+    assert cam.world_to_screen(0.0, 0.0, 800.0, 600.0) == (20.0, 147.5)
+    assert cam.world_to_screen(1520.0, 610.0, 800.0, 600.0) == (780.0, 452.5)
+    assert l.fit_camera(10.0, 10.0, 20.0).zoom == 0.05
+    assert l.hit_test_screen(cam, 25.0, 150.0, 800.0, 600.0) == .Some(CanvasHit { win_id: id(1), local_x: 10.0, local_y: 5.0 })
+    assert l.hit_test_screen(cam, 5.0, 5.0, 800.0, 600.0) == .None
+    let focus = Camera { x: 760.0, y: 335.0, zoom: 1.0 }
+    assert l.focus_camera(id(2)) == .Some(focus)
+    assert l.hit_test_screen(focus, 400.0, 300.0, 800.0, 600.0) == .Some(CanvasHit { win_id: id(2), local_x: 760.0, local_y: 275.0 })
+    assert l.focus_camera(id(9)) == .None
+}
+
+priv fn quarter(mut t: std.Tape, lo: i64, hi: i64) -> f64 { t.int_span(lo, hi).to_f64() * 0.1 }
+
+test "random walks keep every invariant" {
+    verify.property(name: "canvas_walk", seed: 20261223, trials: 300) { mut t =>
+        let l = CanvasLayout.new(CanvasConfig {
+            gap: quarter(mut t, 0, 400),
+            max_row_width: quarter(mut t, 0, 9000),
+            default_w: 120.3,
+            default_h: 80.7,
+        })
+        let held = true
+        for _ in 0..t.uint_span(1, 30) {
+            let win = id(t.uint_span(1, 8))
+            let w = quarter(mut t, -50, 5000)
+            let h = quarter(mut t, -50, 5000)
+            let before = l.nodes.len()
+            let was = l.window_rect(win)
+            match t.pick(5) {
+                0 => {
+                    if l.remove_window(win) != was.is_some() || l.window_rect(win).is_some() { held = false }
+                }
+                1 => {
+                    if l.resize_window(win, w, h) != l.window_rect(win) || l.nodes.len() != before { held = false }
+                }
+                _ => {
+                    let parent: Option<WinId> = if t.bool() { .Some(id(t.uint_span(1, 8))) } else { .None }
+                    let got = l.insert_window(win, w, h, parent, 0)
+                    let grown: u64 = if was.is_some() { 0 } else { 1 }
+                    if l.window_rect(win) != .Some(got) || l.nodes.len() != before + grown { held = false }
+                }
+            }
+            if broken_invariant(l) != .None { held = false }
+        }
+        held
+    }
+}
+
+test "random zooms keep the hovered point and fit shows every tile" {
+    verify.property(name: "canvas_camera", seed: 20261224, trials: 300) { mut t =>
+        let cam = Camera { x: quarter(mut t, -90000, 90000), y: quarter(mut t, -90000, 90000), zoom: quarter(mut t, 1, 50) }
+        let sx = quarter(mut t, 0, 19200)
+        let sy = quarter(mut t, 0, 10800)
+        let (wx, wy) = cam.screen_to_world(sx, sy, 1920.0, 1080.0)
+        let (bx, by) = cam.world_to_screen(wx, wy, 1920.0, 1080.0)
+        let zoomed = cam.zoom_at(quarter(mut t, 1, 50), sx, sy, 1920.0, 1080.0)
+        let (zx, zy) = zoomed.screen_to_world(sx, sy, 1920.0, 1080.0)
+        let held = close_to(bx, sx) && close_to(by, sy) && close_to(zx, wx) && close_to(zy, wy)
+        let l = CanvasLayout.new(CanvasConfig {})
+        for i in 1..=t.uint_span(1, 8) {
+            l.insert_window(id(i), quarter(mut t, 10, 30000), quarter(mut t, 10, 20000), .None, 0)
+        }
+        let fit = l.fit_camera(1920.0, 1080.0, 16.0)
+        for i in 0..l.nodes.len() {
+            let r = l.nodes[i].rect
+            let (left, top) = fit.world_to_screen(r.x, r.y, 1920.0, 1080.0)
+            let (right, bottom) = fit.world_to_screen(r.x + r.w, r.y + r.h, 1920.0, 1080.0)
+            if left < 15.999 || top < 15.999 || right > 1904.001 || bottom > 1064.001 { held = false }
+        }
+        held
+    }
+}
+
+// Exhaustive check: the real layout code over every order of insert, resize and remove.
+
+/// One tile of a model state.
+@derive(Copy, std.Eq, std.Hash)
+priv struct Cell {
+    priv win: u64
+    priv parent: Option<u64>
+    priv x: f64
+    priv y: f64
+    priv w: f64
+    priv h: f64
+}
+
+/// The tiles in stored order, and whether the last call broke its own postcondition.
+@derive(std.Eq, std.Hash)
+priv struct CanvasState {
+    priv cells: Vec<Cell>
+    priv bad_call: bool
+}
+
+@derive(Copy, std.Eq, std.Hash)
+priv enum CanvasAct {
+    Insert { win: u64, size: u64, parent: Option<u64> },
+    Resize { win: u64, size: u64 },
+    Remove { win: u64 },
+}
+
+/// `windows` windows, each at any of the first `sizes` of `MODEL_SIZES`, inserted with every other
+/// window as parent when `parents`. `skip_reflow` plants a resize that moves nothing.
+@derive(Copy)
+priv struct CanvasModel {
+    priv windows: u64
+    priv sizes: u64
+    priv parents: bool
+    priv skip_reflow: bool
+}
+
+priv const MODEL_SIZES: [(f64, f64); 3] = [(9.0, 5.0), (5.0, 11.0), (4.0, 4.0)]
+
+/// The layout of `s` with every tile moved down by `shift`.
+priv fn load_layout(s: CanvasState, shift: f64) -> CanvasLayout {
+    let l = CanvasLayout.new(CanvasConfig { gap: 2.0, max_row_width: 17.0, default_w: 4.0, default_h: 4.0 })
+    for c in s.cells {
+        let parent: Option<WinId> = if c.parent is .Some(p) { .Some(id(p)) } else { .None }
+        l.nodes.push(TileNode { win_id: id(c.win), rect: rect(c.x, c.y + shift, c.w, c.h), parent, group: 0 })
+    }
+    l
+}
+
+/// The state of `l`, moved up so its topmost tile stands at zero. Every call treats two layouts that
+/// differ by a vertical shift alike (`step` checks it), so one of them stands for all.
+priv fn save_layout(l: CanvasLayout, bad_call: bool) -> CanvasState {
+    let top: f64 = if l.bounds() is .Some(b) { b.y } else { 0.0 }
+    let cells: Vec<Cell> = []
+    for n in l.nodes {
+        let parent: Option<u64> = if n.parent is .Some(p) { .Some(p.raw) } else { .None }
+        cells.push(Cell { win: n.win_id.raw, parent, x: n.rect.x, y: n.rect.y - top, w: n.rect.w, h: n.rect.h })
+    }
+    CanvasState { cells, bad_call }
+}
+
+/// Whether every tile of `before` other than `win` still stands in `after`; in the same place too
+/// when `still`.
+priv fn others_kept(before: CanvasLayout, after: CanvasLayout, win: WinId, still: bool) -> bool {
+    for n in before.nodes {
+        if n.win_id != win {
+            let .Some(r) = after.window_rect(n.win_id) else { return false }
+            if r.w != n.rect.w || r.h != n.rect.h || (still && r != n.rect) { return false }
+        }
+    }
+    true
+}
+
+/// `a` run on `s` moved down by `shift`, with its postcondition checked; `None` when not legal.
+priv fn CanvasModel.apply(m: CanvasModel, s: CanvasState, a: CanvasAct, shift: f64) -> Option<CanvasState> {
+    let before = load_layout(s, shift)
+    let l = load_layout(s, shift)
+    match a {
+        .Insert { win, size, parent } => {
+            let (w, h) = MODEL_SIZES[size]
+            let near: Option<WinId> = if parent is .Some(p) { .Some(id(p)) } else { .None }
+            let fresh = before.window_rect(id(win)).is_none()
+            let got = l.insert_window(id(win), w, h, near, 0)
+            let ok = l.window_rect(id(win)) == .Some(got) && got.w == w && got.h == h
+                && others_kept(before, l, id(win), fresh)
+            .Some(save_layout(l, !ok))
+        }
+        .Resize { win, size } => {
+            let (w, h) = MODEL_SIZES[size]
+            let .Some(old) = before.window_rect(id(win)) else { return .None }
+            if m.skip_reflow {
+                for i in 0..l.nodes.len() {
+                    if l.nodes[i].win_id == id(win) { l.nodes[i].rect = rect(old.x, old.y, w, h) }
+                }
+                return .Some(save_layout(l, false))
+            }
+            let got = l.resize_window(id(win), w, h)
+            let ok = got == .Some(rect(old.x, old.y, w, h))
+                || (got == l.window_rect(id(win)) && old.x + w > l.config.max_row_width && others_kept(before, l, id(win), true))
+            .Some(save_layout(l, !(ok && others_kept(before, l, id(win), false))))
+        }
+        .Remove { win } => {
+            if !l.remove_window(id(win)) { return .None }
+            let ok = l.window_rect(id(win)).is_none() && l.nodes.len() + 1 == before.nodes.len()
+                && others_kept(before, l, id(win), true)
+            .Some(save_layout(l, !ok))
+        }
+    }
+}
+
+impl verify.Named<CanvasAct> for CanvasModel {
+    fn action_name(_m: Self, a: CanvasAct) -> str {
+        match a {
+            .Insert { win, size, parent } => "insert $win size $size parent ${parent.unwrap_or(0)}",
+            .Resize { win, size } => "resize $win size $size",
+            .Remove { win } => "remove $win",
+        }
+    }
+}
+
+impl verify.Model<CanvasState, CanvasAct> for CanvasModel {
+    fn init(_m: Self, mut out: Vec<CanvasState>) { out.push(CanvasState { cells: [], bad_call: false }) }
+
+    fn actions(m: Self, _s: CanvasState, mut out: Vec<CanvasAct>) {
+        for win in 1..=m.windows {
+            out.push(.Remove { win })
+            for size in 0..m.sizes {
+                out.push(.Resize { win, size })
+                out.push(.Insert { win, size, parent: .None })
+                for p in 1..=m.windows {
+                    if m.parents && p != win { out.push(.Insert { win, size, parent: .Some(p) }) }
+                }
+            }
+        }
+    }
+
+    fn step(m: Self, s: CanvasState, a: CanvasAct) -> Option<CanvasState> {
+        let .Some(next) = m.apply(s, a, 0.0) else { return .None }
+        let .Some(shifted) = m.apply(s, a, 64.0) else { return .None }
+        if shifted != next { next.bad_call = true }
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: CanvasState, mut broken: Vec<verify.FailureId>) {
+        if s.bad_call { broken.push(verify.FailureId.invariant("layout", .Custom("postcondition"))) }
+        if broken_invariant(load_layout(s, 0.0)) is .Some(what) {
+            broken.push(verify.FailureId.invariant("layout", .Custom(what)))
+        }
+    }
+}
+
+test "every reachable layout of two windows with parents keeps every invariant" {
+    let sp = verify.spec<CanvasModel, CanvasState, CanvasAct>(CanvasModel { windows: 2, sizes: 3, parents: true, skip_reflow: false })
+    let space = sp.explore(.{ name: "canvas_parents" })
+    assert space.is_exhausted()
+}
+
+test "every reachable layout of three windows keeps every invariant" {
+    let sp = verify.spec<CanvasModel, CanvasState, CanvasAct>(CanvasModel { windows: 3, sizes: 2, parents: false, skip_reflow: false })
+    let space = sp.explore(.{ name: "canvas_three" })
+    assert space.is_exhausted()
+}
+
+test "three windows with parents keep every invariant for five calls" {
+    // A parent chain can walk down the canvas forever, so this space has no end; the depth bounds it.
+    let sp = verify.spec<CanvasModel, CanvasState, CanvasAct>(CanvasModel { windows: 3, sizes: 3, parents: true, skip_reflow: false })
+    let proof = sp.try_explore(.{ name: "canvas_three_parents", max_depth: .Some(5) }).verdict
+    assert proof is .Bounded { reason: .MaxDepth, states: n, .. } && n > 10000
+}
+
+test "the model check catches a resize that does not reflow" {
+    let mutant = verify.spec<CanvasModel, CanvasState, CanvasAct>(CanvasModel { windows: 2, sizes: 3, parents: true, skip_reflow: true })
+    let proof = mutant.try_explore(.{ name: "canvas" }).verdict
+    verify.assert_all_break([
+        verify.breaks("skip_reflow", proof, op: .Some("layout"), kind: .Some(.Custom("overlap"))),
+    ])
+}

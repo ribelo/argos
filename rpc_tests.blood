@@ -1,0 +1,385 @@
+namespace argos
+
+/// Records every side effect that reaches a mock, in order.
+priv service RpcCalls {
+    fn add(call: str)
+    fn take() -> Vec<str>
+}
+
+priv layer RpcCalls.Memory: RpcCalls {
+    let calls: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    fn add(call: str) {
+        calls.with_mutex(|mut c: Vec<str>| { c.push(call.clone()) })
+    }
+    fn take() -> Vec<str> {
+        calls.with_mutex(|mut c: Vec<str>| -> Vec<str> { std.mem.take(mut c) })
+    }
+}
+
+/// Two mapped windows, 1 and 2, whose frames are 5x3 gradients with varying alpha.
+priv layer WindowBackend.Mock: WindowBackend needs { RpcCalls } {
+    fn list_windows() -> Vec<WindowInfo> fails { ArgosError } { [mock_window(1), mock_window(2)] }
+    fn window_damage_seq(win_id: WinId) -> u64 fails { ArgosError } {
+        check_mock_window(win_id)?
+        40 + win_id.raw
+    }
+    fn capture_frame(win_id: WinId, include_popups: bool) -> CapturedFrame fails { ArgosError } {
+        check_mock_window(win_id)?
+        RpcCalls.add("capture ${win_id.raw} popups=$include_popups")
+        mock_frame(win_id.raw)
+    }
+    fn inject_text(win_id: WinId, text: str) fails { ArgosError } {
+        check_mock_window(win_id)?
+        RpcCalls.add("text ${win_id.raw} $text")
+    }
+    fn inject_key(win_id: WinId, key: str, mods: Vec<str>, action: str) fails { ArgosError } {
+        check_mock_window(win_id)?
+        RpcCalls.add("key ${win_id.raw} ${std.text.join(mods, "+")} $key $action")
+    }
+    fn inject_pointer(params: PointerParams) fails { ArgosError } {
+        check_mock_window(WinId { raw: params.win_id })?
+        RpcCalls.add("pointer ${params.win_id} ${params.kind} ${params.button}")
+    }
+    fn clipboard_get(mime: str) -> ClipboardResult fails { ArgosError } {
+        if mime == "image/png" {
+            fail .Timeout { op: "clipboard_get" }
+        }
+        ClipboardResult { mime: mime.clone(), text: "zażółć", available_mimes: [mime.clone()] }
+    }
+    fn clipboard_set(mime: str, text: str) fails { ArgosError } { RpcCalls.add("clipboard $mime $text") }
+}
+
+priv layer ProcessSpawner.Mock: ProcessSpawner needs { RpcCalls } {
+    fn spawn(params: SpawnParams) -> SpawnResult fails { ArgosError } {
+        if params.argv[0] == "missing" {
+            fail .SpawnFailed { detail: "no such program" }
+        }
+        RpcCalls.add("spawn ${std.text.join(params.argv, " ")} isolate=${params.isolate_browser}")
+        SpawnResult { pid: 4242, profile_dir: .Some("/run/argos/profile") }
+    }
+    fn terminate_all() fails { ArgosError } { RpcCalls.add("terminate") }
+}
+
+priv fn check_mock_window(win_id: WinId) fails { ArgosError } {
+    if win_id.raw != 1 && win_id.raw != 2 {
+        fail .WindowNotFound { win_id: win_id.raw }
+    }
+}
+
+priv fn mock_window(win_id: u64) -> WindowInfo {
+    WindowInfo {
+        win_id,
+        pid: 100,
+        app_id: "foot",
+        title: "term $win_id",
+        parent_win_id: .None,
+        width: 5,
+        height: 3,
+        canvas_x: 0.0,
+        canvas_y: 0.0,
+        damage_seq: 40 + win_id,
+        mapped: true,
+        human_control: false,
+        popup_count: 0,
+        subsurface_count: 0,
+    }
+}
+
+priv fn mock_frame(win_id: u64) -> CapturedFrame {
+    let rgba: Vec<u8> = []
+    for i in 0..15 {
+        rgba.push((i * 16).to_u8())
+        rgba.push((255 - i * 7).to_u8())
+        rgba.push((win_id * 50).to_u8())
+        rgba.push((255 - i % 3 * 60).to_u8())
+    }
+    CapturedFrame { width: 5, height: 3, damage_seq: 40 + win_id, rgba }
+}
+
+priv fn test_dispatcher() -> ArgosDispatcher {
+    let meta = ArgosSessionMeta {
+        session: "s1",
+        wayland_display: "wayland-argos-s1",
+        rpc_socket: "/run/argos/s1/rpc.sock",
+        runtime_dir: "/run/argos/s1",
+    }
+    ArgosDispatcher { meta, takeover: TakeoverState.new() }
+}
+
+priv fn call(mut d: ArgosDispatcher, method: str, params: str) -> jsonrpc.Response
+    needs { WindowBackend, ProcessSpawner, std.sys.Fs }
+    fails { jsonrpc.Error }
+{
+    let request = jsonrpc.encode_request(jsonrpc.Request.with_params_raw(.Int { value: 7 }, method.clone(), params.clone())?)?
+    let response = jsonrpc.parse_response(d.handle_json(request))?
+    assert response.id == .Int { value: 7 }
+    response
+}
+
+/// Error code of the reply, or 0 for a success.
+priv fn call_code(mut d: ArgosDispatcher, method: str, params: str) -> i32
+    needs { WindowBackend, ProcessSpawner, std.sys.Fs }
+    fails { jsonrpc.Error }
+{
+    reply_code(call(mut d, method, params)?)
+}
+
+priv fn reply_code(response: jsonrpc.Response) -> i32 {
+    match response.error() {
+        .Some(e) => e.code
+        .None => 0
+    }
+}
+
+priv fn raw_code(mut d: ArgosDispatcher, request: str) -> i32
+    needs { WindowBackend, ProcessSpawner, std.sys.Fs }
+    fails { jsonrpc.Error }
+{
+    reply_code(jsonrpc.parse_response(d.handle_json(request))?)
+}
+
+test "windows overlays the live takeover lock on backend metadata" {
+    provide { RpcCalls.Memory, WindowBackend.Mock, ProcessSpawner.Mock, std.sys.MemFs } {
+        let d = test_dispatcher()
+        let free: Vec<WindowInfo> = call(mut d, "windows", "{}")?.decode_result()?
+        assert free == [mock_window(1), mock_window(2)]
+
+        assert call_code(mut d, "human_control", r#"{"win_id":1,"active":true}"#)? == 0
+        let held: Vec<WindowInfo> = call(mut d, "windows", "{}")?.decode_result()?
+        assert held[0].human_control
+        assert !held[1].human_control
+        assert held[0].title == "term 1"
+
+        assert call_code(mut d, "human_control", r#"{"active":true}"#)? == 0
+        let all: Vec<WindowInfo> = call(mut d, "windows", "{}")?.decode_result()?
+        assert all[1].human_control
+    }
+}
+
+test "shot returns the exact pixels inline as PNG and WebP with one pixel hash" {
+    provide { RpcCalls.Memory, WindowBackend.Mock, ProcessSpawner.Mock, std.sys.MemFs } {
+        let d = test_dispatcher()
+        let want = mock_frame(1)
+        let png: ShotResult = call(mut d, "shot", r#"{"win_id":1}"#)?.decode_result()?
+        let webp: ShotResult = call(mut d, "shot", r#"{"win_id":1,"format":"webp","include_popups":false}"#)?.decode_result()?
+        let png_bytes = std.enc.base64_decode_vec(png.base64 ?? "", .Standard)?
+        let webp_bytes = std.enc.base64_decode_vec(webp.base64 ?? "", .Standard)?
+        assert image.inspect(png_bytes, image.Caps.default())?.format == .Png
+        assert image.inspect(webp_bytes, image.Caps.default())?.format == .Webp
+        assert image.decode(png_bytes, image.Caps.default())?.pixels == want.rgba
+        assert image.decode(webp_bytes, image.Caps.default())?.pixels == want.rgba
+
+        assert png.width == 5
+        assert png.height == 3
+        assert png.damage_seq == 41
+        assert png.format == "png"
+        assert webp.format == "webp"
+        assert png.out_path is .None
+        assert png.pixel_hash == hash_rgba_hex(want.rgba)
+        assert png.pixel_hash == webp.pixel_hash
+        assert RpcCalls.take() == ["capture 1 popups=true", "capture 1 popups=false"]
+
+        let other: ShotResult = call(mut d, "shot", r#"{"win_id":2}"#)?.decode_result()?
+        assert other.pixel_hash != png.pixel_hash
+    }
+}
+
+test "shot writes a cropped PNG to out_path instead of base64" {
+    provide { RpcCalls.Memory, WindowBackend.Mock, ProcessSpawner.Mock, std.sys.MemFs } {
+        let d = test_dispatcher()
+        let params = r#"{"win_id":1,"out_path":"/shot.png","crop":{"x":2,"y":1,"width":3,"height":2}}"#
+        let got: ShotResult = call(mut d, "shot", params)?.decode_result()?
+        assert got.base64 is .None
+        assert got.out_path == .Some("/shot.png")
+        assert got.width == 3
+        assert got.height == 2
+
+        let decoded = image.decode(std.sys.Fs.read("/shot.png")?, image.Caps.default())?
+        let src = mock_frame(1)
+        let want: Vec<u8> = []
+        for i in 28..40 {
+            want.push(src.rgba[i])
+        }
+        for i in 48..60 {
+            want.push(src.rgba[i])
+        }
+        assert decoded.w == 3
+        assert decoded.h == 2
+        assert decoded.pixels == want
+        assert got.pixel_hash == hash_rgba_hex(want)
+
+        assert call_code(mut d, "shot", r#"{"win_id":1,"out_path":"/no/such/dir/a.png"}"#)? == -32005
+    }
+}
+
+test "shot refuses bad crops, formats and windows before writing anything" {
+    provide { RpcCalls.Memory, WindowBackend.Mock, ProcessSpawner.Mock, std.sys.MemFs } {
+        let d = test_dispatcher()
+        let bad: [str; 6] = [
+            r#"{"win_id":1,"out_path":"/x","crop":{"x":3,"y":0,"width":3,"height":1}}"#,
+            r#"{"win_id":1,"out_path":"/x","crop":{"x":0,"y":3,"width":1,"height":1}}"#,
+            r#"{"win_id":1,"out_path":"/x","crop":{"x":0,"y":0,"width":0,"height":1}}"#,
+            r#"{"win_id":1,"out_path":"/x","crop":{"x":4294967295,"y":0,"width":4294967295,"height":1}}"#,
+            r#"{"win_id":1,"out_path":"/x","format":"jpeg"}"#,
+            r#"{"win_id":1,"out_path":""}"#,
+        ]
+        for params in bad {
+            assert call_code(mut d, "shot", params)? == jsonrpc.ERR_INVALID_PARAMS
+        }
+        assert call_code(mut d, "shot", r#"{"win_id":9,"out_path":"/x"}"#)? == -32001
+        assert !std.sys.Fs.exists("/x")?
+    }
+}
+
+test "a frame whose buffer does not match its size is a backend error" {
+    let short = CapturedFrame { width: 2, height: 2, damage_seq: 1, rgba: Vec.with_capacity(16) }
+    let outcome: Result<Vec<u8>, ArgosError> = try encode_shot_bytes(short, "png")
+    let .Err(e) = outcome else {
+        assert false
+        return
+    }
+    assert e.rpc_code() == -32005
+}
+
+priv const TEXT_1: str = r#"{"win_id":1,"text":"hi"}"#
+priv const KEY_1: str = r#"{"win_id":1,"key":"l","mods":["ctrl"]}"#
+priv const POINTER_1: str = r#"{"win_id":1,"kind":"click","x":1.0,"y":2.0}"#
+
+priv fn window_1_input_codes(mut d: ArgosDispatcher) -> Vec<i32>
+    needs { WindowBackend, ProcessSpawner, std.sys.Fs }
+    fails { jsonrpc.Error }
+{
+    [call_code(mut d, "type", TEXT_1)?, call_code(mut d, "key", KEY_1)?, call_code(mut d, "pointer", POINTER_1)?]
+}
+
+test "takeover of a window blocks agent input there only, and release restores it" {
+    provide { RpcCalls.Memory, WindowBackend.Mock, ProcessSpawner.Mock, std.sys.MemFs } {
+        let d = test_dispatcher()
+        assert call_code(mut d, "human_control", r#"{"win_id":1,"active":true}"#)? == 0
+        assert window_1_input_codes(mut d)? == [-32002, -32002, -32002]
+        assert RpcCalls.take().is_empty()
+
+        assert call_code(mut d, "type", r#"{"win_id":2,"text":"ok"}"#)? == 0
+        assert call_code(mut d, "key", r#"{"win_id":2,"key":"Return","action":"down"}"#)? == 0
+        assert call_code(mut d, "pointer", r#"{"win_id":2,"kind":"drag","x":0.0,"y":0.0,"to_x":3.0,"to_y":1.0}"#)? == 0
+        assert call_code(mut d, "shot", r#"{"win_id":1}"#)? == 0
+        assert RpcCalls.take() == ["text 2 ok", "key 2  Return down", "pointer 2 drag left", "capture 1 popups=true"]
+
+        assert call_code(mut d, "human_control", r#"{"win_id":1,"active":false}"#)? == 0
+        assert window_1_input_codes(mut d)? == [0, 0, 0]
+        assert RpcCalls.take() == ["text 1 hi", "key 1 ctrl l tap", "pointer 1 click left"]
+    }
+}
+
+test "session takeover covers every window and detaching releases all locks" {
+    provide { RpcCalls.Memory, WindowBackend.Mock, ProcessSpawner.Mock, std.sys.MemFs } {
+        let d = test_dispatcher()
+        d.takeover.set_attached(true)
+        assert call_code(mut d, "human_control", r#"{"win_id":1,"active":true}"#)? == 0
+        let state: HumanControlResult = call(mut d, "human_control", r#"{"active":true}"#)?.decode_result()?
+        assert state == HumanControlResult { human_attached: true, session_locked: true }
+        assert call_code(mut d, "type", r#"{"win_id":2,"text":"no"}"#)? == -32002
+
+        d.takeover.set_attached(false)
+        assert !d.takeover.human_attached
+        assert window_1_input_codes(mut d)? == [0, 0, 0]
+        assert call_code(mut d, "type", r#"{"win_id":2,"text":"yes"}"#)? == 0
+    }
+}
+
+test "locking twice needs one release, and a session release frees single windows too" {
+    let t = TakeoverState.new()
+    let one = WinId { raw: 1 }
+    t.apply_control(HumanControlParams { win_id: .Some(1), active: true })
+    t.apply_control(HumanControlParams { win_id: .Some(1), active: true })
+    t.apply_control(HumanControlParams { win_id: .Some(1), active: false })
+    assert !t.is_locked(one)
+
+    t.apply_control(HumanControlParams { win_id: .Some(1), active: true })
+    t.apply_control(HumanControlParams { active: true })
+    t.apply_control(HumanControlParams { win_id: .Some(1), active: false })
+    assert t.is_locked(one)
+    t.apply_control(HumanControlParams { win_id: .Some(1), active: true })
+    t.apply_control(HumanControlParams { active: false })
+    assert !t.is_locked(one)
+}
+
+test "clipboard, spawn and session_info reach their services" {
+    provide { RpcCalls.Memory, WindowBackend.Mock, ProcessSpawner.Mock, std.sys.MemFs } {
+        let d = test_dispatcher()
+        let clip: ClipboardResult = call(mut d, "clipboard_get", "{}")?.decode_result()?
+        assert clip.text == "zażółć"
+        assert clip.mime == "text/plain;charset=utf-8"
+        assert raw_code(mut d, r#"{"jsonrpc":"2.0","id":1,"method":"clipboard_get"}"#)? == 0
+        assert call_code(mut d, "clipboard_get", r#"{"mime":"image/png"}"#)? == -32003
+        assert call_code(mut d, "clipboard_set", r#"{"text":"copied"}"#)? == 0
+
+        let spawned: SpawnResult = call(mut d, "spawn", r#"{"argv":["foot","-e","sh"]}"#)?.decode_result()?
+        assert spawned == SpawnResult { pid: 4242, profile_dir: .Some("/run/argos/profile") }
+        assert call_code(mut d, "spawn", r#"{"argv":["missing"]}"#)? == -32004
+        assert RpcCalls.take() == ["clipboard text/plain;charset=utf-8 copied", "spawn foot -e sh isolate=true"]
+
+        d.takeover.set_attached(true)
+        let info: SessionInfoResult = call(mut d, "session_info", "{}")?.decode_result()?
+        assert info == SessionInfoResult {
+            session: "s1",
+            wayland_display: "wayland-argos-s1",
+            rpc_socket: "/run/argos/s1/rpc.sock",
+            runtime_dir: "/run/argos/s1",
+            window_count: 2,
+            human_attached: true,
+        }
+    }
+}
+
+test "protocol faults and bad params map to standard JSON-RPC codes" {
+    provide { RpcCalls.Memory, WindowBackend.Mock, ProcessSpawner.Mock, std.sys.MemFs } {
+        let d = test_dispatcher()
+        assert raw_code(mut d, r#"{"jsonrpc":"2.0","id":1,"#)? == jsonrpc.ERR_PARSE_ERROR
+        assert raw_code(mut d, "")? == jsonrpc.ERR_PARSE_ERROR
+        assert raw_code(mut d, r#"{"id":1,"method":"windows"}"#)? == jsonrpc.ERR_INVALID_REQUEST
+        assert raw_code(mut d, "[]")? == jsonrpc.ERR_INVALID_REQUEST
+        assert call_code(mut d, "no_such_method", "{}")? == jsonrpc.ERR_METHOD_NOT_FOUND
+        assert raw_code(mut d, r#"{"jsonrpc":"2.0","id":1,"method":"type"}"#)? == jsonrpc.ERR_INVALID_PARAMS
+
+        let bad: [(str, str); 9] = [
+            ("type", r#"{"win_id":1}"#),
+            ("type", r#"{"win_id":"1","text":"x"}"#),
+            ("key", r#"{"win_id":1,"key":"a","action":"hold"}"#),
+            ("key", r#"{"win_id":1,"key":""}"#),
+            ("pointer", r#"{"win_id":1,"kind":"hover","x":0.0,"y":0.0}"#),
+            ("pointer", r#"{"win_id":1,"kind":"click","x":0.0,"y":0.0,"button":"side"}"#),
+            ("pointer", r#"{"win_id":1,"kind":"drag","x":0.0,"y":0.0,"to_x":1.0}"#),
+            ("spawn", r#"{"argv":[]}"#),
+            ("human_control", "{}"),
+        ]
+        for (method, params) in bad {
+            assert call_code(mut d, method, params)? == jsonrpc.ERR_INVALID_PARAMS
+        }
+        assert RpcCalls.take().is_empty()
+        assert call_code(mut d, "type", r#"{"win_id":9,"text":"x"}"#)? == -32001
+    }
+}
+
+test "notifications run unanswered and a batch answers only its requests" {
+    provide { RpcCalls.Memory, WindowBackend.Mock, ProcessSpawner.Mock, std.sys.MemFs } {
+        let d = test_dispatcher()
+        let note = r#"{"jsonrpc":"2.0","method":"type","params":{"win_id":1,"text":"n"}}"#
+        assert d.handle_json(note) == ""
+        assert d.handle_json("[$note,$note]") == ""
+        assert RpcCalls.take().len() == 3
+
+        let first = r#"{"jsonrpc":"2.0","id":"a","method":"type","params":{"win_id":2,"text":"b"}}"#
+        let last = r#"{"jsonrpc":"2.0","id":2,"method":"nope"}"#
+        let reply = d.handle_json("[$note,$first,$note,$last,$note]")
+        let .Batch { responses } = jsonrpc.parse_response_packet(reply)? else {
+            assert false
+            return
+        }
+        assert responses.len() == 2
+        assert responses[0].id == .Str { value: "a" }
+        assert responses[0].is_ok()
+        assert responses[1].id == .Int { value: 2 }
+        assert reply_code(responses[1]) == jsonrpc.ERR_METHOD_NOT_FOUND
+    }
+}
