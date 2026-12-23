@@ -552,7 +552,7 @@ async function openWindows(session: Session, agents: Agent[], url: string, termi
   for (const agent of agents) {
     const page = new URL("/", url);
     page.search = new URLSearchParams({ user: agent.name, color: agent.color, gate: agent.name === GATED ? "1" : "0" }).toString();
-    await session.run("spawn", "google-chrome-stable", `--app=${page}`, "--window-size=900,560",
+    await session.run("spawn", "google-chrome-stable", page.toString(), "--window-size=900,560",
       "--disable-extensions", "--disable-background-networking", "--disable-component-update", "--disable-sync");
     // The page names its state in the title once a frame shows it.
     agent.win = await session.waitWindow(`| ${agent.name} | ${agent.name === GATED ? "GATE" : "LIVE"}`);
