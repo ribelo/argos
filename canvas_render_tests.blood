@@ -576,3 +576,17 @@ test "resizing refits an untouched overview and keeps any other camera" {
     taken.on_resize(1920, 1080, l)
     assert taken.camera == Camera { x: 400.0, y: 300.0, zoom: 1.0 }
 }
+
+test "downscaling preserves exact blue channel at fractional zoom (no green->blue bleed)" {
+    // Regression test for LANE_BYTES mask bleed in average(): odd green values at fractional zoom
+    // must never leak fractional green bits into the blue channel.
+    let samples: [(u8, u8, u8); 3] = [(30, 35, 38), (217, 204, 197), (46, 56, 60)]
+    for (r, g, b) in samples {
+        let src = painted(120, 80) { _, _ => (r, g, b, 255) }
+        let tile = tile_of(1, CanvasRect { x: 0.0, y: 0.0, w: 120.0, h: 80.0 }, move src)
+        let cam = Camera { x: 60.0, y: 40.0, zoom: 0.37 }
+        let out = render_canvas(80, 60, cam, [tile], CanvasTheme {})
+        let (or, og, ob, oa) = pixel(out, 40, 30)
+        assert or == r && og == g && ob == b && oa == 255
+    }
+}

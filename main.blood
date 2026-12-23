@@ -1,5 +1,5 @@
-/// The `argos` program: runs a session daemon, sends one request to a running one, shows one in a window, or
-/// exports a journal.
+/// The `argos` program: runs a session daemon, sends one request to a running one, shows sessions in a window or
+/// records them as a film, or exports a journal.
 namespace argos
 
 priv const EXIT_FAILURE: u8 = 1
@@ -53,6 +53,31 @@ pub fn main() -> u8
                 })?
             })
         }
+        .AttachAll { runtime_dir, sessions, fps, width, height, display } => provide { bwl.ScmSys } {
+            finish(try {
+                run_attach_multi(MultiSessionAttachConfig {
+                    sessions: discover_session_targets(runtime_root(runtime_dir)?, sessions)?,
+                    host_display: display.clone(),
+                    fps,
+                    width,
+                    height,
+                })?
+            })
+        }
+        .RecordCanvas { runtime_dir, sessions, storyboard_path, out_mp4, fps, width, height, duration_ms } => finish(try {
+            run_record_canvas(RecordCanvasConfig {
+                sessions: discover_session_targets(runtime_root(runtime_dir)?, sessions)?,
+                storyboard_path: match storyboard_path {
+                    .Some(path) => .Some(absolute_path(path))
+                    .None => .None
+                },
+                out_mp4: absolute_path(out_mp4),
+                fps,
+                width,
+                height,
+                duration_ms,
+            })?
+        })
         .ExportScript { journal_path } => finish(try export_script(journal_path))
         _ => match (try send_command(command)) {
             .Ok(true) => 0
@@ -89,6 +114,14 @@ priv fn absolute_path(path: str) -> str needs { std.sys.Env } {
     std.path.join(std.sys.Env.var("PWD") ?? "", path)
 }
 
+/// Where the session directories are, as a daemon in another directory sees it.
+priv fn runtime_root(runtime_dir: Option<str>) -> str needs { std.sys.Env } fails { ArgosError } {
+    match runtime_dir {
+        .Some(root) => absolute_path(root)
+        .None => default_runtime_root()?
+    }
+}
+
 /// Runs the daemon of `session` until `argos stop`, SIGTERM or SIGINT. `runtime_dir` holds the session directories.
 priv fn serve_session(session: str, runtime_dir: Option<str>)
     needs {
@@ -97,10 +130,7 @@ priv fn serve_session(session: str, runtime_dir: Option<str>)
     }
     fails { ArgosError }
 {
-    let paths = match runtime_dir {
-        .Some(root) => SessionPaths.resolve(session, absolute_path(root))?
-        .None => default_session_paths(session)?
-    }
+    let paths = SessionPaths.resolve(session, runtime_root(runtime_dir)?)?
     // Watched from before the first child and socket exist, so that a signal always cleans up both.
     let signals = std.sys.Signals.open([.Int, .Term]) catch { e => fail io_error("watch signals", e) }
     defer { std.sys.Signals.close(move signals) ?? () }
@@ -165,6 +195,6 @@ priv fn command_socket(command: CliCommand) -> str needs { std.sys.Env } fails {
         | .WaitIdle { session, socket, .. } | .WaitWindow { session, socket, .. }
         | .ClipboardGet { session, socket, .. } | .ClipboardSet { session, socket, .. }
         | .Handoff { session, socket, .. } | .Spawn { session, socket, .. } => resolve_rpc_socket(session, socket)?
-        .Start { .. } | .ExportScript { .. } => fail .InvalidParams { detail: "the command has no socket" }
+        .Start { .. } | .AttachAll { .. } | .RecordCanvas { .. } | .ExportScript { .. } => fail .InvalidParams { detail: "the command has no socket" }
     }
 }

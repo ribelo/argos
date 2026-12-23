@@ -1,0 +1,376 @@
+/// Tests of the canvas of several sessions, with live daemons that run `foot`.
+namespace argos
+
+priv fn target_names(root: str, names: [str]) -> Vec<str> needs { std.sys.Fs } fails { ArgosError } {
+    let names_found: Vec<str> = []
+    for target in discover_session_targets(root, names)? {
+        assert target.admin_socket == SessionPaths.resolve(target.session, root)?.admin_socket
+        names_found.push(target.session.clone())
+    }
+    names_found
+}
+
+test "sessions are discovered by their admin sockets, in the order of their names" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("argos-f")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        assert target_names(std.path.join(root, "missing"), [])? == []
+        for name in ["s2", "s10", "a", "not a session", "ended"] {
+            std.sys.Fs.make_dir_all(std.path.join(root, name))?
+            if name != "ended" {
+                std.sys.write_text(std.path.join(root, "$name/admin.sock"), "")?
+            }
+        }
+        std.sys.write_text(std.path.join(root, "file"), "")?
+        assert target_names(root, [])? == ["a", "s10", "s2"]
+        // Sessions the caller names keep his order, whether they run or not.
+        assert target_names(root, ["s2", "ended"])? == ["s2", "ended"]
+        assert (try target_names(root, ["../a"])) is .Err(.InvalidParams { .. })
+    }
+}
+
+test "windows of different sessions never share an ID, and IDs lead back to their session" {
+    for (row, win_id) in [(0u64, 1u64), (1, 1), (2, 77), (40, 4_294_967_296)] {
+        assert split_scene_id(scene_id(row, win_id)) == (row, win_id)
+    }
+    assert scene_id(0, 1) != scene_id(1, 1)
+}
+
+test "a dimmed frame is grey, darker than its lights and still opaque" {
+    let rgba: Vec<u8> = [255, 255, 255, 255, 0, 0, 0, 255, 255, 0, 0, 255, 0, 200, 0, 90]
+    let frame = CapturedFrame { width: 4, height: 1, damage_seq: 3, rgba }
+    dim_frame(mut frame)
+    assert is_grey(frame.rgba)
+    assert frame.rgba[0] == 142 && frame.rgba[4] == 40 && frame.rgba[8] < 90
+    assert frame.rgba[3] == 255 && frame.rgba[15] == 90 && frame.damage_seq == 3
+}
+
+test "a film of an impossible shape, or of nothing, is refused" {
+    provide {
+        std.sys.Poll.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Signals.Live
+    } {
+        for (width, height, fps) in [(1919u32, 1080u32, 30u32), (1920, 0, 30), (1920, 1080, 0)] {
+            let config = RecordCanvasConfig { sessions: [], out_mp4: "/nonexistent/a.mp4", width, height, fps }
+            assert (try run_record_canvas(config)) is .Err(.InvalidParams { .. })
+        }
+        let nothing = try run_record_canvas(RecordCanvasConfig { sessions: [], out_mp4: "/nonexistent/a.mp4" })
+        assert nothing is .Err(.InvalidParams { detail }) && detail == "found no session to show"
+        let gone = AttachSessionTarget { session: "gone", admin_socket: "/nonexistent/gone/admin.sock" }
+        assert (try run_record_canvas(RecordCanvasConfig { sessions: [gone], out_mp4: "/nonexistent/a.mp4" }))
+            is .Err(.BackendError { .. })
+    }
+}
+
+/// Whether red, green and blue are equal in every pixel.
+priv fn is_grey(rgba: [u8]) -> bool {
+    for i in 0..rgba.len() / 4 {
+        if rgba[i * 4] != rgba[i * 4 + 1] || rgba[i * 4] != rgba[i * 4 + 2] { return false }
+    }
+    true
+}
+
+/// Starts a command of `argos` on a session under `root`.
+priv fn session_process(program: str, root: str, session: str, args: [str]) -> std.sys.IoChild
+    needs { std.sys.Process }
+    fails { std.sys.IoError }
+{
+    let argv: Vec<str> = [program.clone(), "--session", session.clone()]
+    for arg in args {
+        argv.push(arg.clone())
+    }
+    if args[0] == "start" {
+        argv.push("--runtime-dir")
+        argv.push(root.clone())
+    } else {
+        argv.push("--socket")
+        argv.push(std.path.join(root, "$session/agent.sock"))
+    }
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }
+    std.sys.spawn_io(std.sys.argv_command(argv), options)?
+}
+
+/// Shuts a daemon down, which must be a clean end.
+priv fn end_session(paths: SessionPaths, mut daemon: std.sys.IoChild)
+    needs { std.sys.Unix, std.sys.Net }
+    fails { ArgosError, std.sys.IoError }
+{
+    session_call(paths.admin_socket, "shutdown", "{}")?
+    assert daemon.wait_within(10_000_000_000)? is .Some(.Code { code: 0 })
+}
+
+priv fn session_call(socket: str, method: str, params_json: str) -> jsonrpc.Response
+    needs { std.sys.Unix, std.sys.Net }
+    fails { ArgosError }
+{
+    try {
+        let request = jsonrpc.Request.with_params_raw(.Int { value: 1 }, method.clone(), params_json.clone())?
+        jsonrpc.parse_response(send_rpc_line(socket, jsonrpc.encode_request(request)?)?)?
+    } catch {
+        jsonrpc.Error { message, .. } => fail .BackendError { detail: message.clone() }
+        _ => ?
+    }
+}
+
+/// Waits for the session to serve, and starts a `foot` in it that counts in color without end. Returns its window.
+priv fn start_counting_foot(paths: SessionPaths) -> WindowInfo
+    needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock }
+    fails { ArgosError, std.sys.IoError, jsonrpc.Error }
+{
+    for _ in 0..500 {
+        if std.sys.Fs.exists(paths.admin_socket)? {
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    let script = "i=0; while :; do i=$$((i+1)); printf '\\033[1;3%dm${paths.session} counts %d\\033[0m\\n' $$((i%6+1)) $$i; sleep 0.05; done"
+    let argv: Vec<str> = [
+        "foot", "--config", "/dev/null", "--override", "main.font=monospace:size=28", "--", "sh", "-c", script,
+    ]
+    let _: SpawnResult = session_call(paths.rpc_socket, "spawn", std.json.encode(SpawnParams { argv }))?.decode_result()?
+    let wait = std.json.encode(WaitWindowParams { app_id: .Some("foot"), timeout_ms: 20000 })
+    let foot: WindowInfo = session_call(paths.rpc_socket, "wait_window", wait)?.decode_result()?
+    // Until it drew some lines.
+    let damage = std.json.encode(WaitDamageParams { win_id: foot.win_id, since_seq: foot.damage_seq + 10, timeout_ms: 20000 })
+    session_call(paths.rpc_socket, "wait_damage", damage)?.decode_result()?
+}
+
+priv fn session_window(paths: SessionPaths) -> WindowInfo
+    needs { std.sys.Unix, std.sys.Net }
+    fails { ArgosError, jsonrpc.Error }
+{
+    let windows: Vec<WindowInfo> = session_call(paths.rpc_socket, "windows", "{}")?.decode_result()?
+    assert windows.len() == 1
+    windows[0].clone()
+}
+
+@timeout(ms: 90000)
+test "live: a session that ends turns grey while the other one stays live and can be taken over" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live
+    } {
+        let dir = std.r#test.TempDir.with_prefix("argos-m")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let program = std.path.join(dir.path(), "argos-bin")
+        build_argos(program, proof_path("argos-multi-isolation-db", dir.path()))?
+        let (s1, s2) = (SessionPaths.resolve("s1", dir.path())?, SessionPaths.resolve("s2", dir.path())?)
+        let one = session_process(program, dir.path(), "s1", ["start"])?
+        defer std.sys.IoChild.abort(move one)
+        let two = session_process(program, dir.path(), "s2", ["start"])?
+        defer std.sys.IoChild.abort(move two)
+        let foot_1 = start_counting_foot(s1)?
+        start_counting_foot(s2)?
+        let theme = CanvasTheme {}
+        let m = MultiSessionScene.connect(discover_session_targets(dir.path(), [])?, 64.0, 1280, 800)?
+        defer MultiSessionScene.close(move m)
+        m.refresh(.None)
+
+        assert m.rows.len() == 2 && m.tiles.len() == 2 && m.tiles[0].win_id != m.tiles[1].win_id
+        for at in 0..2 { assert m.rows[at].links.len() == 1 }
+        // Row 2 starts below the window of row 1 and the gap.
+        assert m.rows[0].y == 0.0 && m.rows[1].y == foot_1.canvas_y + foot_1.height.to_f64() + 64.0
+        assert m.tiles[1].rect.y >= m.tiles[0].rect.y + m.tiles[0].rect.h
+        assert !m.tiles[0].rect.overlaps(m.tiles[1].rect)
+        assert !is_grey(m.tiles[0].frame.rgba) && !is_grey(m.tiles[1].frame.rgba)
+        let view = m.draw(theme)
+        std.sys.Fs.write(proof_path("argos-m6-live.png", dir.path()), encode_shot_bytes(view, "png")?)?
+
+        // A camera on session 1 leaves the frame of session 2 as it is, until that comes into view.
+        let overview = m.ctrl.camera
+        m.ctrl.camera = Camera { x: 640.0, y: 100.0, zoom: 2.0 }
+        let old = (m.tiles[0].frame.damage_seq, m.tiles[1].frame.damage_seq)
+        for (paths, seq) in [(s1.clone(), old.0), (s2.clone(), old.1)] {
+            let next = std.json.encode(WaitDamageParams { win_id: 1, since_seq: seq })
+            let _: WindowInfo = session_call(paths.rpc_socket, "wait_damage", next)?.decode_result()?
+        }
+        m.refresh(.Some(m.viewed()))
+        assert m.tiles[0].frame.damage_seq > old.0 && m.tiles[1].frame.damage_seq == old.1
+        m.ctrl.camera = overview
+        m.refresh(.Some(m.viewed()))
+        assert m.tiles[1].frame.damage_seq > old.1
+
+        // A handoff in session 2 marks its window alone.
+        let asked = session_process(program, dir.path(), "s2", ["handoff", "1", "--reason", "look here"])?
+        defer std.sys.IoChild.abort(move asked)
+        for _ in 0..500 {
+            m.refresh(.None)
+            if m.tiles[1].human_control { break }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        assert m.tiles[1].human_control && !m.tiles[0].human_control
+        session_call(s2.admin_socket, "resume", std.json.encode(ResumeParams { win_id: 1 }))?
+        assert asked.wait_within(10_000_000_000)? is .Some(.Code { code: 0 })
+        m.refresh(.None)
+        assert !m.tiles[1].human_control
+
+        // The human clicks on the window of session 2: only that session is locked.
+        let middle = m.tiles[1].rect
+        let (x, y) = m.ctrl.camera.world_to_screen(middle.x + middle.w * 0.5, middle.y + middle.h * 0.5, 1280.0, 800.0)
+        let commands: Vec<AttachCommand> = []
+        m.ctrl.on_pointer_move(x, y, m.layout, mut commands)
+        m.ctrl.on_pointer_button(BTN_LEFT, true, m.layout, mut commands)
+        assert !m.run_commands(mut commands)
+        assert session_window(s2)?.human_control && !session_window(s1)?.human_control
+        m.refresh(.None)
+        assert m.ctrl.mode == .Takeover { win_id: scene_id(1, 1) }
+        assert m.tiles[1].win_id == scene_id(1, 1) && m.tiles[1].focused && m.tiles[1].human_control
+
+        end_session(s1, mut one)?
+        let (camera, seq) = (m.ctrl.camera, m.tiles[1].frame.damage_seq)
+        let damage = std.json.encode(WaitDamageParams { win_id: 1, since_seq: seq })
+        let _: WindowInfo = session_call(s2.rpc_socket, "wait_damage", damage)?.decode_result()?
+        m.refresh(.None)
+        assert m.rows[0].links.is_empty() && m.rows[1].links.len() == 1
+        assert m.tiles.len() == 2 && m.tiles[0].win_id == scene_id(0, 1)
+        assert is_grey(m.tiles[0].frame.rgba) && !is_grey(m.tiles[1].frame.rgba)
+        assert m.tiles[1].frame.damage_seq > seq
+        // The takeover of the living session goes on, and nothing moved.
+        assert m.ctrl.mode == .Takeover { win_id: scene_id(1, 1) } && m.ctrl.camera == camera
+
+        // Escape chord back, then a click on the dead window: no takeover of what is gone.
+        m.ctrl.on_modifiers(MOD_CTRL | MOD_SHIFT)
+        m.ctrl.on_key(KEY_ESC, true, m.layout, mut commands)
+        m.ctrl.on_modifiers(0)
+        assert !m.run_commands(mut commands) && !session_window(s2)?.human_control
+        let dead = m.tiles[0].rect
+        let (dx, dy) = m.ctrl.camera.world_to_screen(dead.x + 20.0, dead.y + 20.0, 1280.0, 800.0)
+        m.ctrl.on_pointer_move(dx, dy, m.layout, mut commands)
+        m.ctrl.on_pointer_button(BTN_LEFT, true, m.layout, mut commands)
+        assert m.ctrl.mode is .Takeover { .. }
+        assert !m.run_commands(mut commands) && m.ctrl.mode is .Overview
+        let after = m.draw(theme)
+        std.sys.Fs.write(proof_path("argos-m6-dead.png", dir.path()), encode_shot_bytes(after, "png")?)?
+        end_session(s2, mut two)?
+    }
+}
+
+@timeout(ms: 120000)
+test "live: record-canvas films two sessions through a storyboard as H.264" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Signals.Live, bwl.ScmSys,
+        bwl.SocketIo.Live
+    } {
+        let dir = std.r#test.TempDir.with_prefix("argos-r")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let program = std.path.join(dir.path(), "argos-bin")
+        build_argos(program, proof_path("argos-multi-record-db", dir.path()))?
+        let (s1, s2) = (SessionPaths.resolve("s1", dir.path())?, SessionPaths.resolve("s2", dir.path())?)
+        let film = proof_path("argos-m6-smoke.mp4", dir.path())
+        let one = session_process(program, dir.path(), "s1", ["start"])?
+        defer std.sys.IoChild.abort(move one)
+        let two = session_process(program, dir.path(), "s2", ["start"])?
+        defer std.sys.IoChild.abort(move two)
+        let foot = start_counting_foot(s1)?
+        start_counting_foot(s2)?
+        let (w, h) = (foot.width.to_f64(), foot.height.to_f64())
+        let storyboard = std.path.join(dir.path(), "storyboard.json")
+        let track = CameraTrack {
+            keyframes: [
+                CameraKeyframe { at_ms: 200, center_x: w * 0.5, center_y: h * 0.5, zoom: 1.0 },
+                CameraKeyframe { at_ms: 1800, center_x: w * 0.5, center_y: h + 32.0, zoom: 0.5 },
+            ],
+        }
+        std.sys.write_text(storyboard, std.json.encode(track))?
+        let config = RecordCanvasConfig {
+            sessions: discover_session_targets(dir.path(), [])?,
+            storyboard_path: .Some(storyboard),
+            out_mp4: film.clone(),
+            width: 1280,
+            height: 720,
+            duration_ms: 2000,
+        }
+        let start = monotonic_ms()
+        run_record_canvas(config)?
+        std.sys.Stdio.eprintln("recorded 2000 ms in ${monotonic_ms() - start} ms")
+        for paths in [s1.clone(), s2.clone()] {
+            let info: SessionInfoResult = session_call(paths.rpc_socket, "session_info", "{}")?.decode_result()?
+            assert !info.human_attached && !session_window(paths)?.human_control
+            for entry in std.sys.Fs.list(paths.runtime_dir)? {
+                assert !entry.name.starts_with("frame-")
+            }
+        }
+
+        // What ffmpeg says about a file it cannot write reaches the caller.
+        config.out_mp4 = std.path.join(dir.path(), "missing/film.mp4")
+        let refused = try run_record_canvas(config)
+        assert refused is .Err(.BackendError { detail }) && detail.contains("No such file")
+        end_session(s1, mut one)?
+        end_session(s2, mut two)?
+        let probe_argv: Vec<str> = [
+            "ffprobe", "-v", "error", "-count_frames", "-show_entries",
+            "stream=codec_name,width,height,pix_fmt,r_frame_rate,nb_read_frames", "-of", "default=nw=1", film,
+        ]
+        let probe = std.sys.argv_command(probe_argv)
+        probe.stdout = .Capture
+        let probed = std.sys.Process.run_status(probe)?
+        std.sys.Stdio.eprintln(probed.stdout)
+        assert probed.status is .Code { code: 0 }
+        for line in ["codec_name=h264", "width=1280", "height=720", "pix_fmt=yuv420p", "r_frame_rate=30/1", "nb_read_frames=60"] {
+            assert probed.stdout.contains(line)
+        }
+    }
+}
+
+@timeout(ms: 180000)
+test "live: attach --all shows both sessions in one host window, routes input to one, and lets go when killed" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live
+    } {
+        let dir = std.r#test.TempDir.with_prefix("argos-a")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.path.join(dir.path(), "argos")
+        let program = std.path.join(dir.path(), "argos-bin")
+        build_argos(program, proof_path("argos-multi-viewer-db", dir.path()))?
+        let (s1, s2) = (SessionPaths.resolve("s1", root)?, SessionPaths.resolve("s2", root)?)
+        let one = session_process(program, root, "s1", ["start"])?
+        defer std.sys.IoChild.abort(move one)
+        let two = session_process(program, root, "s2", ["start"])?
+        defer std.sys.IoChild.abort(move two)
+        start_counting_foot(s1)?
+        start_counting_foot(s2)?
+        // Where the viewer's overview shows the window of session 2.
+        let (x, y) = {
+            let m = MultiSessionScene.connect(discover_session_targets(root, [])?, 64.0, 1280, 800)?
+            defer MultiSessionScene.close(move m)
+            m.refresh(.None)
+            let r = m.tiles[1].rect
+            m.ctrl.camera.world_to_screen(r.x + r.w * 0.5, r.y + r.h * 0.5, 1280.0, 800.0)
+        }
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let display = std.path.join(dir.path(), "host-0")
+        let host = bwl.Compositor.bind(display, bwl.CompositorConfig { focus_policy: .SingleActive }, mut poller)?
+        defer bwl.Compositor.close(move host, mut poller)
+        let argv: Vec<str> = [
+            program.clone(), "attach", "--all", "--runtime-dir", root.clone(), "--display", display.clone(),
+        ]
+        let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }
+        let viewer = std.sys.spawn_io(std.sys.argv_command(argv), options)?
+        defer std.sys.IoChild.abort(move viewer)
+        let window = host_window(mut host, mut poller, "argos-attach")?
+        run_host(mut host, mut poller, 500)?
+
+        let (fx, fy) = (bwl.Fixed.from_f64(x), bwl.Fixed.from_f64(y))
+        host.inject_pointer_move(window, 1, fx, fy)?
+        for pressed in [true, false] {
+            host.inject_pointer_button(window, 2, BTN_LEFT, pressed, fx, fy)?
+        }
+        run_host(mut host, mut poller, 500)?
+        assert session_window(s2)?.human_control && !session_window(s1)?.human_control
+        let shown = host.capture_window(window, true)?.canvas
+        let picture = image.Image { w: shown.width, h: shown.height, pixels: shown.rgba.clone() }
+        assert count_color(picture, 0xe6, 0x98, 0x75) > 2_000
+        let proof = CapturedFrame { width: shown.width, height: shown.height, damage_seq: 0, rgba: shown.rgba.clone() }
+        std.sys.Fs.write(proof_path("argos-m6-attach-all.png", dir.path()), encode_shot_bytes(proof, "png")?)?
+
+        std.sys.Process.kill(viewer.pid().to_u64(), std.os.SIGTERM)?
+        assert viewer.wait_within(10_000_000_000)? is .Some(.Code { code: 0 })
+        assert !session_window(s2)?.human_control
+        end_session(s1, mut one)?
+        end_session(s2, mut two)?
+    }
+}

@@ -1,0 +1,76 @@
+namespace argos
+
+priv fn near(a: f64, b: f64) -> bool { std.f64.abs(a - b) < 0.000001 }
+
+/// Zooms out from 1 to 0.25 between 1 s and 3 s, then in to 2 until 4 s.
+priv fn zoom_track(ease: CameraEase) -> CameraTrack {
+    CameraTrack {
+        keyframes: [
+            CameraKeyframe { at_ms: 1000, center_x: 100.0, center_y: -50.0, zoom: 1.0 },
+            CameraKeyframe { at_ms: 3000, center_x: 500.0, center_y: 150.0, zoom: 0.25, ease },
+            CameraKeyframe { at_ms: 4000, center_x: 0.0, center_y: 0.0, zoom: 2.0, ease },
+        ],
+    }
+}
+
+test "a track holds its first and last keyframes outside its time" {
+    let track = zoom_track(.Linear)
+    let first = Camera { x: 100.0, y: -50.0, zoom: 1.0 }
+    let last = Camera { x: 0.0, y: 0.0, zoom: 2.0 }
+    for t in [0u64, 999, 1000] { assert track.sample(t) == first }
+    for t in [4000u64, 4001, std.u64.MAX] { assert track.sample(t) == last }
+    assert track.sample(3000) == Camera { x: 500.0, y: 150.0, zoom: 0.25 }
+    assert track.duration_ms() == 4000
+
+    let empty = CameraTrack { keyframes: [] }
+    assert empty.sample(7) == Camera.identity() && empty.duration_ms() == 0
+    let still = CameraTrack { keyframes: [CameraKeyframe { at_ms: 5, center_x: 1.0, center_y: 2.0, zoom: 3.0 }] }
+    for t in [0u64, 5, 9] { assert still.sample(t) == Camera { x: 1.0, y: 2.0, zoom: 3.0 } }
+}
+
+test "zoom moves logarithmically and the center linearly" {
+    for ease in [CameraEase.Linear, CameraEase.CubicInOut] {
+        let middle = zoom_track(ease).sample(2000)
+        assert near(middle.zoom, 0.5) && near(middle.x, 300.0) && near(middle.y, 50.0)
+    }
+    // Equal times change the zoom by equal factors.
+    let track = zoom_track(.Linear)
+    for t in [1000u64, 1300, 2500] {
+        assert near(track.sample(t + 500).zoom / track.sample(t).zoom, std.f64.exp(std.f64.ln(0.25) * 0.25))
+    }
+}
+
+test "every easing runs from 0 to 1 without turning back" {
+    for ease in [CameraEase.Linear, CameraEase.CubicInOut, CameraEase.QuintOut] {
+        assert ease.apply(0.0) == 0.0 && ease.apply(1.0) == 1.0
+        let before = 0.0
+        for i in 1..=1000 {
+            let now = ease.apply(i.to_f64() / 1000.0)
+            assert now >= before && now <= 1.0
+            before = now
+        }
+    }
+    assert near(CameraEase.CubicInOut.apply(0.25), 0.0625) && near(CameraEase.CubicInOut.apply(0.75), 0.9375)
+    assert near(CameraEase.QuintOut.apply(0.5), 0.96875)
+}
+
+test "keyframes at one time cut, and a zoom of zero is lifted to the smallest zoom" {
+    let track = CameraTrack {
+        keyframes: [
+            CameraKeyframe { at_ms: 0, center_x: 0.0, center_y: 0.0, zoom: 0.0 },
+            CameraKeyframe { at_ms: 10, center_x: 0.0, center_y: 0.0, zoom: 1.0, ease: .Linear },
+            CameraKeyframe { at_ms: 10, center_x: 9.0, center_y: 9.0, zoom: 4.0 },
+        ],
+    }
+    assert track.sample(0).zoom == 0.0001 && near(track.sample(5).zoom, 0.01)
+    assert track.sample(10) == Camera { x: 9.0, y: 9.0, zoom: 4.0 }
+}
+
+test "a storyboard survives JSON, and its easing defaults to CubicInOut" {
+    for ease in [CameraEase.Linear, CameraEase.CubicInOut, CameraEase.QuintOut] {
+        let track = zoom_track(ease)
+        assert std.json.decode<CameraTrack>(std.json.encode(track))? == track
+    }
+    let short: CameraTrack = std.json.decode(r#"{"keyframes":[{"at_ms":1,"center_x":2,"center_y":-3.5,"zoom":0.5}]}"#)?
+    assert short.keyframes == [CameraKeyframe { at_ms: 1, center_x: 2.0, center_y: -3.5, zoom: 0.5, ease: .CubicInOut }]
+}

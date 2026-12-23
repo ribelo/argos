@@ -116,6 +116,24 @@ pub enum CliCommand {
         height: u32
         display: Option<str>
     }
+    AttachAll {
+        runtime_dir: Option<str>
+        sessions: Vec<str>
+        fps: u32
+        width: u32
+        height: u32
+        display: Option<str>
+    }
+    RecordCanvas {
+        runtime_dir: Option<str>
+        sessions: Vec<str>
+        storyboard_path: Option<str>
+        out_mp4: str
+        fps: u32
+        width: u32
+        height: u32
+        duration_ms: u64
+    }
     ExportScript { journal_path: str }
 }
 

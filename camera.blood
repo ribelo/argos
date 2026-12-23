@@ -1,0 +1,28 @@
+/// Public contracts for smooth Prezi-style logarithmic-zoom cinematic camera tracks.
+namespace argos
+
+/// Interpolation curve between consecutive camera keyframes.
+@derive(Copy, std.Json, std.Eq, std.Show)
+pub enum CameraEase {
+    Linear
+    CubicInOut
+    QuintOut
+}
+
+/// One timed camera target on a Prezi storyboard track.
+@derive(Copy, std.Json, std.Eq, std.Show)
+pub struct CameraKeyframe {
+    /// Timestamp from the start of the track, in milliseconds.
+    pub at_ms: u64
+    pub center_x: f64
+    pub center_y: f64
+    pub zoom: f64
+    pub ease: CameraEase = .CubicInOut
+}
+
+/// Ordered sequence of keyframes describing a smooth Prezi-style camera motion.
+/// Zoom interpolates logarithmically (`exp(lerp(ln(z0), ln(z1), e))`) for constant perceived speed.
+@derive(std.Json, std.Eq, std.Show)
+pub struct CameraTrack {
+    pub keyframes: Vec<CameraKeyframe>
+}

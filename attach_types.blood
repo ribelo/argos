@@ -78,3 +78,42 @@ pub struct AttachConfig {
     pub height: u32 = 800
     pub theme: CanvasTheme = CanvasTheme {}
 }
+
+/// One `argos` session targeted by multi-session `attach --all` or `record-canvas`.
+@derive(std.Eq, std.Show)
+pub struct AttachSessionTarget {
+    pub session: str
+    pub admin_socket: str
+}
+
+/// Live health of one session row in the multi-session aggregator.
+@derive(Copy, std.Eq, std.Show)
+pub enum SessionRowState {
+    Live
+    Dead
+}
+
+/// Configuration for `argos attach --all` (multi-session 2D infinite canvas aggregator).
+pub struct MultiSessionAttachConfig {
+    pub sessions: Vec<AttachSessionTarget>
+    pub host_display: Option<str> = .None
+    pub fps: u32 = 30
+    pub width: u32 = 1280
+    pub height: u32 = 800
+    pub row_gap: f64 = 64.0
+    pub theme: CanvasTheme = CanvasTheme {}
+}
+
+/// Configuration for headless 2D canvas MP4 recording (`argos record-canvas`) piped to `ffmpeg`.
+pub struct RecordCanvasConfig {
+    pub sessions: Vec<AttachSessionTarget>
+    /// Path to a JSON-encoded [[CameraTrack]] storyboard; `.None` auto-fits all live sessions.
+    pub storyboard_path: Option<str> = .None
+    pub out_mp4: str
+    pub fps: u32 = 30
+    pub width: u32 = 1920
+    pub height: u32 = 1080
+    pub duration_ms: u64 = 15_000
+    pub row_gap: f64 = 64.0
+    pub theme: CanvasTheme = CanvasTheme {}
+}

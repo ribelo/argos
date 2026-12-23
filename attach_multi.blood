@@ -1,0 +1,925 @@
+/// Several sessions on one canvas: the interactive viewer of `argos attach --all`, and the recorder of
+/// `argos record-canvas`.
+///
+/// Each session keeps the places of its windows, in a row of its own below the rows before it. A session that
+/// ends leaves its last frames behind, greyed out, and never takes the other rows with it.
+namespace argos
+
+/// The bits of a scene's window ID that hold the ID within the session; the row stands above them.
+priv const ROW_SHIFT: u64 = 48
+
+/// The control socket's token in the poller of a [[SessionLink]].
+priv const SESSION_TOKEN: u64 = 1
+
+/// How far beyond a window its decorations and popups are expected, in canvas units.
+priv const CULL_MARGIN: f64 = 128.0
+
+/// How many frames in a row a film that runs late may draw without asking the sessions for news.
+priv const LATE_FRAMES_MAX: u64 = 2
+
+/// How long a daemon may take to answer one request. A session that hangs stalls the scene once for as long.
+priv const SESSION_REPLY_LIMIT_MS: u64 = 5_000
+
+/// A viewer's connection to one daemon, which holds the human's locks only while it is open.
+priv linear struct SessionLink {
+    sock: std.os.Fd
+    poller: std.sys.Poller
+    ready: Vec<std.sys.PollEvent>
+    rx: std.bytes.Bytes
+    next_id: i64
+    /// The keys the human holds down, each with the session's ID of its window.
+    held_keys: Vec<(u64, u32)>
+}
+
+/// One session of the scene.
+priv struct SessionRow {
+    /// The connection to its daemon. Holds one while the session is live and none once it is dead.
+    links: Vec<SessionLink>
+    /// Where the corner of each window's frame lies on its root surface.
+    origins: Map<u64, (i32, i32)>
+    /// Prefix of the files through which the daemon hands over pixels.
+    scratch: str
+    /// The windows on the canvas, as the session last described them.
+    windows: Vec<WindowInfo>
+    /// Where the session's own canvas starts on the shared one.
+    y: f64
+}
+
+/// A new frame of one window.
+priv struct SessionFrame {
+    /// The session's ID of the window.
+    win_id: u64
+    /// Where the frame's corner lies on the root surface.
+    origin: (i32, i32)
+    frame: CapturedFrame
+}
+
+/// What one poll of a live session brought.
+priv struct RowUpdate {
+    /// The windows that have a frame, or were not asked for one.
+    windows: Vec<WindowInfo>
+    /// The frames that changed.
+    frames: Vec<SessionFrame>
+}
+
+/// The windows of all sessions, as one canvas. Window IDs in `ctrl`, `layout` and `tiles` are those of
+/// [[scene_id]].
+///
+/// Linear through its rows: [[MultiSessionScene.close]] ends it.
+pub struct MultiSessionScene {
+    priv rows: Vec<SessionRow>
+    priv row_gap: f64
+    priv ctrl: AttachController
+    priv layout: CanvasLayout
+    priv tiles: Vec<CanvasTileFrame>
+    /// Whether the tiles changed since the last drawing.
+    priv dirty: bool
+    /// The view last drawn.
+    priv drawn: Option<(Camera, u32, u32)>
+}
+
+/// The ID that window `win_id` of the session in `row` has in the scene.
+priv fn scene_id(row: u64, win_id: u64) -> WinId { WinId { raw: row << ROW_SHIFT | win_id } }
+
+/// The row and the session's own window ID behind [[scene_id]].
+priv fn split_scene_id(id: WinId) -> (u64, u64) { (id.raw >> ROW_SHIFT, id.raw & (1u64 << ROW_SHIFT) - 1) }
+
+/// Finds the admin sockets of the sessions `names` under `runtime_root`, or of all sessions there, by name,
+/// when `names` is empty. A socket found may have outlived its daemon.
+pub fn discover_session_targets(runtime_root: str, names: [str]) -> Vec<AttachSessionTarget>
+    needs { std.sys.Fs }
+    fails { ArgosError }
+{
+    let targets: Vec<AttachSessionTarget> = []
+    for name in names {
+        targets.push(AttachSessionTarget { session: name.clone(), admin_socket: SessionPaths.resolve(name, runtime_root)?.admin_socket.clone() })
+    }
+    if !names.is_empty() {
+        return targets
+    }
+    let entries = std.sys.Fs.list(runtime_root) catch {
+        // No session ever ran here.
+        std.sys.IoError { kind: .NotFound, .. } => []
+        e => fail io_error("list '$runtime_root'", e)
+    }
+    for entry in entries {
+        // A directory whose name no session can have is not ours.
+        let .Ok(paths) = try SessionPaths.resolve(entry.name, runtime_root) else { continue }
+        let found = std.sys.Fs.exists(paths.admin_socket) catch { e => fail io_error("look for '${paths.admin_socket}'", e) }
+        if found {
+            targets.push(AttachSessionTarget { session: entry.name.clone(), admin_socket: paths.admin_socket.clone() })
+        }
+    }
+    targets.sort_by { a, b => std.Ord.cmp(a.session, b.session) }
+    targets
+}
+
+/// Connects to the session behind `admin_socket` as a viewer.
+priv fn SessionLink.open(admin_socket: str) -> SessionLink
+    needs { std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll }
+    fails { ArgosError }
+{
+    let link = SessionLink.connect(admin_socket)?
+    errdefer SessionLink.close(move link)
+    link.call("viewer_attach", "{}")?
+    link
+}
+
+priv fn SessionLink.connect(admin_socket: str) -> SessionLink
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll }
+    fails { ArgosError }
+{
+    let sock = std.sys.Unix.connect(admin_socket) catch { e => fail io_error("connect to '$admin_socket'", e) }
+    errdefer std.sys.Net.close_quiet(move sock)
+    let poller = std.sys.Poll.open() catch { e => fail io_error("open a poller", e) }
+    errdefer { std.sys.Poll.close(mut poller) ?? () }
+    try {
+        std.sys.Net.set_nonblocking(sock, true)?
+        let interest = std.sys.Interest.of(.Readable)
+        std.sys.Poll.register_fd(mut poller, sock.borrow(), std.sys.Token { raw: SESSION_TOKEN }, interest)?
+    } catch {
+        e => fail io_error("watch '$admin_socket'", e)
+    }
+    SessionLink { sock: move sock, poller: move poller, ready: [], rx: std.bytes.Bytes.new(), next_id: 1, held_keys: [] }
+}
+
+priv fn SessionLink.close(move link: SessionLink) needs { std.sys.Net, std.sys.Poll } {
+    let SessionLink { sock, poller, .. } = move link
+    std.sys.Poll.close(mut poller) ?? ()
+    std.sys.Net.close_quiet(move sock)
+}
+
+/// Sends one JSON-RPC request line without waiting for the reply (for pipelining across daemons).
+priv fn SessionLink.send_request(mut link: SessionLink, method: str, params_json: str)
+    needs { std.sys.Net }
+    fails { ArgosError }
+{
+    let id = jsonrpc.Id.Int { value: link.next_id }
+    link.next_id += 1
+    try {
+        let line = jsonrpc.encode_request(jsonrpc.Request.with_params_raw(id, method.clone(), params_json.clone())?)?
+        std.sys.Net.send(link.sock, "$line\n")?
+    } catch {
+        std.sys.IoError { kind, .. } => fail .BackendError { detail: "'$method': ${kind.message()}" }
+        jsonrpc.Error { message, .. } => fail .BackendError { detail: "malformed request '$method': $message" }
+    }
+}
+
+/// Reads and parses the reply to the last [[SessionLink.send_request]].
+priv fn SessionLink.recv_response(mut link: SessionLink, method: str) -> jsonrpc.Response
+    needs { std.sys.Clock, std.sys.Poll, std.sys.Net }
+    fails { ArgosError }
+{
+    try {
+        link.receive_line(method)?
+        jsonrpc.parse_response(link.rx.to_str()?)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail .BackendError { detail: "'$method': ${kind.message()}" }
+        std.Malformed { .. } => fail .BackendError { detail: "the reply to '$method' is not UTF-8" }
+        jsonrpc.Error { message, .. } => fail .BackendError { detail: "malformed reply to '$method': $message" }
+        _ => ?
+    }
+}
+
+/// Sends one request and waits for its response, which may be an error.
+priv fn SessionLink.request(mut link: SessionLink, method: str, params_json: str) -> jsonrpc.Response
+    needs { std.sys.Clock, std.sys.Poll, std.sys.Net }
+    fails { ArgosError }
+{
+    link.send_request(method, params_json)?
+    link.recv_response(method)?
+}
+
+/// Fills `rx` with the next line. Nothing follows it, because the daemon speaks only when asked.
+priv fn SessionLink.receive_line(mut link: SessionLink, method: str)
+    needs { std.sys.Clock, std.sys.Poll, std.sys.Net }
+    fails { ArgosError, std.sys.IoError }
+{
+    link.rx.clear()
+    let deadline = monotonic_ms() + SESSION_REPLY_LIMIT_MS
+    loop {
+        match (try std.sys.Net.recv_upto(link.sock, mut link.rx, RPC_READ_CHUNK)) {
+            .Ok(0) => fail ArgosError.BackendError { detail: "the session has ended" }
+            .Ok(_) => {
+                if link.rx.view_of()[link.rx.len() - 1] == '\n' {
+                    return
+                }
+            }
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) {
+                    fail e.clone()
+                }
+                let now = monotonic_ms()
+                if now >= deadline {
+                    fail ArgosError.Timeout { op: method.clone() }
+                }
+                let _ = std.sys.Poll.wait(mut link.poller, mut link.ready, .Some((deadline - now) * 1_000_000))?
+            }
+        }
+    }
+}
+
+/// Sends a request that must succeed.
+priv fn SessionLink.call(mut link: SessionLink, method: str, params_json: str)
+    needs { std.sys.Clock, std.sys.Poll, std.sys.Net }
+    fails { ArgosError }
+{
+    if link.request(method, params_json)?.error() is .Some(e) {
+        fail rpc_failure(method, e)
+    }
+}
+
+/// Sends input for one window. The window may close before the input reaches it, which is no failure.
+priv fn SessionLink.send_input(mut link: SessionLink, win_id: u64, method: str, params_json: str)
+    needs { std.sys.Clock, std.sys.Poll, std.sys.Net }
+    fails { ArgosError }
+{
+    if link.request(method, params_json)?.error() is .Some(e) && !is_window_gone(e, win_id) {
+        fail rpc_failure(method, e)
+    }
+}
+
+/// Releases every key and modifier the human holds in one window.
+priv fn SessionLink.release_keyboard(mut link: SessionLink, win_id: u64)
+    needs { std.sys.Clock, std.sys.Poll, std.sys.Net }
+    fails { ArgosError }
+{
+    for (held_in, key) in std.mem.replace(mut link.held_keys, []) {
+        link.send_input(held_in, "viewer_key", std.json.encode(ViewerKeyParams { win_id: held_in, key, pressed: false }))?
+    }
+    let none = ViewerModifiersParams { win_id, depressed: 0, latched: 0, locked: 0, group: 0 }
+    link.send_input(win_id, "viewer_modifiers", std.json.encode(none))?
+}
+
+/// Carries out `command` on this session's own window `win_id`.
+priv fn SessionLink.carry_out(mut link: SessionLink, win_id: u64, command: AttachCommand)
+    needs { std.sys.Clock, std.sys.Poll, std.sys.Net }
+    fails { ArgosError }
+{
+    let pointer = match command {
+        .SetHumanControl { active, .. } => {
+            if !active {
+                // Before the lock goes, so that no agent input meets the human's keys.
+                link.release_keyboard(win_id)?
+            }
+            let params = HumanControlParams { win_id: .Some(win_id), active }
+            link.send_input(win_id, "human_control", std.json.encode(params))?
+            return
+        }
+        .ForwardKey { key, pressed, .. } => {
+            link.send_input(win_id, "viewer_key", std.json.encode(ViewerKeyParams { win_id, key, pressed }))?
+            link.held_keys.retain({ held => held != (win_id, key) })
+            if pressed {
+                link.held_keys.push((win_id, key))
+            }
+            return
+        }
+        .ForwardPointerMove { local_x, local_y, .. } => ViewerPointerParams { win_id, kind: "move", local_x, local_y }
+        .ForwardPointerButton { local_x, local_y, button, pressed, .. } => {
+            ViewerPointerParams { win_id, kind: "button", local_x, local_y, button, pressed }
+        }
+        .ForwardPointerScroll { local_x, local_y, dx, dy, .. } => {
+            ViewerPointerParams { win_id, kind: "scroll", local_x, local_y, dx, dy }
+        }
+        .Detach => return
+    }
+    link.send_input(win_id, "viewer_pointer", std.json.encode(pointer))?
+}
+
+/// Finishes reading one pipelined `viewer_frame` reply and its pixel file at `path`.
+priv fn SessionLink.recv_frame(mut link: SessionLink, win_id: u64, path: str) -> Option<SessionFrame>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net }
+    fails { ArgosError }
+{
+    let reply = link.recv_response("viewer_frame")?
+    if reply.error() is .Some(e) {
+        if is_window_gone(e, win_id) || e.message.contains("NoCommittedBuffer") {
+            return .None
+        }
+        fail rpc_failure("viewer_frame", e)
+    }
+    defer { std.sys.Fs.remove(path) ?? () }
+    let result: ViewerFrameResult = reply.decode_result() catch {
+        _ => fail .BackendError { detail: "malformed reply to 'viewer_frame'" }
+    }
+    let rgba = std.sys.Fs.read(path) catch { e => fail io_error("read frame '$path'", e) }
+    if rgba.len() != result.width.to_u64() * result.height.to_u64() * 4 {
+        fail .BackendError { detail: "frame '$path' has ${rgba.len()} bytes for ${result.width}x${result.height}" }
+    }
+    let frame = CapturedFrame { width: result.width, height: result.height, damage_seq: result.damage_seq, rgba }
+    .Some(SessionFrame { win_id, origin: (result.origin_x, result.origin_y), frame })
+}
+
+priv fn SessionRow.state(row: SessionRow) -> SessionRowState {
+    if row.links.is_empty() { .Dead } else { .Live }
+}
+
+/// Decodes a `windows` reply and selects which windows need a fresh `viewer_frame`.
+priv fn SessionRow.plan_frames(row: SessionRow, at: u64, tiles: [CanvasTileFrame], within: Option<CanvasRect>, reply: jsonrpc.Response)
+    -> (Vec<WindowInfo>, Vec<(u64, str)>)
+    fails { ArgosError }
+{
+    if reply.error() is .Some(e) {
+        fail rpc_failure("windows", e)
+    }
+    let infos: Vec<WindowInfo> = reply.decode_result() catch {
+        _ => fail .BackendError { detail: "malformed reply to 'windows'" }
+    }
+    let wanted: Vec<(u64, str)> = []
+    for info in infos {
+        let id = scene_id(at, info.win_id)
+        let current = tiles.any({ t => t.win_id == id && t.frame.damage_seq == info.damage_seq })
+        let hidden = if within is .Some(area) {
+            let around = CanvasRect {
+                x: info.canvas_x - CULL_MARGIN,
+                y: row.y + info.canvas_y - CULL_MARGIN,
+                w: info.width.to_f64() + 2.0 * CULL_MARGIN,
+                h: info.height.to_f64() + 2.0 * CULL_MARGIN,
+            }
+            !around.overlaps(area) && !tiles.any({ t => t.win_id == id && t.rect.overlaps(area) })
+        } else {
+            false
+        }
+        if !current && !hidden {
+            wanted.push((info.win_id, "${row.scratch}-${info.win_id}.rgba"))
+        }
+    }
+    (infos, wanted)
+}
+
+/// Connects to every session of `sessions`; one that cannot be reached is dead from the start. The canvas is
+/// empty until the first [[MultiSessionScene.refresh]].
+///
+/// Fails `InvalidParams` when there is no session, and with the last session's error when none is live.
+pub fn MultiSessionScene.connect(sessions: [AttachSessionTarget], row_gap: f64, width: u32, height: u32) -> MultiSessionScene
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll }
+    fails { ArgosError }
+{
+    let layout = CanvasLayout.new(CanvasConfig {})
+    let m = MultiSessionScene {
+        rows: Vec.new_linear(),
+        row_gap,
+        ctrl: AttachController.new(width, height, .None, layout),
+        layout,
+        tiles: [],
+        dirty: true,
+        drawn: .None,
+    }
+    errdefer MultiSessionScene.close(move m)
+    let refusal = ArgosError.InvalidParams { detail: "found no session to show" }
+    for target in sessions {
+        let scratch = scratch_prefix(target.admin_socket)?
+        let links: Vec<SessionLink> = Vec.new_linear()
+        match move (try SessionLink.open(target.admin_socket)) {
+            .Ok(link) => links.push_linear(move link)
+            .Err(e) => refusal = e
+        }
+        m.rows.push_linear(SessionRow { links: move links, origins: Map.new(), scratch, windows: [], y: 0.0 })
+    }
+    if !m.rows.any({ row => row.state() == .Live }) {
+        fail refusal
+    }
+    m
+}
+
+/// Detaches from every session, which releases what the human holds there.
+pub fn MultiSessionScene.close(move m: MultiSessionScene) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let MultiSessionScene { rows, .. } = move m
+    Vec.drain_with(move rows) { move row =>
+        let SessionRow { links, .. } = move row
+        Vec.drain_with(move links) { move link =>
+            // Closing the connection detaches as well, so a daemon that is just gone is no failure.
+            link.call("viewer_detach", "{}") ?? ()
+            SessionLink.close(move link)
+        }
+    }
+}
+
+/// Turns `frame` into dim shades of grey, for a window whose session is dead.
+priv fn dim_frame(mut frame: CapturedFrame) {
+    for i in 0..frame.rgba.len() / 4 {
+        let at = i * 4
+        let luma = (frame.rgba[at].to_u32() * 77 + frame.rgba[at + 1].to_u32() * 150 + frame.rgba[at + 2].to_u32() * 29) >> 8
+        let grey = (40 + luma * 2 / 5).to_u8()
+        frame.rgba[at] = grey
+        frame.rgba[at + 1] = grey
+        frame.rgba[at + 2] = grey
+    }
+}
+
+/// Marks the session in `at` dead: gives up its connection and greys out its last frames.
+priv fn MultiSessionScene.bury(mut m: MultiSessionScene, at: u64) needs { std.sys.Net, std.sys.Poll } {
+    Vec.drain_with(std.mem.replace(mut m.rows[at].links, Vec.new_linear())) { move link => SessionLink.close(move link) }
+    for tile in mut m.tiles {
+        if split_scene_id(tile.win_id).0 == at {
+            dim_frame(mut tile.frame)
+        }
+    }
+    m.dirty = true
+}
+
+/// Takes over the windows, their places and every changed frame of each live session. A session that fails is
+/// dead from here on; the others are refreshed all the same.
+///
+/// Requests are pipelined across sessions in parallel rounds so separate `argos` daemons composite on
+/// separate CPU cores simultaneously. `within` limits fresh frames to windows intersecting that area.
+pub fn MultiSessionScene.refresh(mut m: MultiSessionScene, within: Option<CanvasRect>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net }
+{
+    let held_at = m.taken_place()
+    let n = m.rows.len()
+    let updates: Vec<Option<RowUpdate>> = Vec.with_capacity(n)
+    let plans: Vec<Vec<(u64, str)>> = Vec.with_capacity(n)
+    for _ in 0..n {
+        updates.push(.None)
+        plans.push([])
+    }
+    // Wave 1: query `windows` from all live daemons in parallel.
+    for at in 0..n {
+        if m.rows[at].state() == .Dead {
+            continue
+        }
+        if (try m.rows[at].links[0].send_request("windows", "{}")).is_err() {
+            m.bury(at)
+        }
+    }
+    let max_rounds: u64 = 0
+    for at in 0..n {
+        if m.rows[at].state() == .Dead {
+            continue
+        }
+        let planned = try {
+            let reply = m.rows[at].links[0].recv_response("windows")?
+            m.rows[at].plan_frames(at, m.tiles, within, reply)?
+        }
+        match move planned {
+            .Ok((windows, wanted)) => {
+                max_rounds = std.num.max(max_rounds, wanted.len())
+                updates[at] = .Some(RowUpdate { windows, frames: [] })
+                plans[at] = wanted
+            }
+            .Err(_) => m.bury(at)
+        }
+    }
+    // Wave 2: fetch damaged visible frames in parallel rounds across all live daemons.
+    for round in 0..max_rounds {
+        for at in 0..n {
+            if m.rows[at].state() == .Dead || round >= plans[at].len() {
+                continue
+            }
+            let (win_id, path) = plans[at][round]
+            let params = std.json.encode(ViewerFrameParams { win_id, out_path: path.clone() })
+            if (try m.rows[at].links[0].send_request("viewer_frame", params)).is_err() {
+                updates[at] = .None
+                m.bury(at)
+            }
+        }
+        for at in 0..n {
+            if m.rows[at].state() == .Dead || round >= plans[at].len() {
+                continue
+            }
+            let (win_id, path) = plans[at][round]
+            match (try m.rows[at].links[0].recv_frame(win_id, path)) {
+                .Ok(.Some(fetched)) => {
+                    if std.mem.replace(mut updates[at], .None) is .Some(update) {
+                        let RowUpdate { windows, frames } = move update
+                        frames.push(fetched)
+                        updates[at] = .Some(RowUpdate { windows, frames })
+                    }
+                }
+                .Ok(.None) => ()
+                .Err(_) => {
+                    updates[at] = .None
+                    m.bury(at)
+                }
+            }
+        }
+    }
+    for at in 0..n {
+        if std.mem.replace(mut updates[at], .None) is .Some(update) {
+            m.adopt(at, move update)
+        }
+    }
+    m.settle(held_at)
+}
+
+/// The part of the canvas that the camera shows.
+pub fn MultiSessionScene.viewed(m: MultiSessionScene) -> CanvasRect {
+    let (vw, vh) = (m.ctrl.viewport_w.to_f64(), m.ctrl.viewport_h.to_f64())
+    let (x, y) = m.ctrl.camera.screen_to_world(0.0, 0.0, vw, vh)
+    let (right, bottom) = m.ctrl.camera.screen_to_world(vw, vh, vw, vh)
+    CanvasRect { x, y, w: right - x, h: bottom - y }
+}
+
+/// Puts what a poll of the session in `at` brought on the canvas. [[MultiSessionScene.settle]] places it.
+priv fn MultiSessionScene.adopt(mut m: MultiSessionScene, at: u64, move update: RowUpdate) {
+    let RowUpdate { windows, frames } = move update
+    let count = m.tiles.len()
+    m.tiles.retain({ tile =>
+        let (row, win_id) = split_scene_id(tile.win_id)
+        row != at || windows.any({ w => w.win_id == win_id })
+    })
+    if m.tiles.len() != count || !frames.is_empty() {
+        m.dirty = true
+    }
+    for fetched in move frames {
+        let SessionFrame { win_id, origin, frame } = fetched
+        m.rows[at].origins.insert(win_id, origin)
+        let id = scene_id(at, win_id)
+        if m.tiles.find_index({ t => t.win_id == id }) is .Some(i) {
+            m.tiles[i].frame = frame
+        } else {
+            let rect = CanvasRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+            m.tiles.push(CanvasTileFrame { win_id: id, rect, human_control: false, focused: false, frame })
+        }
+    }
+    m.rows[at].windows = windows
+}
+
+/// The corner of the window the human took over, or `.None` when there is none any longer.
+priv fn MultiSessionScene.taken_place(m: MultiSessionScene) -> Option<(f64, f64)> {
+    let AttachMode.Takeover { win_id: id } = m.ctrl.mode else { return .None }
+    let (at, win_id) = split_scene_id(id)
+    if m.rows[at].state() == .Dead {
+        return .None
+    }
+    for w in m.rows[at].windows {
+        if w.win_id == win_id {
+            return .Some((w.canvas_x, m.rows[at].y + w.canvas_y))
+        }
+    }
+    .None
+}
+
+/// Stacks the rows, and gives every tile its place and its marks.
+///
+/// A session without windows takes no space. An overview nobody moved is fitted again. A window taken over
+/// stays where it was on the screen, given its corner `held_at` before the change; when it is gone, or its
+/// session is dead, the overview returns.
+priv fn MultiSessionScene.settle(mut m: MultiSessionScene, held_at: Option<(f64, f64)>) {
+    let (vw, vh) = (m.ctrl.viewport_w, m.ctrl.viewport_h)
+    let fitted = m.ctrl.mode is .Overview && m.ctrl.camera == overview_camera(m.layout, vw, vh)
+    let y = 0.0
+    for at in 0..m.rows.len() {
+        m.rows[at].y = y
+        if m.rows[at].windows.is_empty() {
+            continue
+        }
+        // Of the windows and not their frames, so that a popup does not push the rows below it.
+        let bottom = y
+        for w in m.rows[at].windows {
+            bottom = std.f64.max(bottom, y + w.canvas_y + w.height.to_f64())
+        }
+        y = bottom + m.row_gap
+    }
+
+    if m.ctrl.mode is .Takeover { .. } {
+        match m.taken_place() {
+            .Some((x, y)) => if held_at is .Some((old_x, old_y)) {
+                m.ctrl.camera.x += x - old_x
+                m.ctrl.camera.y += y - old_y
+            }
+            .None => {
+                m.ctrl.mode = .Overview
+                fitted = true
+            }
+        }
+    }
+
+    for tile in mut m.tiles {
+        let (at, win_id) = split_scene_id(tile.win_id)
+        let row = m.rows[at]
+        let .Some(i) = row.windows.find_index({ w => w.win_id == win_id }) else { continue }
+        let info = row.windows[i]
+        let (left, top) = row.origins.lookup(win_id) ?? (0, 0)
+        let rect = CanvasRect {
+            x: info.canvas_x + left.to_f64(),
+            y: row.y + info.canvas_y + top.to_f64(),
+            w: tile.frame.width.to_f64(),
+            h: tile.frame.height.to_f64(),
+        }
+        let focused = m.ctrl.mode == .Takeover { win_id: tile.win_id }
+        let human_control = focused || row.state() == .Live && (info.human_control || info.handoff_reason.is_some())
+        if tile.rect != rect || tile.human_control != human_control || tile.focused != focused {
+            m.dirty = true
+        }
+        tile.rect = rect
+        tile.human_control = human_control
+        tile.focused = focused
+    }
+    // Its popups may cover its neighbors, so it is drawn last and hit first.
+    if m.tiles.find_index({ t => t.focused }) is .Some(i) && (try m.tiles.remove(i)) is .Ok(tile) {
+        m.tiles.push(tile)
+    }
+    m.layout.nodes.clear()
+    for i in 0..m.tiles.len() {
+        let tile = m.tiles[m.tiles.len() - 1 - i]
+        m.layout.nodes.push(TileNode { win_id: tile.win_id, rect: tile.rect, parent: .None, group: 0 })
+    }
+    if fitted {
+        m.ctrl.camera = overview_camera(m.layout, vw, vh)
+    }
+}
+
+/// The window that `command` is for.
+priv fn command_window(command: AttachCommand) -> Option<WinId> {
+    match command {
+        .SetHumanControl { win_id: .Some(raw), .. } => .Some(WinId { raw })
+        .ForwardKey { win_id, .. } | .ForwardPointerMove { win_id, .. } | .ForwardPointerButton { win_id, .. }
+        | .ForwardPointerScroll { win_id, .. } => .Some(win_id)
+        .SetHumanControl { win_id: .None, .. } | .Detach => .None
+    }
+}
+
+/// Carries out and clears `commands`, each in the session that owns its window. Returns whether `Detach` was
+/// among them. A dead session takes none, and taking over one of its windows leads back to the overview.
+pub fn MultiSessionScene.run_commands(mut m: MultiSessionScene, mut commands: Vec<AttachCommand>) -> bool
+    needs { std.sys.Clock, std.sys.Poll, std.sys.Net }
+{
+    if commands.is_empty() {
+        return false
+    }
+    let held_at = m.taken_place()
+    let detach = false
+    for command in commands {
+        if command is .Detach {
+            detach = true
+        }
+        let .Some(id) = command_window(command) else { continue }
+        let (at, win_id) = split_scene_id(id)
+        if m.rows[at].state() == .Dead {
+            continue
+        }
+        if (try m.rows[at].links[0].carry_out(win_id, command)) is .Err(_) {
+            m.bury(at)
+        }
+    }
+    commands.clear()
+    m.settle(held_at)
+    detach
+}
+
+/// Passes the human's modifiers on to the window taken over.
+priv fn MultiSessionScene.on_modifiers(mut m: MultiSessionScene, depressed: u32, latched: u32, locked: u32, group: u32)
+    needs { std.sys.Clock, std.sys.Poll, std.sys.Net }
+{
+    m.ctrl.on_modifiers(depressed)
+    if m.taken_place() is .None { return }
+    let AttachMode.Takeover { win_id: id } = m.ctrl.mode else { return }
+    let (at, win_id) = split_scene_id(id)
+    let params = std.json.encode(ViewerModifiersParams { win_id, depressed, latched, locked, group })
+    if (try m.rows[at].links[0].send_input(win_id, "viewer_modifiers", params)) is .Err(_) {
+        m.bury(at)
+        m.settle(.None)
+    }
+}
+
+/// Lets go of what the human holds down, because the host reports no release from here on.
+priv fn MultiSessionScene.on_keyboard_leave(mut m: MultiSessionScene)
+    needs { std.sys.Clock, std.sys.Poll, std.sys.Net }
+{
+    m.ctrl.on_modifiers(0)
+    if m.taken_place() is .None { return }
+    let AttachMode.Takeover { win_id: id } = m.ctrl.mode else { return }
+    let (at, win_id) = split_scene_id(id)
+    if (try m.rows[at].links[0].release_keyboard(win_id)) is .Err(_) {
+        m.bury(at)
+        m.settle(.None)
+    }
+}
+
+/// Routes the input events that need nothing but the controller. Window events are the loop's.
+priv fn MultiSessionScene.on_input(mut m: MultiSessionScene, event: bwl.ClientEvent, mut out: Vec<AttachCommand>) {
+    match event {
+        .CloseRequested | .Disconnected => m.ctrl.on_detach(mut out)
+        .Key { key, pressed, .. } => m.ctrl.on_key(key, pressed, m.layout, mut out)
+        .PointerEnter { sx, sy } | .PointerMotion { sx, sy, .. } => {
+            m.ctrl.on_pointer_move(sx.to_f64(), sy.to_f64(), m.layout, mut out)
+        }
+        .PointerButton { button, pressed, .. } => m.ctrl.on_pointer_button(button, pressed, m.layout, mut out)
+        .PointerScroll { dx, dy, .. } => m.ctrl.on_pointer_scroll(dx.to_f64(), dy.to_f64(), m.layout, mut out)
+        .PointerLeave | .KeyboardLeave | .Configured { .. } | .Modifiers { .. } | .FrameDone { .. } => ()
+    }
+}
+
+priv fn MultiSessionScene.view(m: MultiSessionScene) -> (Camera, u32, u32) {
+    (m.ctrl.camera, m.ctrl.viewport_w, m.ctrl.viewport_h)
+}
+
+pub fn MultiSessionScene.needs_drawing(m: MultiSessionScene) -> bool {
+    m.dirty || m.drawn != .Some(m.view())
+}
+
+pub fn MultiSessionScene.draw(mut m: MultiSessionScene, theme: CanvasTheme) -> CapturedFrame {
+    m.dirty = false
+    m.drawn = .Some(m.view())
+    render_canvas(m.ctrl.viewport_w, m.ctrl.viewport_h, m.ctrl.camera, m.tiles, theme)
+}
+
+/// Shows all sessions of `config` in one window until the human detaches, the window closes, or SIGINT or
+/// SIGTERM arrives. The daemons and their applications go on running.
+///
+/// Fails when no session is live at the start, and `BackendError` when the host compositor breaks the
+/// connection off. A session that ends later only turns grey.
+pub fn run_attach_multi(config: MultiSessionAttachConfig)
+    needs {
+        std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Signals, bwl.ScmSys
+    }
+    fails { ArgosError }
+{
+    // Watched before any lock is taken, so that a signal always releases it.
+    let signals = std.sys.Signals.open([.Int, .Term]) catch { e => fail io_error("watch signals", e) }
+    defer { std.sys.Signals.close(move signals) ?? () }
+    let scene = MultiSessionScene.connect(config.sessions, config.row_gap, config.width, config.height)?
+    defer MultiSessionScene.close(move scene)
+    scene.refresh(.None)
+
+    let poller = std.sys.Poll.open() catch { e => fail io_error("open a poller", e) }
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    let shape = AttachConfig {
+        rpc_socket: "",
+        session: std.text.join(config.sessions.map({ target => target.session.clone() }), ", "),
+        host_display: config.host_display.clone(),
+        width: config.width,
+        height: config.height,
+    }
+    let window = open_host_window(shape, mut poller)?
+    defer bwl.WaylandWindow.close(move window, mut poller)
+    let (width, height) = window.size()
+    scene.ctrl.on_resize(width, height, scene.layout)
+    show_sessions(config, signals, mut scene, mut window, mut poller)?
+}
+
+/// The loop of the viewer. Returns once it released every window.
+priv fn show_sessions(
+    config: MultiSessionAttachConfig,
+    signals: std.sys.SignalWatcher,
+    mut scene: MultiSessionScene,
+    mut window: bwl.WaylandWindow,
+    mut poller: std.sys.Poller,
+)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Signals, bwl.ScmSys }
+    fails { ArgosError }
+{
+    let interval_ms = 1_000 / std.num.clamp(config.fps, 1, 120).to_u64()
+    let next_frame_ms = monotonic_ms()
+    // Whether the host still owes the `FrameDone` of the last frame.
+    let host_busy = false
+    let events: Vec<bwl.ClientEvent> = []
+    let commands: Vec<AttachCommand> = []
+    loop {
+        let arrived = std.sys.Signals.try_recv(signals) catch { e => fail io_error("read signals", e) }
+        if arrived.is_some() {
+            scene.ctrl.on_detach(mut commands)
+        }
+        for event in events {
+            match event {
+                .FrameDone { .. } => host_busy = false
+                .Configured { .. } => {
+                    let (width, height) = window.size()
+                    if width != scene.ctrl.viewport_w || height != scene.ctrl.viewport_h {
+                        scene.ctrl.on_resize(width, height, scene.layout)
+                        // The host waits for a frame of the new size, even while it shows none.
+                        host_busy = false
+                    }
+                }
+                .Modifiers { depressed, latched, locked, group } => scene.on_modifiers(depressed, latched, locked, group)
+                .KeyboardLeave => scene.on_keyboard_leave()
+                _ => scene.on_input(event, mut commands)
+            }
+            if scene.run_commands(mut commands) {
+                return
+            }
+        }
+        if scene.run_commands(mut commands) {
+            return
+        }
+
+        let now = monotonic_ms()
+        if !host_busy && now >= next_frame_ms {
+            next_frame_ms = now + interval_ms
+            scene.refresh(.None)
+            if scene.needs_drawing() {
+                let frame = scene.draw(config.theme)
+                let canvas = bwl.PixelCanvas { width: frame.width, height: frame.height, rgba: frame.rgba }
+                window.present_rgba(canvas) catch { e => fail client_error(e) }
+                host_busy = true
+            }
+            now = monotonic_ms()
+        }
+        // An overdue frame waits for the host, whose `FrameDone` ends the wait.
+        let wait_ms = if now < next_frame_ms { next_frame_ms - now } else { interval_ms }
+        window.step(mut poller, .Some(std.num.min(wait_ms, SIGNAL_CHECK_MS) * 1_000_000), mut events) catch {
+            e => fail client_error(e)
+        }
+    }
+}
+
+priv fn load_storyboard(path: str) -> CameraTrack needs { std.sys.Fs } fails { ArgosError } {
+    try {
+        std.json.decode<CameraTrack>(std.sys.Fs.read_text(path)?)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail .BackendError { detail: "cannot read storyboard '$path': ${kind.message()}" }
+        std.Malformed { .. } => fail .InvalidParams { detail: "storyboard '$path' is not UTF-8" }
+        std.json.Bad { at, expected, .. } => fail .InvalidParams {
+            detail: "storyboard '$path' is no camera track: expected $expected at byte $at",
+        }
+    }
+}
+
+/// Starts `ffmpeg`, which encodes the raw frames it reads from its standard input as H.264.
+priv fn start_encoder(config: RecordCanvasConfig) -> std.sys.IoChild needs { std.sys.Process } fails { ArgosError } {
+    let argv: Vec<str> = [
+        "ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", "${config.width}x${config.height}",
+        "-r", "${config.fps}", "-i", "pipe:0", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "superfast",
+        "-tune", "zerolatency", "-crf", "18", "-movflags", "+faststart", config.out_mp4.clone(),
+    ]
+    // In a group of its own, Ctrl-C in the terminal reaches only us, and the film still gets its end.
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Capture, own_group: true, reset_sigpipe: true }
+    std.sys.spawn_io(std.sys.argv_command(argv), options) catch { e => fail io_error("start ffmpeg", e) }
+}
+
+/// Records the canvas of all sessions of `config` as an MP4 file for `config.duration_ms`, or until SIGINT or
+/// SIGTERM, which end the film early but whole.
+///
+/// The film runs in real time. When it falls behind, the camera still moves in every frame, but only every third
+/// one asks the sessions for news until the film has caught up. On a computer too slow even for that, recording
+/// takes longer than the film. Fails `InvalidParams` for an odd or zero size,
+/// which the pixel format cannot hold, or a zero rate.
+pub fn run_record_canvas(config: RecordCanvasConfig)
+    needs {
+        std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Signals
+    }
+    fails { ArgosError }
+{
+    if config.width == 0 || config.height == 0 || config.width % 2 != 0 || config.height % 2 != 0 {
+        fail .InvalidParams { detail: "a film needs an even width and height, got ${config.width}x${config.height}" }
+    }
+    if config.fps == 0 {
+        fail .InvalidParams { detail: "a film needs at least 1 frame a second" }
+    }
+    let track: Option<CameraTrack> = match config.storyboard_path {
+        .Some(path) => .Some(load_storyboard(path)?)
+        .None => .None
+    }
+    let signals = std.sys.Signals.open([.Int, .Term]) catch { e => fail io_error("watch signals", e) }
+    defer { std.sys.Signals.close(move signals) ?? () }
+    let scene = MultiSessionScene.connect(config.sessions, config.row_gap, config.width, config.height)?
+    defer MultiSessionScene.close(move scene)
+    // Before the clock starts, because the first frames of all windows take a while.
+    scene.refresh(.None)
+    let encoder = start_encoder(config)?
+    let filmed = try film_sessions(config, track, signals, mut scene, mut encoder)
+    let ended = std.sys.IoChild.close(move encoder) catch { e => fail io_error("finish ffmpeg", e) }
+    if !(ended.status is .Code { code: 0 }) {
+        fail .BackendError { detail: "ffmpeg failed (${ended.status}): ${ended.stderr.trim()}" }
+    }
+    filmed?
+}
+
+/// Sends the frames of the film to `encoder`, each at its time.
+priv fn film_sessions(
+    config: RecordCanvasConfig,
+    track: Option<CameraTrack>,
+    signals: std.sys.SignalWatcher,
+    mut scene: MultiSessionScene,
+    mut encoder: std.sys.IoChild,
+)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Signals }
+    fails { ArgosError }
+{
+    let fps = config.fps.to_u64()
+    let total = std.num.max(config.duration_ms * fps / 1_000, 1)
+    let frame = CapturedFrame { width: 0, height: 0, damage_seq: 0, rgba: [] }
+    let without_news: u64 = 0
+    let start = std.sys.Clock.now()
+    for i in 0..total {
+        let arrived = std.sys.Signals.try_recv(signals) catch { e => fail io_error("read signals", e) }
+        if arrived.is_some() {
+            return
+        }
+        let due_ns = i * 1_000_000_000 / fps
+        let now_ns = std.sys.Clock.now() - start
+        if now_ns < due_ns {
+            std.sys.Clock.sleep(std.time.nanos(due_ns - now_ns))
+        }
+        let late = now_ns >= (i + 1) * 1_000_000_000 / fps
+        let news = !late || without_news == LATE_FRAMES_MAX
+        without_news = if news { 0 } else { without_news + 1 }
+        if track is .Some(t) {
+            let camera = t.sample(i * 1_000 / fps)
+            scene.ctrl.camera = camera
+            if news {
+                scene.refresh(.Some(scene.viewed()))
+                // Changed windows may have fitted the overview again.
+                scene.ctrl.camera = camera
+            }
+        } else if news {
+            scene.refresh(.None)
+        }
+        if scene.needs_drawing() {
+            frame = scene.draw(config.theme)
+        }
+        encoder.write_all(frame.rgba) catch { e => fail io_error("send a frame to ffmpeg", e) }
+    }
+}

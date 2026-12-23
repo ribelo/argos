@@ -222,16 +222,24 @@ priv fn Coverage.of_axis(from: u64, to: u64, start: f64, step: f64, len: u64) ->
 @overflow(wrap)
 priv fn add_row(mut red_blue: Vec<u32>, mut green_alpha: Vec<u32>, row: [u8], weight: u32) {
     let done: u64 = 0
-    if all_opaque(row) {
-        let mask = std.simd.u32x8.splat(0x00ff_00ffu32)
-        let eight = std.simd.u32x8.splat(8u32)
-        let by = std.simd.u32x8.splat(weight)
-        while done + 8 <= red_blue.len() {
-            let px: simd<u32, 8> = std.simd.u32x8.load(row, done * 4)
+    let mask = std.simd.u32x8.splat(0x00ff_00ffu32)
+    let alpha_mask = std.simd.u32x8.splat(0xff00_0000u32)
+    let eight = std.simd.u32x8.splat(8u32)
+    let by = std.simd.u32x8.splat(weight)
+    while done + 8 <= red_blue.len() {
+        let px: simd<u32, 8> = std.simd.u32x8.load(row, done * 4)
+        if ((px & alpha_mask) == alpha_mask).bitmask() == 0xffu32 {
             std.simd.u32x8.store_slice(std.simd.u32x8.load_slice(red_blue, done) + (px & mask) * by, mut red_blue, done)
             std.simd.u32x8.store_slice(std.simd.u32x8.load_slice(green_alpha, done) + (px >> eight & mask) * by, mut green_alpha, done)
-            done += 8
+        } else {
+            for i in done..done + 8 {
+                let p = std.bytes.load_u32_le(row, i * 4)
+                let lanes = scale_lanes(spread(p | 0xff00_0000), (p >> 24).to_u64())
+                red_blue[i] += (lanes & 0xffff_ffff).to_u32() * weight
+                green_alpha[i] += (lanes >> 32).to_u32() * weight
+            }
         }
+        done += 8
     }
     for i in done..red_blue.len() {
         let px = std.bytes.load_u32_le(row, i * 4)
@@ -253,7 +261,7 @@ priv fn average(taps: [Tap], left: u64, red_blue: [u32], green_alpha: [u32]) -> 
         red_green += (sum & LANE_HALVES) * tap.weight
         blue_alpha += (sum >> 16 & LANE_HALVES) * tap.weight
     }
-    red_green >> 16 & LANE_BYTES | blue_alpha & 0x00ff_0000_00ff_0000
+    red_green >> 16 & 0x0000_00ff_0000_00ff | blue_alpha & 0x00ff_0000_00ff_0000
 }
 
 /// Scales `frame` onto the `span` of `r` by averaging the source area under each screen pixel.

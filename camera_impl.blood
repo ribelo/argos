@@ -1,0 +1,66 @@
+/// Playback of the camera tracks in `camera.blood`.
+namespace argos
+
+/// The smallest zoom a track reaches, so that its logarithm is finite.
+priv const TRACK_ZOOM_MIN: f64 = 0.0001
+
+/// The camera at zoom one centered on the world's origin.
+pub fn Camera.identity() -> Camera {
+    Camera { x: 0.0, y: 0.0, zoom: 1.0 }
+}
+
+/// How far a move has come after the share `u` of its time, both from 0 to 1.
+pub fn CameraEase.apply(ease: CameraEase, u: f64) -> f64 {
+    match ease {
+        .Linear => u
+        .CubicInOut => {
+            if u < 0.5 {
+                4.0 * u * u * u
+            } else {
+                let rest = 2.0 - 2.0 * u
+                1.0 - rest * rest * rest / 2.0
+            }
+        }
+        .QuintOut => {
+            let rest = 1.0 - u
+            1.0 - rest * rest * rest * rest * rest
+        }
+    }
+}
+
+priv fn CameraKeyframe.camera(k: CameraKeyframe) -> Camera {
+    Camera { x: k.center_x, y: k.center_y, zoom: std.f64.max(k.zoom, TRACK_ZOOM_MIN) }
+}
+
+/// The camera at `t_ms`: the first keyframe before the track, the last one after it, and in between a move
+/// eased as the later keyframe says. An empty track shows [[Camera.identity]].
+///
+/// Zoom moves evenly in its logarithm, which looks like constant speed.
+pub fn CameraTrack.sample(track: CameraTrack, t_ms: u64) -> Camera {
+    if track.keyframes.is_empty() {
+        return Camera.identity()
+    }
+    if t_ms >= track.duration_ms() {
+        return track.keyframes[track.keyframes.len() - 1].camera()
+    }
+    let next = track.keyframes.find_index({ k => k.at_ms > t_ms }) ?? 0
+    if next == 0 {
+        return track.keyframes[0].camera()
+    }
+    let k0 = track.keyframes[next - 1]
+    let from = k0.camera()
+    let k1 = track.keyframes[next]
+    let to = k1.camera()
+    let e = k1.ease.apply((t_ms - k0.at_ms).to_f64() / (k1.at_ms - k0.at_ms).to_f64())
+    let ln_ratio = std.f64.ln(to.zoom) - std.f64.ln(from.zoom)
+    Camera {
+        x: from.x + (to.x - from.x) * e,
+        y: from.y + (to.y - from.y) * e,
+        zoom: from.zoom * std.f64.exp(ln_ratio * e),
+    }
+}
+
+/// When the last keyframe is reached; zero for an empty track.
+pub fn CameraTrack.duration_ms(track: CameraTrack) -> u64 {
+    if track.keyframes.is_empty() { 0 } else { track.keyframes[track.keyframes.len() - 1].at_ms }
+}

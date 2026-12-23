@@ -31,11 +31,14 @@ pub fn cli_usage() -> str {
       resume WIN_ID
       spawn [--no-isolate] [--] PROGRAM [ARG...]
       attach [--win-id ID] [--fps N] [--width W] [--height H] [--display WAYLAND_DISPLAY]
+      attach --all | --sessions NAME,NAME [--runtime-dir DIR] [--fps N] [--width W] [--height H] [--display WAYLAND_DISPLAY]
+      record-canvas --out FILE [--storyboard JSON] [--sessions NAME,NAME] [--runtime-dir DIR] [--fps N] [--width W] [--height H] [--duration-ms MS]
       export-script JOURNAL
 
     Options may stand before or after COMMAND. After -- everything is an operand.
     stop, resume and attach use the session's admin.sock, all others its agent.sock. --socket names the
-    one the command needs.
+    one the command needs. attach --all and record-canvas show every session of --runtime-dir, or those that
+    --sessions names. The --storyboard file holds the keyframes of the camera.
     """
 }
 
@@ -60,6 +63,12 @@ priv fn parse_command(mut scan: CliScan, name: str) -> CliCommand fails { ArgosE
     if name == "export-script" {
         check_operands(scan, ["JOURNAL"])?
         return .ExportScript { journal_path: nonempty(scan, 1, "JOURNAL")? }
+    }
+    if name == "attach" && (scan.options.contains("--all") || scan.options.contains("--sessions")) {
+        return parse_attach_all(mut scan)?
+    }
+    if name == "record-canvas" {
+        return parse_record_canvas(mut scan)?
     }
     let session = scan.options.remove("--session") ?? "default"
     if name == "start" {
@@ -188,6 +197,48 @@ priv fn parse_command(mut scan: CliScan, name: str) -> CliCommand fails { ArgosE
     }
 }
 
+/// Parses `attach` for several sessions. `--sessions` alone stands for `--all` too.
+priv fn parse_attach_all(mut scan: CliScan) -> CliCommand fails { ArgosError } {
+    check_operands(scan, [])?
+    for option in ["--session", "--socket", "--win-id"] {
+        if scan.options.contains(option) {
+            fail .InvalidParams { detail: "option '$option' does not apply to 'attach' for several sessions" }
+        }
+    }
+    scan.options.remove("--all")
+    let base = MultiSessionAttachConfig { sessions: [] }
+    .AttachAll {
+        runtime_dir: scan.options.remove("--runtime-dir"),
+        sessions: take_sessions(mut scan)?,
+        fps: take_positive(mut scan, "--fps", base.fps)?,
+        width: take_positive(mut scan, "--width", base.width)?,
+        height: take_positive(mut scan, "--height", base.height)?,
+        display: scan.options.remove("--display"),
+    }
+}
+
+priv fn parse_record_canvas(mut scan: CliScan) -> CliCommand fails { ArgosError } {
+    check_operands(scan, [])?
+    let .Some(out_mp4) = scan.options.remove("--out") else {
+        fail .InvalidParams { detail: "'record-canvas' needs --out" }
+    }
+    let base = RecordCanvasConfig { sessions: [], out_mp4 }
+    let duration_ms = take_count(mut scan, "--duration-ms", base.duration_ms)?
+    if duration_ms == 0 {
+        fail .InvalidParams { detail: "--duration-ms must be at least 1" }
+    }
+    .RecordCanvas {
+        runtime_dir: scan.options.remove("--runtime-dir"),
+        sessions: take_sessions(mut scan)?,
+        storyboard_path: scan.options.remove("--storyboard"),
+        out_mp4: base.out_mp4.clone(),
+        fps: take_positive(mut scan, "--fps", base.fps)?,
+        width: take_positive(mut scan, "--width", base.width)?,
+        height: take_positive(mut scan, "--height", base.height)?,
+        duration_ms,
+    }
+}
+
 priv fn scan_args(args: [str]) -> CliScan fails { ArgosError } {
     let scan = CliScan { operands: [], options: Map.new() }
     let i: u64 = 0
@@ -208,7 +259,7 @@ priv fn scan_args(args: [str]) -> CliScan fails { ArgosError } {
         if scan.options.contains(name) {
             fail .InvalidParams { detail: "option '$name' is given twice" }
         }
-        if name is "--no-isolate" | "--redact" && inline_value is .None {
+        if name is "--no-isolate" | "--redact" | "--all" && inline_value is .None {
             scan.options.insert(name, "")
             continue
         }
@@ -251,6 +302,7 @@ priv fn takes_value(name: str) -> bool {
         "--session" | "--socket" | "--runtime-dir" | "--out" | "--format" | "--mods" | "--action" => true
         "--button" | "--since-seq" | "--quiet-ms" | "--timeout-ms" | "--app-id" | "--title" | "--mime" => true
         "--win-id" | "--fps" | "--width" | "--height" | "--display" | "--reason" => true
+        "--sessions" | "--storyboard" | "--duration-ms" => true
         _ => false
     }
 }
@@ -314,6 +366,22 @@ priv fn parse_mods(list: str) -> Vec<str> fails { ArgosError } {
     mods
 }
 
+/// The names in `--sessions`; empty when it is absent.
+priv fn take_sessions(mut scan: CliScan) -> Vec<str> fails { ArgosError } {
+    let .Some(list) = scan.options.remove("--sessions") else { return [] }
+    let sessions: Vec<str> = []
+    for name in list.split(",") {
+        if name.is_empty() {
+            fail .InvalidParams { detail: "--sessions has an empty name in '$list'" }
+        }
+        if sessions.contains(name) {
+            fail .InvalidParams { detail: "--sessions names '$name' twice" }
+        }
+        sessions.push(name.clone())
+    }
+    sessions
+}
+
 priv fn take_count(mut scan: CliScan, option: str, fallback: u64) -> u64 fails { ArgosError } {
     match scan.options.remove(option) {
         .Some(text) => parse_count(option, text)?
@@ -358,21 +426,26 @@ pub fn resolve_admin_socket(session: str, socket: Option<str>) -> str needs { st
 
 /// The paths of `session` when no option says where it lives.
 priv fn default_session_paths(session: str) -> SessionPaths needs { std.sys.Env } fails { ArgosError } {
+    SessionPaths.resolve(session, default_runtime_root()?)?
+}
+
+/// The directory that holds the session directories when no option names one.
+priv fn default_runtime_root() -> str needs { std.sys.Env } fails { ArgosError } {
     for name in ["XDG_RUNTIME_DIR", "TMPDIR"] {
         if std.sys.Env.var(name) is .Some(root) {
             if !root.is_empty() {
-                return SessionPaths.resolve(session, std.path.join(root, "argos"))?
+                return std.path.join(root, "argos")
             }
         }
     }
-    fail .InvalidParams { detail: "neither XDG_RUNTIME_DIR nor TMPDIR is set; pass --socket PATH" }
+    fail .InvalidParams { detail: "neither XDG_RUNTIME_DIR nor TMPDIR is set; pass --socket PATH or --runtime-dir DIR" }
 }
 
 /// Maps `cmd` to its JSON-RPC method and params object, or `.None` when it is not a single request.
 /// Values JSON-RPC cannot carry (a non-finite coordinate, an empty `argv`) fail `InvalidParams`.
 pub fn build_cli_rpc_request(cmd: CliCommand) -> Option<(str, str)> fails { ArgosError } {
     match cmd {
-        .Start { .. } | .Attach { .. } | .ExportScript { .. } => .None
+        .Start { .. } | .Attach { .. } | .AttachAll { .. } | .RecordCanvas { .. } | .ExportScript { .. } => .None
         .Stop { .. } => .Some(("shutdown", "{}"))
         .SessionInfo { .. } => .Some(("session_info", "{}"))
         .Windows { .. } => .Some(("windows", "{}"))

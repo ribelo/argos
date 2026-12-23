@@ -138,8 +138,56 @@ test "attach parses with viewer defaults and overrides" {
     }
 }
 
+test "attach for several sessions and record-canvas parse with their defaults and overrides" {
+    let base = MultiSessionAttachConfig { sessions: [] }
+    let all = CliCommand.AttachAll {
+        runtime_dir: .None,
+        sessions: [],
+        fps: base.fps,
+        width: base.width,
+        height: base.height,
+        display: .None,
+    }
+    assert parse_words("attach --all")? == all && parse_words("--all attach")? == all
+    assert build_cli_rpc_request(all)? is .None
+    let picked = CliCommand.AttachAll {
+        runtime_dir: .Some("/run/x"),
+        sessions: ["s1", "s2"],
+        fps: 60,
+        width: 800,
+        height: 600,
+        display: .Some("wayland-1"),
+    }
+    let line = "attach --sessions s1,s2 --runtime-dir /run/x --fps 60 --width 800 --height 600 --display wayland-1"
+    assert parse_words(line)? == picked && parse_words("$line --all")? == picked
+
+    let film = parse_words("record-canvas --out a.mp4")?
+    assert film == .RecordCanvas {
+        runtime_dir: .None,
+        sessions: [],
+        storyboard_path: .None,
+        out_mp4: "a.mp4",
+        fps: 30,
+        width: 1920,
+        height: 1080,
+        duration_ms: 15_000,
+    }
+    assert build_cli_rpc_request(film)? is .None
+    let options = "--storyboard s.json --runtime-dir /run/x --sessions s1 --fps 60 --width 1280 --height 720 --duration-ms 900"
+    assert parse_words("record-canvas --out /a.mp4 $options")? == .RecordCanvas {
+        runtime_dir: .Some("/run/x"),
+        sessions: ["s1"],
+        storyboard_path: .Some("s.json"),
+        out_mp4: "/a.mp4",
+        fps: 60,
+        width: 1280,
+        height: 720,
+        duration_ms: 900,
+    }
+}
+
 test "invalid arguments fail with a message that names them" {
-    let cases: [(str, str); 40] = [
+    let cases: [(str, str); 51] = [
         ("--session s1", "missing command"),
         ("frobnicate", "unknown command 'frobnicate'"),
         ("windows --verbose", "unknown option '--verbose'"),
@@ -179,6 +227,17 @@ test "invalid arguments fail with a message that names them" {
         ("attach --win-id foot", "--win-id must be an unsigned integer, got 'foot'"),
         ("attach --fps 0", "--fps must be from 1 to 2147483647, got '0'"),
         ("attach --width 4294967296", "--width must be from 1 to"),
+        ("attach --runtime-dir /a", "option '--runtime-dir' does not apply to 'attach'"),
+        ("attach --all=1", "unknown option '--all=1'"),
+        ("attach --all --session s1", "option '--session' does not apply to 'attach' for several sessions"),
+        ("attach --all --win-id 1", "option '--win-id' does not apply to 'attach' for several sessions"),
+        ("attach --all --out a", "option '--out' does not apply to 'attach'"),
+        ("attach --sessions a,,b", "--sessions has an empty name in 'a,,b'"),
+        ("attach --sessions a,b,a", "--sessions names 'a' twice"),
+        ("record-canvas", "'record-canvas' needs --out"),
+        ("record-canvas --out a --duration-ms 0", "--duration-ms must be at least 1"),
+        ("record-canvas --out a --session s1", "option '--session' does not apply to 'record-canvas'"),
+        ("windows --all", "option '--all' does not apply to 'windows'"),
         ("windows --fps 30", "option '--fps' does not apply to 'windows'"),
     ]
     let wrong: Vec<str> = []
@@ -198,7 +257,7 @@ test "usage lists every command once" {
     let wrong: Vec<str> = []
     for name in [
         "start", "stop", "session-info", "windows", "shot", "type", "key", "click", "scroll", "wait-damage",
-        "wait-idle", "wait-window", "clipboard-get", "clipboard-set", "handoff", "resume", "spawn", "attach", "export-script",
+        "wait-idle", "wait-window", "clipboard-get", "clipboard-set", "handoff", "resume", "spawn", "record-canvas", "export-script",
     ] {
         let count: u64 = 0
         for line in usage.lines() {
@@ -211,6 +270,8 @@ test "usage lists every command once" {
         }
     }
     assert wrong == []
+    // One line for a single session, one for several.
+    assert usage.contains("\n  attach [--win-id ID]") && usage.contains("\n  attach --all | --sessions")
 }
 
 test "daemon commands map to requests that decode as protocol params" {
