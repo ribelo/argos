@@ -15,3 +15,7 @@ The whiteboard also runs alone. It prints its address, and each browser window i
     bun demo/whiteboard_server.ts watch http://127.0.0.1:8080   # live statistics in a terminal
 
 Drag to draw. Keys: `p` pen, `a` arrow, `b` box; after a box, type its label and press Enter.
+
+`record_in_niri.ts` films `argos attach --all` live in the real niri desktop for 26 seconds, on an empty workspace:
+
+    bun demo/record_in_niri.ts --argos-bin PATH/TO/argos --out argos-in-niri-raw.mp4   # --dry-run leaves niri alone
