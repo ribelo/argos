@@ -1,0 +1,289 @@
+/// Session journal codec, file storage, deterministic replay and PsychoScript export.
+namespace argos
+
+/// Encodes `record` as one JSON line without a trailing newline.
+pub fn encode_journal_line(record: JournalRecord) -> str {
+    std.json.encode(record)
+}
+
+/// Decodes one JSONL line. Anything but exactly one well-formed record fails `InvalidParams`.
+pub fn decode_journal_line(line: str) -> JournalRecord fails { ArgosError } {
+    try {
+        std.json.decode<JournalRecord>(line)?
+    } catch {
+        std.json.Bad { at, expected, .. } => fail .InvalidParams {
+            detail: "malformed journal record at byte $at, expected $expected",
+        }
+    }
+}
+
+/// Parses a whole `events.jsonl`, skipping blank lines. Fails `InvalidParams`, naming the line, on a
+/// malformed record or a `seq` that does not strictly increase.
+pub fn parse_journal_jsonl(text: str) -> Vec<JournalRecord> fails { ArgosError } {
+    let records: Vec<JournalRecord> = []
+    let last_seq: Option<u64> = .None
+    let line_no: u64 = 0
+    for line in text.lines() {
+        line_no += 1
+        if line.trim().is_empty() {
+            continue
+        }
+        let record = try {
+            decode_journal_line(line)?
+        } catch {
+            ArgosError.InvalidParams { detail } => fail .InvalidParams { detail: "journal line $line_no: $detail" }
+            _ => ?
+        }
+        if last_seq is .Some(last) {
+            if record.seq <= last {
+                fail .InvalidParams { detail: "journal line $line_no: seq ${record.seq} does not follow $last" }
+            }
+        }
+        last_seq = .Some(record.seq)
+        records.push(move record)
+    }
+    records
+}
+
+priv fn encode_records(records: [JournalRecord]) -> str {
+    let out = ""
+    for record in records {
+        out.push(encode_journal_line(record))
+        out.push("\n")
+    }
+    out
+}
+
+/// In-memory journal that numbers records from 1.
+pub struct JournalRecorder {
+    pub next_seq: u64
+    pub records: Vec<JournalRecord>
+}
+
+/// Creates an empty recorder.
+pub fn JournalRecorder.new() -> JournalRecorder {
+    JournalRecorder { next_seq: 1, records: [] }
+}
+
+priv fn JournalRecorder.push_entry(
+    mut r: JournalRecorder,
+    elapsed_ms: u64,
+    actor: ActorKind,
+    move entry: JournalEntry,
+) -> JournalRecord {
+    let record = JournalRecord { seq: r.next_seq, elapsed_ms, actor, entry }
+    r.next_seq += 1
+    r.records.push(record.clone())
+    record
+}
+
+/// Records a control action; `params_json` is its JSON-RPC params object or array.
+pub fn JournalRecorder.record_action(
+    mut r: JournalRecorder,
+    elapsed_ms: u64,
+    actor: ActorKind,
+    method: str,
+    params_json: str,
+) -> JournalRecord {
+    r.push_entry(elapsed_ms, actor, .Action { method: method.clone(), params_json: params_json.clone() })
+}
+
+/// Records a compositor state transition.
+pub fn JournalRecorder.record_event(
+    mut r: JournalRecorder,
+    elapsed_ms: u64,
+    kind: str,
+    win_id: Option<u64>,
+    damage_seq: Option<u64>,
+    detail_json: str,
+) -> JournalRecord {
+    let entry = JournalEntry.Event { kind: kind.clone(), win_id, damage_seq, detail_json: detail_json.clone() }
+    r.push_entry(elapsed_ms, .Compositor, move entry)
+}
+
+/// Records the pixel hash of a full, uncropped window capture and where its image is stored.
+pub fn JournalRecorder.record_keyframe(
+    mut r: JournalRecorder,
+    elapsed_ms: u64,
+    win_id: u64,
+    damage_seq: u64,
+    pixel_hash: str,
+    format: str,
+    path: str,
+) -> JournalRecord {
+    let entry = JournalEntry.Keyframe {
+        win_id,
+        damage_seq,
+        pixel_hash: pixel_hash.clone(),
+        format: format.clone(),
+        path: path.clone(),
+    }
+    r.push_entry(elapsed_ms, .Compositor, move entry)
+}
+
+/// Encodes every record as newline-terminated JSONL.
+pub fn JournalRecorder.to_jsonl(r: JournalRecorder) -> str {
+    encode_records(r.records)
+}
+
+/// Replaces the journal at `path` with `records`.
+pub fn write_journal_file(path: str, records: [JournalRecord]) needs { std.sys.Fs } fails { ArgosError } {
+    std.sys.write_text(path, encode_records(records)) catch {
+        std.sys.IoError { .. } => fail .BackendError { detail: "cannot write journal '$path'" }
+    }
+}
+
+/// Appends `record` to the journal at `path`, creating the file when missing. The caller owns `seq`
+/// order; [[parse_journal_jsonl]] enforces it on reading.
+pub fn append_journal_file(path: str, record: JournalRecord) needs { std.sys.Fs } fails { ArgosError } {
+    let line = encode_journal_line(record)
+    line.push("\n")
+    try {
+        let fd = std.sys.Fs.open(path, .Append)?
+        let wrote: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, std.bytes.of_str(line))
+        std.sys.Fs.close(move fd)?
+        wrote?
+    } catch {
+        std.sys.IoError { .. } => fail .BackendError { detail: "cannot append to journal '$path'" }
+    }
+}
+
+/// Reads and validates the journal at `path`.
+pub fn read_journal_file(path: str) -> Vec<JournalRecord> needs { std.sys.Fs } fails { ArgosError } {
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail .BackendError { detail: "cannot read journal '$path'" }
+        std.Malformed { .. } => fail .InvalidParams { detail: "journal '$path' is not UTF-8" }
+    }
+    parse_journal_jsonl(text)?
+}
+
+/// `events.jsonl` at `path`. A journal nothing was appended to yet has no file and reads as empty.
+pub layer SessionJournal.File(path: str): SessionJournal needs { std.sys.Fs } {
+    fn append(record: JournalRecord) fails { ArgosError } { append_journal_file(path, record)? }
+    fn read_all() -> Vec<JournalRecord> fails { ArgosError } {
+        let exists = try {
+            std.sys.Fs.exists(path)?
+        } catch {
+            std.sys.IoError { .. } => fail .BackendError { detail: "cannot inspect journal '$path'" }
+        }
+        if exists { read_journal_file(path)? } else { [] }
+    }
+}
+
+/// Sends one recorded call through `dispatcher`. Params that are not a JSON object or array fail
+/// `InvalidParams` before anything runs; an error reply fails `BackendError`.
+priv fn replay_call(mut dispatcher: ArgosDispatcher, seq: u64, method: str, params_json: str) -> jsonrpc.Response
+    needs { WindowBackend, ProcessSpawner, std.sys.Fs }
+    fails { ArgosError }
+{
+    let request = try {
+        let id = jsonrpc.Id.Int { value: seq.to_i64() }
+        jsonrpc.encode_request(jsonrpc.Request.with_params_raw(id, method.clone(), params_json.clone())?)?
+    } catch {
+        jsonrpc.Error { message, .. } => fail .InvalidParams { detail: "journal seq $seq '$method': $message" }
+    }
+    let response = try {
+        jsonrpc.parse_response(dispatcher.handle_json(request))?
+    } catch {
+        jsonrpc.Error { message, .. } => fail .BackendError { detail: "replay of seq $seq '$method': $message" }
+    }
+    if response.error() is .Some(e) {
+        fail .BackendError { detail: "replay of seq $seq '$method' failed with ${e.code}: ${e.message}" }
+    }
+    response
+}
+
+/// Replays every recorded action in order and stops at the first one that fails.
+///
+/// With `verify_keyframes`, each keyframe captures its window and compares pixel hashes: a difference is
+/// counted, but a window that cannot be captured fails `BackendError`. Events are not compared.
+pub fn replay_journal(records: [JournalRecord], mut dispatcher: ArgosDispatcher, verify_keyframes: bool) -> ReplayReport
+    needs { WindowBackend, ProcessSpawner, std.sys.Fs }
+    fails { ArgosError }
+{
+    let report = ReplayReport { actions_replayed: 0, sync_waits_matched: 0, keyframes_verified: 0, keyframe_mismatches: 0 }
+    for record in records {
+        match record.entry {
+            .Action { method, params_json } => {
+                let _ = replay_call(mut dispatcher, record.seq, method, params_json)?
+                report.actions_replayed += 1
+                if method is "wait_damage" | "wait_idle" | "wait_window" {
+                    report.sync_waits_matched += 1
+                }
+            }
+            .Keyframe { win_id, pixel_hash, .. } => if verify_keyframes {
+                let response = replay_call(mut dispatcher, record.seq, "shot", "{\"win_id\":$win_id}")?
+                let shot: ShotResult = try {
+                    response.decode_result()?
+                } catch {
+                    jsonrpc.Error { message, .. } => fail .BackendError {
+                        detail: "keyframe seq ${record.seq}: $message",
+                    }
+                }
+                if shot.pixel_hash == pixel_hash {
+                    report.keyframes_verified += 1
+                } else {
+                    report.keyframe_mismatches += 1
+                }
+            }
+            .Event { .. } => ()
+        }
+    }
+    report
+}
+
+/// Whether `method` is an `argos.*` host tool a script may call.
+priv fn is_script_method(method: str) -> bool {
+    match method {
+        "windows" | "shot" | "type" | "key" | "pointer" => true
+        "wait_damage" | "wait_idle" | "wait_window" => true
+        "clipboard_get" | "clipboard_set" | "spawn" | "human_control" | "session_info" => true
+        _ => false
+    }
+}
+
+/// Appends a one-line JavaScript comment; every JavaScript line terminator in `text` becomes a space, so
+/// recorded text can never leave the comment.
+priv fn push_comment(mut out: str, text: str) {
+    out.push("// ")
+    out.push(text.replace("\n", " ").replace("\r", " ").replace("\u{2028}", " ").replace("\u{2029}", " "))
+    out.push("\n")
+}
+
+/// Exports a journal as the body of an async PsychoScript program: one `await argos.<method>(<params>)` per
+/// action, and comments for events and keyframes.
+///
+/// Recorded strings never become code. An action that is not a known `argos.*` tool, or whose params are
+/// not a JSON object or array, becomes a `throw`, so the script stops there instead of skipping it.
+pub fn export_psychoscript(records: [JournalRecord]) -> str {
+    let out = ""
+    for record in records {
+        match record.entry {
+            .Action { method, params_json } => {
+                let valid: Result<(), jsonrpc.Error> = try jsonrpc.validate_params_bytes(params_json)
+                if is_script_method(method) && valid.is_ok() {
+                    out.push("await argos.$method($params_json);\n")
+                } else {
+                    out.push("throw new Error(\"journal seq ${record.seq} is not an exportable argos action\");\n")
+                }
+            }
+            .Event { kind, win_id, damage_seq, detail_json } => {
+                let text = "event: $kind"
+                if win_id is .Some(id) {
+                    text.push(" win_id=$id")
+                }
+                if damage_seq is .Some(seq) {
+                    text.push(" damage_seq=$seq")
+                }
+                text.push(" $detail_json")
+                push_comment(mut out, text)
+            }
+            .Keyframe { win_id, damage_seq, pixel_hash, .. } => {
+                push_comment(mut out, "event: keyframe win_id=$win_id damage_seq=$damage_seq expected pixel_hash=$pixel_hash")
+            }
+        }
+    }
+    out
+}

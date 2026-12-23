@@ -1,0 +1,309 @@
+namespace argos
+
+/// Inputs that reached the mock backend, in order; the mock renders its frame from them.
+priv service JournalInputs {
+    fn add(input: str)
+    fn all() -> Vec<str>
+}
+
+priv layer JournalInputs.Memory: JournalInputs {
+    let inputs: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    fn add(input: str) {
+        inputs.with_mutex({ v => v.push(input.clone()) })
+    }
+    fn all() -> Vec<str> {
+        inputs.with_mutex({ v => v.clone() })
+    }
+}
+
+/// One window, 7, whose 4x2 frame is a digest of every input so far. `tint` alters one pixel byte.
+priv layer WindowBackend.JournalMock(tint: u8): WindowBackend needs { JournalInputs } {
+    fn list_windows() -> Vec<WindowInfo> fails { ArgosError } { [] }
+    fn window_damage_seq(win_id: WinId) -> u64 fails { ArgosError } {
+        check_journal_window(win_id)?
+        JournalInputs.all().len()
+    }
+    fn capture_frame(win_id: WinId, include_popups: bool) -> CapturedFrame fails { ArgosError } {
+        check_journal_window(win_id)?
+        let inputs = JournalInputs.all()
+        let digest = std.hash.blake3(std.bytes.of_str(std.text.join(inputs, "\n")))
+        let rgba: Vec<u8> = []
+        for i in 0..32 {
+            rgba.push(digest[i])
+        }
+        rgba[0] = rgba[0] ^ tint
+        CapturedFrame { width: 4, height: 2, damage_seq: inputs.len(), rgba }
+    }
+    fn inject_text(win_id: WinId, text: str) fails { ArgosError } {
+        check_journal_window(win_id)?
+        JournalInputs.add("text $text")
+    }
+    fn inject_key(win_id: WinId, key: str, mods: Vec<str>, action: str) fails { ArgosError } {
+        check_journal_window(win_id)?
+        JournalInputs.add("key $key $action")
+    }
+    fn inject_pointer(params: PointerParams) fails { ArgosError } {
+        check_journal_window(WinId { raw: params.win_id })?
+        JournalInputs.add("pointer ${params.kind} ${params.x} ${params.y}")
+    }
+    fn clipboard_get(mime: str) -> ClipboardResult fails { ArgosError } { fail .Timeout { op: "clipboard_get" } }
+    fn clipboard_set(mime: str, text: str) fails { ArgosError } { JournalInputs.add("clipboard $text") }
+}
+
+priv layer ProcessSpawner.JournalMock: ProcessSpawner needs { JournalInputs } {
+    fn spawn(params: SpawnParams) -> SpawnResult fails { ArgosError } {
+        JournalInputs.add("spawn ${std.text.join(params.argv, " ")}")
+        SpawnResult { pid: 100, profile_dir: .None }
+    }
+    fn terminate_all() fails { ArgosError } {}
+}
+
+priv fn check_journal_window(win_id: WinId) fails { ArgosError } {
+    if win_id.raw != 7 {
+        fail .WindowNotFound { win_id: win_id.raw }
+    }
+}
+
+priv fn journal_dispatcher() -> ArgosDispatcher {
+    let meta = ArgosSessionMeta { session: "j", wayland_display: "wayland-j", rpc_socket: "/j.sock", runtime_dir: "/j" }
+    ArgosDispatcher { meta, takeover: TakeoverState.new() }
+}
+
+/// `rpc_code` of the failure, or 0 for a success.
+priv fn journal_code<T>(outcome: Result<T, ArgosError>) -> i64 {
+    match outcome {
+        .Ok(_) => 0
+        .Err(e) => e.rpc_code()
+    }
+}
+
+/// One record of every actor and entry variant, with text that needs escaping.
+priv fn every_variant() -> JournalRecorder {
+    let r = JournalRecorder.new()
+    let _ = r.record_action(0, .AgentRpc, "type", r#"{"win_id":7,"text":"Zażółć gęślą jaźń\n\"ok\""}"#)
+    let _ = r.record_action(5, .PsychoScript, "windows", "{}")
+    let _ = r.record_action(5, .HumanAttach, "key", "{\n\"win_id\":7,\r\n\"key\":\"Return\"}")
+    let _ = r.record_event(9, "title_changed", .Some(7), .Some(3), r#"{"title":"żółw"}"#)
+    let _ = r.record_event(10, "takeover", .None, .None, "{}")
+    let _ = r.record_keyframe(11, 7, 3, "00ff", "png", "/keyframes/00ff.png")
+    r
+}
+
+test "every actor and entry variant survives a JSONL round trip" {
+    let r = every_variant()
+    for i in 0..r.records.len() {
+        assert r.records[i].seq == i + 1
+        let line = encode_journal_line(r.records[i])
+        assert !line.contains("\n")
+        assert !line.contains("\r")
+        assert decode_journal_line(line)? == r.records[i]
+    }
+    assert r.records[3].actor == .Compositor
+    assert r.next_seq == 7
+    assert parse_journal_jsonl(r.to_jsonl())? == r.records
+    assert parse_journal_jsonl("\n  \n${r.to_jsonl()}\r\n\n")? == r.records
+    assert parse_journal_jsonl("")?.is_empty()
+}
+
+test "malformed lines and non-increasing seq are refused" {
+    let r = every_variant()
+    let one = encode_journal_line(r.records[0])
+    let two = encode_journal_line(r.records[1])
+    let bad_lines: [str; 5] = ["", "{", "[]", r#"{"seq":1}"#, "$one $two"]
+    for line in bad_lines {
+        assert journal_code(try decode_journal_line(line)) == -32602
+    }
+    let bad_texts: [str; 4] = ["$one\n$one", "$two\n$one", "$one\n${one[0..20]}", "$one\nnot json\n$two"]
+    for text in bad_texts {
+        assert journal_code(try parse_journal_jsonl(text)) == -32602
+    }
+    let outcome: Result<Vec<JournalRecord>, ArgosError> = try parse_journal_jsonl("$one\n\n$one")
+    let .Err(e) = outcome else {
+        assert false
+        return
+    }
+    assert e == .InvalidParams { detail: "journal line 3: seq 1 does not follow 1" }
+}
+
+test "journal files write, append and read back" {
+    provide { std.sys.MemFs } {
+        let r = every_variant()
+        let path = "/events.jsonl"
+        write_journal_file(path, r.records.view_of()[0..2])?
+        for i in 2..r.records.len() {
+            append_journal_file(path, r.records[i])?
+        }
+        assert read_journal_file(path)? == r.records
+        assert std.sys.Fs.read_text(path)? == r.to_jsonl()
+
+        write_journal_file(path, r.records.view_of()[0..1])?
+        assert read_journal_file(path)?.len() == 1
+
+        append_journal_file("/fresh.jsonl", r.records[0])?
+        assert read_journal_file("/fresh.jsonl")?.len() == 1
+        assert journal_code(try read_journal_file("/missing.jsonl")) == -32005
+        assert journal_code(try append_journal_file("/no/dir/x.jsonl", r.records[0])) == -32005
+        assert journal_code(try write_journal_file("/no/dir/x.jsonl", r.records)) == -32005
+    }
+}
+
+test "a journal on the real file system writes, appends and reads back" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("argos-journal")?
+        let path = std.path.join(dir.path(), "events.jsonl")
+        let r = every_variant()
+        let wrote: Result<(), ArgosError> = try {
+            write_journal_file(path, r.records.view_of()[0..2])?
+            for i in 2..r.records.len() {
+                append_journal_file(path, r.records[i])?
+            }
+        }
+        let got: Result<Vec<JournalRecord>, ArgosError> = try read_journal_file(path)
+        std.r#test.TempDir.close(move dir)?
+        assert wrote.is_ok()
+        assert got == .Ok(r.records)
+    }
+}
+
+test "the SessionJournal file layer reads empty, then what was appended" {
+    let r = every_variant()
+    let path = "/session.jsonl"
+    provide { std.sys.MemFs, SessionJournal.File(path) } {
+        assert SessionJournal.read_all()?.is_empty()
+        for record in r.records {
+            SessionJournal.append(record)?
+        }
+        assert SessionJournal.read_all()? == r.records
+        assert read_journal_file(path)? == r.records
+    }
+}
+
+priv const SESSION_ACTIONS: [(str, str); 4] = [
+    ("spawn", r#"{"argv":["foot","-e","sh"]}"#),
+    ("type", r#"{"win_id":7,"text":"cześć"}"#),
+    ("pointer", r#"{"win_id":7,"kind":"click","x":12.5,"y":3.0}"#),
+    ("clipboard_set", r#"{"text":"skopiowane"}"#),
+]
+
+/// Runs the session live, journalling each action and a final keyframe, and returns `events.jsonl`.
+priv fn record_live_session() -> str
+    needs { WindowBackend, ProcessSpawner, std.sys.Fs }
+    fails { ArgosError, jsonrpc.Error, std.sys.IoError, std.Malformed }
+{
+    let d = journal_dispatcher()
+    let r = JournalRecorder.new()
+    for (method, params) in SESSION_ACTIONS {
+        let record = r.record_action(r.next_seq * 10, .AgentRpc, method, params)
+        let reply = d.handle_json("{\"jsonrpc\":\"2.0\",\"id\":${record.seq},\"method\":\"$method\",\"params\":$params}")
+        assert jsonrpc.parse_response(reply)?.is_ok()
+    }
+    let _ = r.record_event(45, "damage", .Some(7), .Some(4), "{}")
+    let reply = d.handle_json(r#"{"jsonrpc":"2.0","id":9,"method":"shot","params":{"win_id":7}}"#)
+    let shot: ShotResult = jsonrpc.parse_response(reply)?.decode_result()?
+    let _ = r.record_keyframe(50, 7, shot.damage_seq, shot.pixel_hash, shot.format, "/keyframes/a.png")
+    write_journal_file("/events.jsonl", r.records)?
+    std.sys.Fs.read_text("/events.jsonl")?
+}
+
+/// Replays `jsonl` from a file against a fresh session; returns the report and the inputs it caused.
+priv fn replay_fresh(jsonl: str, tint: u8, verify: bool) -> (ReplayReport, Vec<str>)
+    fails { ArgosError, std.sys.IoError }
+{
+    provide { std.sys.MemFs, JournalInputs.Memory, WindowBackend.JournalMock(tint), ProcessSpawner.JournalMock } {
+        std.sys.write_text("/events.jsonl", jsonl)?
+        let d = journal_dispatcher()
+        let report = replay_journal(read_journal_file("/events.jsonl")?, mut d, verify)?
+        (report, JournalInputs.all())
+    }
+}
+
+test "a recorded session replays deterministically and a mutated frame is a mismatch" {
+    let jsonl = provide { std.sys.MemFs, JournalInputs.Memory, WindowBackend.JournalMock(0), ProcessSpawner.JournalMock } {
+        record_live_session()?
+    }
+    let clean = ReplayReport { actions_replayed: 4, sync_waits_matched: 0, keyframes_verified: 1, keyframe_mismatches: 0 }
+    let inputs = ["spawn foot -e sh", "text cześć", "pointer click 12.5 3.0", "clipboard skopiowane"]
+    for _ in 0..2 {
+        let (report, got) = replay_fresh(jsonl, 0, true)?
+        assert report == clean
+        assert got == inputs
+    }
+
+    let (mutated, _) = replay_fresh(jsonl, 1, true)?
+    assert mutated == ReplayReport { actions_replayed: 4, sync_waits_matched: 0, keyframes_verified: 0, keyframe_mismatches: 1 }
+
+    let (unverified, _) = replay_fresh(jsonl, 1, false)?
+    assert unverified == ReplayReport { actions_replayed: 4, sync_waits_matched: 0, keyframes_verified: 0, keyframe_mismatches: 0 }
+}
+
+/// Replays one action followed by a good one; returns the failure code and the inputs that got through.
+priv fn replay_faulty(method: str, params: str) -> (i64, u64) {
+    provide { std.sys.MemFs, JournalInputs.Memory, WindowBackend.JournalMock(0), ProcessSpawner.JournalMock } {
+        let r = JournalRecorder.new()
+        let _ = r.record_action(0, .AgentRpc, method, params)
+        let _ = r.record_action(1, .AgentRpc, "clipboard_set", r#"{"text":"after"}"#)
+        let d = journal_dispatcher()
+        let code = journal_code(try replay_journal(r.records, mut d, true))
+        (code, JournalInputs.all().len())
+    }
+}
+
+test "replay stops at the first failing action" {
+    assert replay_faulty("clipboard_set", r#"{"text":"before"}"#) == (0, 2)
+    assert replay_faulty("type", r#"{"win_id":8,"text":"x"}"#) == (-32005, 0)
+    assert replay_faulty("no_such_method", "{}") == (-32005, 0)
+    assert replay_faulty("type", "{") == (-32602, 0)
+    assert replay_faulty("clipboard_set", r#"{"text":"a"},"method":"windows""#) == (-32602, 0)
+}
+
+test "a keyframe of a window that is gone fails instead of counting as a mismatch" {
+    provide { std.sys.MemFs, JournalInputs.Memory, WindowBackend.JournalMock(0), ProcessSpawner.JournalMock } {
+        let r = JournalRecorder.new()
+        let _ = r.record_keyframe(0, 8, 1, "00", "png", "/k.png")
+        let d = journal_dispatcher()
+        assert journal_code(try replay_journal(r.records, mut d, true)) == -32005
+        assert journal_code(try replay_journal(r.records, mut d, false)) == 0
+    }
+}
+
+test "export turns a session into awaited argos calls and comments" {
+    let r = JournalRecorder.new()
+    for (method, params) in SESSION_ACTIONS {
+        let _ = r.record_action(0, .HumanAttach, method, params)
+    }
+    let _ = r.record_event(1, "window_mapped", .Some(7), .None, r#"{"app_id":"foot"}"#)
+    let _ = r.record_keyframe(2, 7, 4, "00ff", "png", "/keyframes/a.png")
+    let _ = r.record_action(3, .AgentRpc, "wait_idle", r#"{"win_id":7}"#)
+    let script = export_psychoscript(r.records)
+    assert script == """
+        await argos.spawn({"argv":["foot","-e","sh"]});
+        await argos.type({"win_id":7,"text":"cześć"});
+        await argos.pointer({"win_id":7,"kind":"click","x":12.5,"y":3.0});
+        await argos.clipboard_set({"text":"skopiowane"});
+        // event: window_mapped win_id=7 {"app_id":"foot"}
+        // event: keyframe win_id=7 damage_seq=4 expected pixel_hash=00ff
+        await argos.wait_idle({"win_id":7});
+
+        """
+    for banned in ["sleep", "import", "fetch"] {
+        assert !script.contains(banned)
+    }
+    assert export_psychoscript([]) == ""
+}
+
+test "recorded text cannot escape into exported code" {
+    let r = JournalRecorder.new()
+    let _ = r.record_action(0, .AgentRpc, "type", r#"{}); fetch("x"); ({}"#)
+    let _ = r.record_action(0, .AgentRpc, "windows(); fetch", "{}")
+    let _ = r.record_action(0, .AgentRpc, "sleep", "{}")
+    let _ = r.record_event(0, "a\nb\rc\u{2028}d\u{2029}e", .None, .None, "{\n}")
+    let _ = r.record_keyframe(0, 7, 1, "00\nff", "png", "/k.png")
+    assert export_psychoscript(r.records) == """
+        throw new Error("journal seq 1 is not an exportable argos action");
+        throw new Error("journal seq 2 is not an exportable argos action");
+        throw new Error("journal seq 3 is not an exportable argos action");
+        // event: a b c d e { }
+        // event: keyframe win_id=7 damage_seq=1 expected pixel_hash=00 ff
+
+        """
+}
