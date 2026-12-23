@@ -44,7 +44,6 @@
         BWL_WAYLAND_XML = "${pkgs.wayland-scanner}/share/wayland/wayland.xml";
         BWL_WAYLAND_PROTOCOLS_DIR = "${pkgs.wayland-protocols}/share/wayland-protocols";
         BWL_WLR_PROTOCOLS_DIR = "${pkgs.wlr-protocols}/share/wlr-protocols";
-        BLOOD_PKG_ALLOW_LOCAL = "1";
       };
     };
 }

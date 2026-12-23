@@ -1,6 +1,6 @@
 # argos
 
-Headless, window-centric virtual Wayland window manager for AI agents ("tmux for Wayland desktops"), written in [Blood](https://blood-lang.org/) on top of [`bwl`](../bwl).
+Headless, window-centric virtual Wayland window manager for AI agents ("tmux for Wayland desktops"), written in [Blood](https://blood-lang.org/) on top of [`bwl`](https://github.com/ribelo/bwl).
 
 Status: **0.0.1 experimental**. Built and tested with Blood `0.0.19` on x86_64 Linux (`foot` and `google-chrome-stable --ozone-platform=wayland --disable-gpu`, live `attach` tested on `niri`).
 
@@ -54,7 +54,6 @@ Stop the session cleanly (reaps all spawned child process groups and removes soc
 - **Software `wl_shm` only:** Chrome/Chromium runs with `--disable-gpu`. No `dmabuf`/Vulkan GPU acceleration yet.
 - **Viewer frame transport:** `viewer_frame` currently writes raw RGBA frames to runtime tmpfs files rather than zero-copy `SCM_RIGHTS` memfds. Performance is ~30 fps across 8-10 live Chrome windows at 1080p; zero-copy transport is planned next.
 - **Script export only:** `export-script` emits JavaScript/PsychoScript automation scripts from `events.jsonl`, but an embedded PsychoScript runtime is not bundled yet.
-- **Local `bwl` dependency:** `package.blood` currently points to the sibling `bwl` git repository (`file:///...`); update `source` in `package.blood` when fetching `bwl` from a remote URL.
 - **Linux x86_64 only.**
 
 ## Development & verification

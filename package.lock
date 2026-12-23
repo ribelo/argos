@@ -2,7 +2,7 @@ Lock {
   deps: [
     LockedDep {
       name: "bwl"
-      url: "file:///home/ribelo/projects/ribelo/bwl"
+      url: "https://github.com/ribelo/bwl"
       version: "0.1.0"
       ref: "refs/heads/main"
       commit: "665d6ec63999d1033a25e4c3fa6587baf997bd2a"
