@@ -1,0 +1,65 @@
+/// Public contracts for `argos attach` / `detach` live 2D infinite canvas viewer and human takeover.
+///
+/// Pure Blood, decoupled from the host Wayland window transport (`bwl.WaylandWindow`) so both the
+/// 2D canvas software rasterizer and the interactive pan/zoom/takeover state machine are fully
+/// testable headlessly and reusable as an overview renderer in future `vein`.
+namespace argos
+
+/// One window's latest captured RGBA8 frame placed on the 2D infinite canvas for rendering.
+pub struct CanvasTileFrame {
+    pub win_id: WinId
+    pub rect: CanvasRect
+    pub human_control: bool
+    pub focused: bool
+    pub frame: CapturedFrame
+}
+
+/// Visual theme for the 2D infinite canvas viewer (muted dark palette matching Rafał's niri config).
+@derive(Copy, std.Eq, std.Show)
+pub struct CanvasTheme {
+    pub bg_r: u8 = 0x1e
+    pub bg_g: u8 = 0x23
+    pub bg_b: u8 = 0x26
+    pub border_r: u8 = 0x37
+    pub border_g: u8 = 0x41
+    pub border_b: u8 = 0x45
+    pub active_r: u8 = 0xa7
+    pub active_g: u8 = 0xc0
+    pub active_b: u8 = 0x80
+    pub takeover_r: u8 = 0xe6
+    pub takeover_g: u8 = 0x98
+    pub takeover_b: u8 = 0x75
+    pub border_px: u32 = 2
+}
+
+/// Viewer interaction mode inside `argos attach`.
+@derive(Copy, std.Eq, std.Show)
+pub enum AttachMode {
+    /// Pan-and-zoom 2D overview of all tiled windows; clicking a window zooms 1:1 and takes over.
+    Overview
+    /// 1:1 interactive human takeover of `win_id` (agent input locked via `human_control = true`).
+    Takeover { win_id: WinId }
+}
+
+/// Outbound control commands emitted by the `attach` viewer state machine toward the `argos` daemon.
+@derive(std.Eq, std.Show)
+pub enum AttachCommand {
+    SetHumanControl { win_id: Option<u64>, active: bool }
+    ForwardKey { win_id: WinId, key: u32, pressed: bool }
+    ForwardPointerMove { win_id: WinId, local_x: f64, local_y: f64 }
+    ForwardPointerButton { win_id: WinId, local_x: f64, local_y: f64, button: u32, pressed: bool }
+    ForwardPointerScroll { win_id: WinId, local_x: f64, local_y: f64, dx: f64, dy: f64 }
+    Detach
+}
+
+/// Interactive state of an `argos attach` viewer session.
+pub struct AttachController {
+    pub mode: AttachMode
+    pub camera: Camera
+    pub viewport_w: u32
+    pub viewport_h: u32
+    pub pointer_x: f64
+    pub pointer_y: f64
+    pub panning: bool
+    pub mods_depressed: u32
+}
