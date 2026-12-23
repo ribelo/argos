@@ -149,8 +149,144 @@ priv fn blend_over(src: u32, dst: u32) -> u32 {
     r | g << 8 | b << 16 | 0xff00_0000
 }
 
-/// Scales `frame` onto `r`, nearest neighbor. A frame that is empty or holds fewer bytes than its size
-/// says draws nothing.
+/// Low byte of each 16-bit lane.
+priv const LANE_BYTES: u64 = 0x00ff_00ff_00ff_00ff
+
+/// Low half of each 32-bit lane.
+priv const LANE_HALVES: u64 = 0x0000_ffff_0000_ffff
+
+/// What the weights of one screen pixel add up to on each axis. A channel times this still fits 16 bits.
+priv const FULL_WEIGHT: u64 = 256
+
+/// An RGBA8 pixel as four 16-bit lanes: red, blue, green and alpha, from the lowest.
+@inline
+@overflow(wrap)
+priv fn spread(px: u32) -> u64 {
+    let wide = px.to_u64()
+    wide & 0x00ff_00ff | (wide & 0xff00_ff00) << 24
+}
+
+/// Every lane of `lanes`, each at most 255, times `a / 255`, rounded to nearest.
+@inline
+@overflow(wrap)
+priv fn scale_lanes(lanes: u64, a: u64) -> u64 {
+    let t = lanes * a + 0x0080_0080_0080_0080
+    (t + (t >> 8 & LANE_BYTES)) >> 8 & LANE_BYTES
+}
+
+/// One source row or column, and its share of a screen pixel.
+@derive(Copy)
+priv struct Tap {
+    source: u64
+    weight: u64
+}
+
+/// The source pixels averaged by each screen pixel along one axis: those of screen pixel `i` are
+/// `taps[ends[i]..ends[i + 1]]`, whose weights add up to [[FULL_WEIGHT]].
+priv struct Coverage {
+    ends: Vec<u64>
+    taps: Vec<Tap>
+}
+
+/// Weights each source pixel by how much of the screen pixel it covers, for screen pixels `from..to` and
+/// `len` source pixels from `start` on. An axis that is not shrunk takes the one nearest source pixel.
+priv fn Coverage.of_axis(from: u64, to: u64, start: f64, step: f64, len: u64) -> Coverage {
+    let c = Coverage { ends: [0], taps: [] }
+    let edge = len.to_f64()
+    for at in from..to {
+        if step > 1.0 {
+            let lo = std.f64.clamp((at.to_f64() - start) * step, 0.0, edge)
+            let hi = std.f64.clamp((at.to_f64() + 1.0 - start) * step, 0.0, edge)
+            let first = std.num.min(lo.to_u64(), len - 1)
+            let end = std.num.max(std.num.min(std.f64.ceil(hi).to_u64(), len), first + 1)
+            let scale = FULL_WEIGHT.to_f64() / (hi - lo)
+            // Rounding the running sum, not each weight, keeps the total exact.
+            let done: u64 = 0
+            for i in first..end {
+                let sum = if i + 1 == end { FULL_WEIGHT } else { std.num.min(snap(((i + 1).to_f64() - lo) * scale).to_u64(), FULL_WEIGHT) }
+                if sum > done {
+                    c.taps.push(Tap { source: i, weight: sum - done })
+                    done = sum
+                }
+            }
+        } else {
+            c.taps.push(Tap { source: sample_index(at, start, step, len), weight: FULL_WEIGHT })
+        }
+        c.ends.push(c.taps.len())
+    }
+    c
+}
+
+/// Adds `weight` times each pixel of one source row to the sums, two 16-bit lanes in each, with colors
+/// premultiplied by alpha. No lane overflows, because the weights of a row add up to [[FULL_WEIGHT]].
+@overflow(wrap)
+priv fn add_row(mut red_blue: Vec<u32>, mut green_alpha: Vec<u32>, row: [u8], weight: u32) {
+    let done: u64 = 0
+    if all_opaque(row) {
+        let mask = std.simd.u32x8.splat(0x00ff_00ffu32)
+        let eight = std.simd.u32x8.splat(8u32)
+        let by = std.simd.u32x8.splat(weight)
+        while done + 8 <= red_blue.len() {
+            let px: simd<u32, 8> = std.simd.u32x8.load(row, done * 4)
+            std.simd.u32x8.store_slice(std.simd.u32x8.load_slice(red_blue, done) + (px & mask) * by, mut red_blue, done)
+            std.simd.u32x8.store_slice(std.simd.u32x8.load_slice(green_alpha, done) + (px >> eight & mask) * by, mut green_alpha, done)
+            done += 8
+        }
+    }
+    for i in done..red_blue.len() {
+        let px = std.bytes.load_u32_le(row, i * 4)
+        let lanes = scale_lanes(spread(px | 0xff00_0000), (px >> 24).to_u64())
+        red_blue[i] += (lanes & 0xffff_ffff).to_u32() * weight
+        green_alpha[i] += (lanes >> 32).to_u32() * weight
+    }
+}
+
+/// The average of the column sums under `taps`, as the lanes of [[spread]]. The sums start at column `left`.
+@inline
+@overflow(wrap)
+priv fn average(taps: [Tap], left: u64, red_blue: [u32], green_alpha: [u32]) -> u64 {
+    // Half of the total weight, so that the shifts below round to nearest.
+    let red_green: u64 = 0x0000_8000_0000_8000
+    let blue_alpha = red_green
+    for tap in taps {
+        let sum = red_blue[tap.source - left].to_u64() | green_alpha[tap.source - left].to_u64() << 32
+        red_green += (sum & LANE_HALVES) * tap.weight
+        blue_alpha += (sum >> 16 & LANE_HALVES) * tap.weight
+    }
+    red_green >> 16 & LANE_BYTES | blue_alpha & 0x00ff_0000_00ff_0000
+}
+
+/// Scales `frame` onto the `span` of `r` by averaging the source area under each screen pixel.
+///
+/// Each screen row first sums its source rows into one row of 16-bit lanes, then sums that row's columns
+/// into 32-bit lanes, so the only rounding of an opaque average is the final one.
+priv fn Raster.draw_shrunk(mut raster: Raster, r: ScreenRect, span: PixelSpan, frame: CapturedFrame, step_x: f64, step_y: f64) {
+    let sw = frame.width.to_u64()
+    let columns = Coverage.of_axis(span.left, span.right, r.left, step_x, sw)
+    let rows = Coverage.of_axis(span.top, span.bottom, r.top, step_y, frame.height.to_u64())
+    let left = columns.taps[0].source
+    let count = columns.taps[columns.taps.len() - 1].source + 1 - left
+    let red_blue = std.Vec.filled(count, 0u32)
+    let green_alpha = std.Vec.filled(count, 0u32)
+    for y in 0..span.bottom - span.top {
+        for i in 0..count { red_blue[i] = 0; green_alpha[i] = 0 }
+        for row in rows.taps[rows.ends[y]..rows.ends[y + 1]] {
+            let from = (row.source * sw + left) * 4
+            add_row(mut red_blue, mut green_alpha, frame.rgba[from..from + count * 4], row.weight.to_u32())
+        }
+        let at = ((span.top + y) * raster.width + span.left) * 4
+        for x in 0..span.right - span.left {
+            let lanes = average(columns.taps[columns.ends[x]..columns.ends[x + 1]], left, red_blue, green_alpha)
+            let to = at + x * 4
+            let a = lanes >> 48
+            if a < 255 { lanes += scale_lanes(spread(std.bytes.load_u32_le(raster.rgba, to)), 255 - a) }
+            raster.rgba.put_u32_le(to, (lanes & 0x00ff_00ff | lanes >> 24 & 0xff00_ff00).to_u32())
+        }
+    }
+}
+
+/// Scales `frame` onto `r`: nearest neighbor, or the area average when either axis shrinks. A frame that
+/// is empty or holds fewer bytes than its size says draws nothing.
 priv fn Raster.draw_frame(mut raster: Raster, r: ScreenRect, frame: CapturedFrame) {
     let span = raster.clip(r)
     if span.is_empty() { return }
@@ -159,6 +295,10 @@ priv fn Raster.draw_frame(mut raster: Raster, r: ScreenRect, frame: CapturedFram
     if sw == 0 || sh == 0 || sw * sh > frame.rgba.len() / 4 { return }
     let step_x = sw.to_f64() / (r.right - r.left)
     let step_y = sh.to_f64() / (r.bottom - r.top)
+    if step_x > 1.0 || step_y > 1.0 {
+        raster.draw_shrunk(r, span, frame, step_x, step_y)
+        return
+    }
     let columns: Vec<u64> = Vec.with_capacity(span.right - span.left)
     for x in span.left..span.right {
         columns.push(sample_index(x, r.left, step_x, sw) * 4)
@@ -184,9 +324,10 @@ priv fn Raster.draw_frame(mut raster: Raster, r: ScreenRect, frame: CapturedFram
 /// Draws the canvas seen through `cam` as an opaque `viewport_w` by `viewport_h` frame whose
 /// `damage_seq` is zero.
 ///
-/// Each tile's frame is stretched to its rectangle, with nearest-neighbor sampling, and is copied
-/// unchanged at zoom one. Borders lie outside their tiles and under every tile's pixels, so a border
-/// wider than a zoomed-out gap never hides content. Human control outranks focus for the color.
+/// Each tile's frame is stretched to its rectangle: averaged by area where that shrinks it, with
+/// nearest-neighbor sampling where it does not, so it is copied unchanged at zoom one. Borders lie
+/// outside their tiles and under every tile's pixels, so a border wider than a zoomed-out gap never
+/// hides content. Human control outranks focus for the color.
 pub fn render_canvas(viewport_w: u32, viewport_h: u32, cam: Camera, tiles: [CanvasTileFrame], theme: CanvasTheme) -> CapturedFrame {
     let width = viewport_w.to_u64()
     let height = viewport_h.to_u64()

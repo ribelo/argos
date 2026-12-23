@@ -106,6 +106,55 @@ test "overview draws backdrop, state borders and scaled windows at exact pixels"
     }
 }
 
+/// Rows of the 5x7 letters A, R, G, O and S, highest bit on the left.
+priv const LETTERS: [[u32; 7]; 5] = [
+    [14, 17, 17, 31, 17, 17, 17],
+    [30, 17, 17, 30, 20, 18, 17],
+    [14, 17, 16, 23, 17, 17, 14],
+    [14, 17, 17, 17, 17, 17, 14],
+    [15, 16, 16, 14, 1, 1, 30],
+]
+
+/// Lines of "ARGOS " with strokes `stroke` pixels wide, over a dark body with a one pixel frame.
+priv fn lettered_window(w: u32, h: u32, stroke: u32) -> CapturedFrame {
+    painted(w, h) { x, y =>
+        let column = x / stroke % 6
+        let row = y / stroke % 12
+        let letter = x / stroke / 6 % 6
+        if x == 0 || y == 0 || x + 1 == w || y + 1 == h { (211, 198, 170, 255) }
+        else if column < 5 && row < 7 && letter < 5 && LETTERS[letter.to_u64()][row.to_u64()] >> (4 - column) & 1 == 1 { (211, 198, 170, 255) }
+        else { (45, 53, 59, 255) }
+    }
+}
+
+test "a zoomed-out canvas keeps text, stripes and frame lines visible" {
+    let l = three_windows()
+    let tiles = [
+        tile_of(1, l.nodes[0].rect, lettered_window(800, 600, 2)),
+        // Bands of upright, level and checkered one pixel patterns, then rings of growing frequency.
+        tile_of(2, l.nodes[1].rect, painted(640, 480) { x, y =>
+            let on = if y < 80 { x % 2 } else if y < 160 { y % 2 } else if y < 240 { (x + y) % 2 } else { (x * x + y * y) / 512 % 2 }
+            if on == 1 { (211, 198, 170, 255) } else { (45, 53, 59, 255) }
+        }),
+        tile_of(3, l.nodes[2].rect, lettered_window(1200, 680, 3)),
+    ]
+    let shot = render_canvas(1280, 720, Camera { x: 736.0, y: 656.0, zoom: 0.5 }, tiles, CanvasTheme {})
+    // Every edge of window 1 at [272, 672) x [32, 332) shows half of its one pixel frame line.
+    for (x, y) in [(272u64, 200u64), (671, 200), (400, 32), (400, 331)] {
+        assert pixel(shot, x, y).0 >= 128
+    }
+    // All three bands of window 2 at [688, 1008) x [32, 272) average to the same color.
+    for y in [40u64, 80, 120] {
+        for x in 688..1008 { assert pixel(shot, x, y) == (128, 126, 115, 255) }
+    }
+    let png = image.png_encode(image.Image { w: shot.width, h: shot.height, pixels: shot.rgba })?
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        if std.sys.Env.var("MR_ROBOT_SCRATCH") is .Some(dir) {
+            std.sys.Fs.write(std.path.join(dir, "argos-canvas-downscale-proof.png"), png)?
+        }
+    }
+}
+
 test "zoom one copies every source pixel, also between whole pixels and past the viewport" {
     let source = noise(64, 48)
     let tiles = [tile_of(1, CanvasRect { x: 0.0, y: 0.0, w: 64.0, h: 48.0 }, source.clone())]
@@ -139,6 +188,132 @@ test "zoom four repeats each source pixel in a four pixel block" {
         }
     }
     assert wrong == 0
+}
+
+/// `source` drawn at `zoom` with its corner at the corner of a `vw` by `vh` viewport.
+priv fn drawn_at(source: CapturedFrame, zoom: f64, vw: u32, vh: u32) -> CapturedFrame {
+    let r = CanvasRect { x: 0.0, y: 0.0, w: source.width.to_f64(), h: source.height.to_f64() }
+    let cam = Camera { x: vw.to_f64() * 0.5 / zoom, y: vh.to_f64() * 0.5 / zoom, zoom }
+    render_canvas(vw, vh, cam, [tile_of(1, r, source.clone())], CanvasTheme {})
+}
+
+priv fn grey(v: u8) -> (u8, u8, u8, u8) { (v, v, v, 255) }
+
+/// The lowest and highest red value of the frame.
+priv fn red_range(f: CapturedFrame) -> (u8, u8) {
+    let low: u8 = 255
+    let high: u8 = 0
+    for y in 0..f.height.to_u64() {
+        for x in 0..f.width.to_u64() {
+            let v = pixel(f, x, y).0
+            low = std.num.min(low, v)
+            high = std.num.max(high, v)
+        }
+    }
+    (low, high)
+}
+
+test "one pixel patterns shrink to an even mid-grey" {
+    let checkers = painted(64, 64) { x, y => grey(if (x + y) % 2 == 0 { 0 } else { 255 }) }
+    let upright = painted(64, 64) { x, _ => grey(if x % 2 == 0 { 0 } else { 255 }) }
+    let level = painted(64, 64) { _, y => grey(if y % 2 == 0 { 0 } else { 255 }) }
+    for source in [checkers, upright, level] {
+        for (zoom, side) in [(0.5f64, 32u32), (0.25, 16u32)] {
+            assert red_range(drawn_at(source, zoom, side, side)) == (128, 128)
+        }
+        // Between whole ratios a pixel holds more of one stripe than of the other, but never only one.
+        for (zoom, side) in [(0.43f64, 27u32), (0.33, 21u32), (0.37, 23u32)] {
+            let (low, high) = red_range(drawn_at(source, zoom, side, side))
+            assert low >= 80 && high <= 175
+        }
+    }
+}
+
+test "a thin line keeps its brightness wherever it falls" {
+    for zoom in [0.5f64, 0.43, 0.33, 0.25] {
+        for line in 20u32..28 {
+            let source = painted(64, 8) { x, _ => grey(if x == line { 255 } else { 0 }) }
+            let shot = drawn_at(source, zoom, 16, 2)
+            let light: f64 = 0.0
+            for x in 0..16 { light += pixel(shot, x, 0).0.to_f64() }
+            // The tile snaps to whole pixels, so its real scale is a little off the zoom.
+            assert (light - 255.0 * zoom).abs() < 8.0
+        }
+    }
+}
+
+/// How much of source pixel `i` lies in `[lo, hi)`.
+priv fn overlap(i: u64, lo: f64, hi: f64) -> f64 {
+    std.f64.max(std.f64.min((i + 1).to_f64(), hi) - std.f64.max(i.to_f64(), lo), 0.0)
+}
+
+test "a shrunk tile matches the exact area average on every axis mix" {
+    let source = noise(40, 24)
+    let r = CanvasRect { x: 0.0, y: 0.0, w: 40.0, h: 24.0 }
+    // The tile sizes on screen: fractional, whole, one axis alone, and one axis shrunk with one stretched.
+    for (w, h) in [(17u32, 10u32), (13, 7), (39, 23), (20, 12), (40, 9), (1, 1)] {
+        let shape = CanvasRect { w: w.to_f64(), h: h.to_f64(), ..r }
+        let cam = Camera { x: w.to_f64() * 0.5, y: h.to_f64() * 0.5, zoom: 1.0 }
+        let shot = render_canvas(w, h, cam, [tile_of(1, shape, source.clone())], CanvasTheme {})
+        let sx = 40.0 / w.to_f64()
+        let sy = 24.0 / h.to_f64()
+        let worst: f64 = 0.0
+        for y in 0..h.to_u64() {
+            for x in 0..w.to_u64() {
+                let sum: f64 = 0.0
+                for j in 0..24 {
+                    let across = overlap(j, y.to_f64() * sy, (y + 1).to_f64() * sy)
+                    if across == 0.0 { continue }
+                    for i in 0..40 {
+                        sum += pixel(source, i, j).2.to_f64() * across * overlap(i, x.to_f64() * sx, (x + 1).to_f64() * sx)
+                    }
+                }
+                worst = std.f64.max(worst, (pixel(shot, x, y).2.to_f64() - sum / (sx * sy)).abs())
+            }
+        }
+        assert worst < 1.5
+    }
+    // Twice as tall and half as wide: rows repeat, columns average.
+    let bars = painted(4, 2) { x, y => grey((x * 40 + y * 10).to_u8()) }
+    let cam = Camera { x: 1.0, y: 2.0, zoom: 1.0 }
+    let shot = render_canvas(2, 4, cam, [tile_of(1, CanvasRect { x: 0.0, y: 0.0, w: 2.0, h: 4.0 }, bars)], CanvasTheme {})
+    for (y, left, right) in [(0u64, 20u8, 100u8), (1, 20, 100), (2, 30, 110), (3, 30, 110)] {
+        assert pixel(shot, 0, y) == grey(left) && pixel(shot, 1, y) == grey(right)
+    }
+}
+
+test "a flat color survives any shrinking unchanged" {
+    let flat = painted(600, 500) { _, _ => (1, 254, 77, 255) }
+    for side in [1u32, 2, 3, 7, 97, 211, 499] {
+        let cam = Camera { x: side.to_f64() * 0.5, y: side.to_f64() * 0.5, zoom: 1.0 }
+        let r = CanvasRect { x: 0.0, y: 0.0, w: side.to_f64(), h: side.to_f64() }
+        let shot = render_canvas(side, side, cam, [tile_of(1, r, flat.clone())], CanvasTheme {})
+        let wrong: u64 = 0
+        for y in 0..side.to_u64() {
+            for x in 0..side.to_u64() {
+                if pixel(shot, x, y) != (1, 254, 77, 255) { wrong += 1 }
+            }
+        }
+        assert wrong == 0
+    }
+}
+
+test "shrunk translucent pixels weigh their color by alpha" {
+    let theme = CanvasTheme { bg_r: 100, bg_g: 0, bg_b: 255 }
+    // Clear pixels hide a bright color that must not leak into the average.
+    let glass = painted(6, 2) { x, _ =>
+        match x {
+            0 => (200, 100, 0, 255)
+            1 => (255, 255, 255, 0)
+            2 | 3 => (255, 255, 255, 0)
+            _ => (200, 100, 0, 128)
+        }
+    }
+    let tiles = [tile_of(1, CanvasRect { x: 0.0, y: 0.0, w: 6.0, h: 2.0 }, glass)]
+    let shot = render_canvas(3, 1, Camera { x: 3.0, y: 1.0, zoom: 0.5 }, tiles, theme)
+    assert pixel(shot, 0, 0) == (150, 50, 127, 255)
+    assert pixel(shot, 1, 0) == (100, 0, 255, 255)
+    assert pixel(shot, 2, 0) == (150, 50, 127, 255)
 }
 
 test "translucent pixels blend over the backdrop and the result stays opaque" {
