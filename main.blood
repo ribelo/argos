@@ -1,0 +1,31 @@
+namespace argos
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("argos: headless Wayland agent WM (bootstrap)")
+    0
+}
+
+test "argos links bwl scm_rights FFI cleanly" {
+    provide { std.sys.Unix.Live, std.sys.SystemFs, std.sys.Net.Live, bwl.ScmSys } {
+        let (tx, rx) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move tx)
+        defer std.sys.Net.close_quiet(move rx)
+
+        let payload = std.bytes.of_str("argos-ping")
+        {
+            let fd = bwl.memfd_from_bytes(c"argos-test", payload.view_of(), true)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let send_fds: [i32; 1] = [fd.borrow().raw_fd()]
+            let hdr = std.bytes.of_str("OK")
+            let sent = bwl.scm_send_raw(tx.borrow().raw_fd(), hdr.view_of(), send_fds)?
+            assert sent == 2
+        }
+
+        let rbuf: [u8; 8] = [0; 8]
+        let rfds: [i32; 4] = [-1; 4]
+        let got = bwl.scm_recv_raw(rx.borrow().raw_fd(), mut rbuf, mut rfds)?
+        assert got.bytes == 2
+        assert got.fds == 1
+        std.sys.Fs.close_quiet(move std.os.from_raw(rfds[0]))
+    }
+}

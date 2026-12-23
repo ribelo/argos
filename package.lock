@@ -1,0 +1,31 @@
+Lock {
+  deps: [
+    LockedDep {
+      name: "bwl"
+      url: "file:///home/ribelo/projects/ribelo/bwl"
+      version: "0.1.0"
+      ref: "refs/heads/main"
+      commit: "09379cd65f0a0f9751afcfba0d7096c13891923a"
+      hash: "blake3:5457c72c203f85fab7ac840b2db4462b2e8142801ed809922ecdf28e32966a20"
+      allow_ffi: true
+    }
+    LockedDep {
+      name: "image"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.19"
+      commit: "2d107f137191b2c89b36998034017627a48fbf34"
+      hash: "blake3:8bbd11cf72a1f4dae27dc1684b514d5a66e6db7beefcf4b3d622576faa857f55"
+      path: "pkg/image"
+    }
+    LockedDep {
+      name: "jsonrpc"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.19"
+      commit: "2d107f137191b2c89b36998034017627a48fbf34"
+      hash: "blake3:aee685879c59fb5dc6b6f66f3d184bf3b96fafec1856088dccdcf53c430c87f7"
+      path: "pkg/jsonrpc"
+    }
+  ]
+}
