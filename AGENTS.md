@@ -57,6 +57,14 @@ BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 nix develop --accept-flake-config -c blood t
 - While a human holds takeover control on a window (`human_control = true`), conflicting agent input on that window is explicitly blocked or queued until the human releases control or detaches.
 - Closing or detaching the viewer never terminates the background `argos` daemon or any running apps inside the session.
 
+### 10. Deterministic recording and replay
+- Every control action entering `argos` (from agent JSON-RPC, PsychoScript programs, or human input during `attach`) and every observable compositor event (`window_mapped`, `window_unmapped`, `title_changed`, `damage_seq`, `shot` pixel hash and optional content-addressed keyframes) is appended to a structured session journal (`events.jsonl`).
+- Any recorded journal can be replayed deterministically against `argos` (synchronizing on `wait_window`, `wait_damage`, and `wait_idle`, never blind sleeps) for regression tests or repeatable desktop automation.
+
+### 11. Confined PsychoScript automation
+- `argos` supports running confined, resumable [PsychoScript](https://github.com/anomalyco/psychoscript) automation programs exposing only `argos.*` host tools (windows, input, capture, clipboard, sync waits, takeover) with zero ambient OS access.
+- Every PsychoScript host call flows through the same JSON-RPC contract, human takeover gate, and session journal, enabling suspend-to-bytes on human takeover (`attach`) followed by exact resume after detach, as well as exporting recorded sessions into editable PsychoScript scripts.
+
 ## Engineering workflow
 
 - **Contract-first development:** Vlad or `openai/gpt-6.3-astra` (`high` effort) authors all public contracts (structs, enums, `service`/effect boundaries, and invariants) before delegating implementation, glue code, and tests to auto-routed Subagents.
