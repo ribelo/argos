@@ -1218,7 +1218,7 @@ priv fn ArgosDaemon.write_viewer_frame(mut d: ArgosDaemon, p: ViewerFrameParams)
     let captured = d.compositor.capture_window(window.surface, p.include_popups) catch {
         e => fail compositor_error(p.win_id, e)
     }
-    std.sys.Fs.write_atomic(p.out_path, captured.canvas.rgba) catch {
+    std.sys.Fs.write(p.out_path, captured.canvas.rgba) catch {
         e => fail io_error("write frame to '${p.out_path}'", e)
     }
     let (origin_x, origin_y) = (captured.origin_x, captured.origin_y)

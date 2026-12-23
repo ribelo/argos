@@ -23,7 +23,7 @@ const USAGE = `usage: bun run_demo.ts [options]
 Needs google-chrome-stable, foot, dbus-run-session, ffmpeg and ffprobe on PATH.
 `;
 
-const FPS = 24;
+const FPS = 30;
 const FRAME = { w: 1920, h: 1080 };
 const DURATION_MS = 22_000;
 /** Vertical distance between two sessions on the recorded canvas; argos uses the same. */
