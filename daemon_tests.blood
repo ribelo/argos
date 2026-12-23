@@ -1,0 +1,421 @@
+/// Live tests of [[ArgosDaemon]] over its real sockets, with `foot` and `google-chrome-stable` as clients.
+namespace argos
+
+/// How long a reply may take: a cold Chrome needs up to 25 s to map its window.
+priv const REPLY_LIMIT_NS: u64 = 40_000_000_000
+
+/// Blue page with a large yellow heading. Its title repeats what is typed into the text field.
+priv const CHROME_PAGE: str = "data:text/html;charset=utf-8,<title>ARGOS_CHROME</title><body style='margin:0;background:%231e40af'><h1 style='margin:40px;color:%23facc15;font:bold 100px sans-serif'>ARGOS_CHROME_OK</h1><input style='position:absolute;left:40px;top:400px;width:600px;height:80px;font-size:40px' oninput='document.title=%22typed:%22%2Bthis.value'>"
+
+/// Sends `payload` and steps the daemon until its reply line arrived. With `half_close` the client ends
+/// its side right after the request, as `nc -N` does.
+priv fn daemon_exchange(mut d: ArgosDaemon, payload: str, half_close: bool) -> str
+    needs {
+        std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env,
+        bwl.ScmSys, bwl.SocketIo
+    }
+    fails { ArgosError, std.sys.IoError, std.Malformed }
+{
+    let fd = std.sys.Unix.connect(d.config.paths.rpc_socket)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, "$payload\n")?
+    if half_close {
+        std.sys.Net.shutdown_write(fd)?
+    }
+    std.sys.Net.set_nonblocking(fd, true)?
+    let reply = std.bytes.Bytes.new()
+    let start = std.sys.Clock.now()
+    while std.sys.Clock.now() - start < REPLY_LIMIT_NS {
+        d.step(.Some(20_000_000))?
+        let got = try std.sys.Net.recv_upto(fd, mut reply, 1_048_576)
+        if got is .Ok(0) {
+            fail ArgosError.BackendError { detail: "the daemon closed the connection" }
+        }
+        if reply.len() > 0 && reply.view_of()[reply.len() - 1] == '\n' {
+            return reply.to_str()?
+        }
+    }
+    fail ArgosError.Timeout { op: "reply to $payload" }
+}
+
+priv fn daemon_call(mut d: ArgosDaemon, method: str, params_json: str) -> jsonrpc.Response
+    needs {
+        std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env,
+        bwl.ScmSys, bwl.SocketIo
+    }
+    fails { ArgosError, std.sys.IoError, std.Malformed, jsonrpc.Error }
+{
+    let request = jsonrpc.Request.with_params_raw(.Int { value: 7 }, method.clone(), params_json.clone())?
+    jsonrpc.parse_response(daemon_exchange(mut d, jsonrpc.encode_request(request)?, false)?)?
+}
+
+/// The error code of a call that must fail, or `0` when it succeeded.
+priv fn daemon_error(mut d: ArgosDaemon, method: str, params_json: str) -> i32
+    needs {
+        std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env,
+        bwl.ScmSys, bwl.SocketIo
+    }
+    fails { ArgosError, std.sys.IoError, std.Malformed, jsonrpc.Error }
+{
+    match daemon_call(mut d, method, params_json)?.error() {
+        .Some(e) => e.code
+        .None => 0
+    }
+}
+
+priv fn test_daemon(root: str) -> ArgosDaemon
+    needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, bwl.ScmSys, bwl.SocketIo }
+    fails { ArgosError }
+{
+    ArgosDaemon.start(DaemonConfig { paths: SessionPaths.resolve("live", root)? })?
+}
+
+/// Where a proof image goes: the agent's scratch directory, else `fallback`.
+priv fn proof_path(name: str, fallback: str) -> str needs { std.sys.Env } {
+    std.path.join(std.sys.Env.var("MR_ROBOT_SCRATCH") ?? fallback, name)
+}
+
+priv fn distinct_pixels(img: image.Image) -> u64 {
+    let seen: Set<u32> = Set.new()
+    for i in 0..img.pixels.len() / 4 {
+        let at = i * 4
+        seen.insert(img.pixels[at].to_u32() << 16 | img.pixels[at + 1].to_u32() << 8 | img.pixels[at + 2].to_u32())
+    }
+    seen.len()
+}
+
+/// Counts the blue background and yellow heading pixels of [[CHROME_PAGE]].
+priv fn page_pixels(img: image.Image) -> (u64, u64) {
+    let blue: u64 = 0
+    let yellow: u64 = 0
+    for i in 0..img.pixels.len() / 4 {
+        let at = i * 4
+        let (r, g, b) = (img.pixels[at], img.pixels[at + 1], img.pixels[at + 2])
+        if b > 140 && r < 60 {
+            blue += 1
+        }
+        if r > 200 && g > 170 && b < 60 {
+            yellow += 1
+        }
+    }
+    (blue, yellow)
+}
+
+/// How many processes name `needle` on their command line.
+priv fn processes_naming(needle: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found: u64 = 0
+    for entry in std.sys.Fs.list("/proc")? {
+        // Most entries are no processes, and a process may end while we look.
+        let cmdline: Vec<u8> = std.sys.Fs.read("/proc/${entry.name}/cmdline") ?? []
+        if std.text.from_utf8_lossy(cmdline).contains(needle) {
+            found += 1
+        }
+    }
+    found
+}
+
+@timeout(ms: 60000)
+test "daemon live: foot is spawned, seen, captured and typed into, and its journal exports" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live
+    } {
+        let dir = std.r#test.TempDir.with_prefix("argos-d")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (pids, sockets, journal, first_hash) = {
+            let d = test_daemon(dir.path())?
+            defer ArgosDaemon.close(move d)
+
+            let argv: Vec<str> = ["foot", "--config", "/dev/null", "--", "sh", "-c", "printf 'ARGOS_FOOT_LIVE\\n'; cat"]
+            let spawned: SpawnResult = daemon_call(mut d, "spawn", std.json.encode(SpawnParams { argv }))?.decode_result()?
+            assert spawned.pid > 0 && spawned.profile_dir is .None
+            let wait = WaitWindowParams { app_id: .Some("foot"), timeout_ms: 20000 }
+            let mapped: WindowInfo = daemon_call(mut d, "wait_window", std.json.encode(wait))?.decode_result()?
+            let win_id = mapped.win_id
+            let idle = std.json.encode(WaitIdleParams { win_id, quiet_ms: 300, timeout_ms: 10000 })
+            let _: WindowInfo = daemon_call(mut d, "wait_idle", idle)?.decode_result()?
+
+            let windows: Vec<WindowInfo> = daemon_call(mut d, "windows", "{}")?.decode_result()?
+            assert windows.len() == 1
+            let window = windows[0].clone()
+            std.sys.Stdio.eprintln("foot window: $window")
+            assert window.win_id == win_id && window.app_id == "foot" && window.mapped && !window.human_control
+            assert window.pid > 0 && window.width > 0 && window.height > 0 && window.damage_seq > 0
+            assert window.canvas_x == 0.0 && window.canvas_y == 0.0
+
+            let proof = proof_path("argos-foot-proof.png", dir.path())
+            let shot_params = std.json.encode(ShotParams { win_id, out_path: .Some(proof.clone()) })
+            let shot: ShotResult = daemon_call(mut d, "shot", shot_params)?.decode_result()?
+            let img = image.decode(std.sys.Fs.read(proof)?, image.Caps {})?
+            let colours = distinct_pixels(img)
+            std.sys.Stdio.eprintln("foot proof: $proof ${img.w}x${img.h}, $colours colours, seq ${shot.damage_seq}")
+            assert img.w > 0 && img.h > 0 && img.w == shot.width && img.h == shot.height
+            assert colours > 10
+
+            let crop = ShotParams { win_id, format: "webp", crop: .Some(CropRect { x: 2, y: 3, width: 40, height: 20 }) }
+            let part: ShotResult = daemon_call(mut d, "shot", std.json.encode(crop))?.decode_result()?
+            let part_img = image.decode(std.enc.base64_decode_vec(part.base64 ?? "", .Standard)?, image.Caps {})?
+            assert part_img.w == 40 && part_img.h == 20 && part.out_path is .None
+
+            // The terminal echoes input, so each kind of it must change the picture.
+            let hashes: Vec<str> = [shot.pixel_hash.clone()]
+            let seq = shot.damage_seq
+            let inputs: Vec<(str, str)> = [
+                ("key", std.json.encode(KeyParams { win_id, key: "a" })),
+                ("key", std.json.encode(KeyParams { win_id, key: "b", mods: ["Shift"] })),
+                ("type", std.json.encode(TypeParams { win_id, text: "zażółć" })),
+                ("clipboard_set", std.json.encode(ClipboardSetParams { text: "PASTED" })),
+                ("key", std.json.encode(KeyParams { win_id, key: "v", mods: ["Ctrl", "Shift"] })),
+            ]
+            for (method, params) in inputs {
+                assert daemon_error(mut d, method, params)? == 0
+                if method == "clipboard_set" {
+                    continue
+                }
+                let damage = std.json.encode(WaitDamageParams { win_id, since_seq: seq })
+                let after: WindowInfo = daemon_call(mut d, "wait_damage", damage)?.decode_result()?
+                assert after.damage_seq > seq
+                let _: WindowInfo = daemon_call(mut d, "wait_idle", idle)?.decode_result()?
+                let next: ShotResult = daemon_call(mut d, "shot", shot_params)?.decode_result()?
+                assert !hashes.contains(next.pixel_hash)
+                std.sys.Stdio.eprintln("foot $method: seq $seq -> ${next.damage_seq}")
+                seq = next.damage_seq
+                hashes.push(next.pixel_hash.clone())
+            }
+
+            let clip: ClipboardResult = daemon_call(mut d, "clipboard_get", "{}")?.decode_result()?
+            assert clip.text == "PASTED" && clip.available_mimes.contains(clip.mime)
+
+            let move_to = std.json.encode(PointerParams { win_id, kind: "drag", x: 5.0, y: 5.0, to_x: .Some(90.0), to_y: .Some(9.0) })
+            assert daemon_error(mut d, "pointer", move_to)? == 0
+
+            // The close button of foot's title bar, which is drawn outside its root surface.
+            let close = PointerParams { win_id, kind: "click", x: shot.width.to_f64() - 19.0, y: 18.0 }
+            assert daemon_error(mut d, "pointer", std.json.encode(close))? == 0
+            let gone = daemon_error(mut d, "wait_idle", std.json.encode(WaitIdleParams { win_id, quiet_ms: 5000, timeout_ms: 9000 }))?
+            assert gone == -32001
+
+            let journal = d.config.paths.journal_path.clone()
+            let sockets: Vec<str> = [d.config.paths.rpc_socket.clone(), d.config.paths.wayland_socket.clone()]
+            assert daemon_exchange(mut d, r#"{"jsonrpc":"2.0","id":1,"method":"shutdown"}"#, false)?.contains(r#""result":{"ok":true}"#)
+            assert !d.step(.Some(0))?
+            ([spawned.pid, window.pid], sockets, journal, shot.pixel_hash.clone())
+        }
+        for socket in sockets {
+            assert !std.sys.Fs.exists(socket)?
+        }
+        for pid in pids {
+            // Init reaps foot, whose parent was the D-Bus wrapper.
+            for _ in 0..100 {
+                if test_pid_gone(pid) {
+                    break
+                }
+                std.sys.Clock.sleep(std.time.millis(20))
+            }
+            assert test_pid_gone(pid)
+        }
+
+        let records = parse_journal_jsonl(std.sys.Fs.read_text(journal)?)?
+        let script = export_psychoscript(records)
+        std.sys.Stdio.eprintln("foot journal: ${records.len()} records\n$script")
+        assert records.find_index({ r => r.entry is .Event { kind, .. } && kind == "window_mapped" }).is_some()
+        assert records.find_index({ r => r.entry is .Event { kind, .. } && kind == "window_unmapped" }).is_some()
+        assert records.find_index({ r => r.entry is .Keyframe { pixel_hash, .. } && pixel_hash == first_hash }).is_some()
+        for method in ["spawn", "wait_window", "wait_idle", "windows", "shot", "key", "type", "clipboard_set", "pointer"] {
+            assert script.contains("await argos.$method({")
+        }
+        assert !script.contains("throw new Error")
+    }
+}
+
+@timeout(ms: 120000)
+test "daemon live: an isolated Chrome renders, takes clicks and text, obeys takeover, and leaves no process" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live
+    } {
+        let dir = std.r#test.TempDir.with_prefix("argos-c")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let profile = {
+            let d = test_daemon(dir.path())?
+            defer ArgosDaemon.close(move d)
+
+            let argv: Vec<str> = ["google-chrome-stable", CHROME_PAGE]
+            let spawned: SpawnResult = daemon_call(mut d, "spawn", std.json.encode(SpawnParams { argv }))?.decode_result()?
+            let .Some(profile) = spawned.profile_dir else { fail std.NotFound {} }
+            assert profile.starts_with(dir.path())
+            let begun = std.sys.Clock.now()
+            let wait = WaitWindowParams { title: .Some("ARGOS_CHROME"), timeout_ms: 25000 }
+            let mapped: WindowInfo = daemon_call(mut d, "wait_window", std.json.encode(wait))?.decode_result()?
+            std.sys.Stdio.eprintln("chrome after ${(std.sys.Clock.now() - begun) / 1_000_000} ms: $mapped")
+            let win_id = mapped.win_id
+            assert mapped.pid > 0 && processes_naming(profile)? > 0
+
+            // The page may paint some time after its title is set.
+            let proof = proof_path("argos-chrome-proof.png", dir.path())
+            let shot_params = std.json.encode(ShotParams { win_id, out_path: .Some(proof.clone()) })
+            let img = image.Image { w: 0, h: 0, pixels: [] }
+            let blue: u64 = 0
+            let yellow: u64 = 0
+            for _ in 0..20 {
+                let idle = std.json.encode(WaitIdleParams { win_id, quiet_ms: 500, timeout_ms: 5000 })
+                daemon_call(mut d, "wait_idle", idle)?
+                let _: ShotResult = daemon_call(mut d, "shot", shot_params)?.decode_result()?
+                img = image.decode(std.sys.Fs.read(proof)?, image.Caps {})?
+                let counted = page_pixels(img)
+                blue = counted.0
+                yellow = counted.1
+                if yellow > 0 {
+                    break
+                }
+            }
+            std.sys.Stdio.eprintln(
+                "chrome proof: $proof ${img.w}x${img.h}, ${distinct_pixels(img)} colours, $blue blue, $yellow yellow",
+            )
+            assert img.w >= 400 && img.h >= 300
+            assert blue > 100_000 && yellow > 1_000
+
+            let lock = std.json.encode(HumanControlParams { win_id: .Some(win_id), active: true })
+            let typed = std.json.encode(TypeParams { win_id, text: "zażółć 🙃" })
+            assert daemon_error(mut d, "human_control", lock)? == 0
+            assert daemon_error(mut d, "type", typed)? == -32002
+            assert daemon_error(mut d, "key", std.json.encode(KeyParams { win_id, key: "a" }))? == -32002
+            assert daemon_error(mut d, "pointer", std.json.encode(PointerParams { win_id, kind: "move", x: 1.0, y: 1.0 }))? == -32002
+            assert daemon_error(mut d, "shot", shot_params)? == 0
+            let locked: Vec<WindowInfo> = daemon_call(mut d, "windows", "{}")?.decode_result()?
+            assert locked.len() == 1 && locked[0].human_control
+            assert daemon_error(mut d, "human_control", std.json.encode(HumanControlParams { active: false }))? == 0
+
+            let field = find_field(img)
+            assert field is .Some(_)
+            let (x, y) = field ?? (0.0, 0.0)
+            assert daemon_error(mut d, "pointer", std.json.encode(PointerParams { win_id, kind: "click", x, y }))? == 0
+            assert daemon_error(mut d, "type", typed)? == 0
+            let retitled = WaitWindowParams { title: .Some("typed:zażółć 🙃"), timeout_ms: 10000 }
+            let after: WindowInfo = daemon_call(mut d, "wait_window", std.json.encode(retitled))?.decode_result()?
+            std.sys.Stdio.eprintln("chrome title after typing: ${after.title}")
+
+            assert daemon_error(mut d, "shutdown", "{}")? == 0
+            profile
+        }
+        let left = processes_naming(profile)?
+        for _ in 0..100 {
+            if left == 0 {
+                break
+            }
+            std.sys.Clock.sleep(std.time.millis(50))
+            left = processes_naming(profile)?
+        }
+        std.sys.Stdio.eprintln("chrome processes left: $left")
+        assert left == 0
+    }
+}
+
+/// A point inside the white text field of [[CHROME_PAGE]], which starts at the first opaque white run of
+/// 500 pixels.
+priv fn find_field(img: image.Image) -> Option<(f64, f64)> {
+    for y in 0..img.h {
+        let run: u32 = 0
+        for x in 0..img.w {
+            let at = (y.to_u64() * img.w.to_u64() + x.to_u64()) * 4
+            let (r, g, b) = (img.pixels[at], img.pixels[at + 1], img.pixels[at + 2])
+            if r > 250 && g > 250 && b > 250 && img.pixels[at + 3] == 255 {
+                run += 1
+                if run >= 500 {
+                    return .Some((x.to_f64() - 200.0, y.to_f64() + 30.0))
+                }
+            } else {
+                run = 0
+            }
+        }
+    }
+    .None
+}
+
+@timeout(ms: 30000)
+test "daemon: replies, waits, batches and errors reach clients as JSON-RPC orders them" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.sys.SystemProcess, std.sys.Clock.Live, bwl.ScmSys, bwl.SocketIo.Live
+    } {
+        let dir = std.r#test.TempDir.with_prefix("argos-r")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (pid, stale) = {
+            let d = test_daemon(dir.path())?
+            defer ArgosDaemon.close(move d)
+
+            let info: SessionInfoResult = daemon_call(mut d, "session_info", "{}")?.decode_result()?
+            assert info.session == "live" && info.window_count == 0 && !info.human_attached
+            assert info.rpc_socket == d.config.paths.rpc_socket
+
+            assert daemon_error(mut d, "nope", "{}")? == -32601
+            assert daemon_error(mut d, "shot", "{}")? == -32602
+            assert daemon_error(mut d, "shot", r#"{"win_id":9}"#)? == -32001
+            assert daemon_error(mut d, "wait_idle", r#"{"win_id":9}"#)? == -32001
+            assert daemon_error(mut d, "clipboard_get", "{}")? == 0
+            assert daemon_exchange(mut d, "{nonsense", false)?.contains("-32700")
+
+            // A client that only ends its sending side still gets the answer to its wait.
+            let before = std.sys.Clock.now()
+            let wait = r#"{"jsonrpc":"2.0","id":"w","method":"wait_window","params":{"timeout_ms":300}}"#
+            let timed_out = daemon_exchange(mut d, wait, true)?
+            assert timed_out.contains("-32003") && timed_out.contains(r#""id":"w""#)
+            let took = (std.sys.Clock.now() - before) / 1_000_000
+            assert took >= 300 && took < 2000
+
+            let batch = r#"[{"jsonrpc":"2.0","id":1,"method":"windows"},{"jsonrpc":"2.0","method":"windows"},{"jsonrpc":"2.0","id":2,"method":"wait_window"}]"#
+            let answers = daemon_exchange(mut d, batch, false)?
+            assert answers.contains(r#""result":[]"#) && answers.contains("-32602")
+
+            // A second daemon must not take over the sockets of a live one.
+            assert (try refused_start(dir.path())) is .Err(.BackendError { .. })
+            assert daemon_error(mut d, "windows", "{}")? == 0
+
+            // Closing kills whatever still runs, and a new daemon replaces what a dead one left behind.
+            let argv: Vec<str> = ["sleep", "60"]
+            let asleep: SpawnResult = daemon_call(mut d, "spawn", std.json.encode(SpawnParams { argv }))?.decode_result()?
+            (asleep.pid, d.config.paths.rpc_socket.clone())
+        }
+        assert test_pid_gone(pid)
+        std.sys.Net.close_quiet(move std.sys.Unix.listen(stale, 1)?)
+        assert std.sys.Fs.exists(stale)?
+        ArgosDaemon.close(move test_daemon(dir.path())?)
+        assert !std.sys.Fs.exists(stale)?
+    }
+}
+
+/// Starts a daemon that is expected not to start.
+priv fn refused_start(root: str)
+    needs {
+        std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process,
+        bwl.ScmSys, bwl.SocketIo
+    }
+    fails { ArgosError }
+{
+    ArgosDaemon.close(move test_daemon(root)?)
+}
+
+test "argos links bwl scm_rights FFI cleanly" {
+    provide { std.sys.Unix.Live, std.sys.SystemFs, std.sys.Net.Live, bwl.ScmSys } {
+        let (tx, rx) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move tx)
+        defer std.sys.Net.close_quiet(move rx)
+
+        let payload = std.bytes.of_str("argos-ping")
+        {
+            let fd = bwl.memfd_from_bytes(c"argos-test", payload.view_of(), true)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let send_fds: [i32; 1] = [fd.borrow().raw_fd()]
+            let hdr = std.bytes.of_str("OK")
+            let sent = bwl.scm_send_raw(tx.borrow().raw_fd(), hdr.view_of(), send_fds)?
+            assert sent == 2
+        }
+
+        let rbuf: [u8; 8] = [0; 8]
+        let rfds: [i32; 4] = [-1; 4]
+        let got = bwl.scm_recv_raw(rx.borrow().raw_fd(), mut rbuf, mut rfds)?
+        assert got.bytes == 2
+        assert got.fds == 1
+        std.sys.Fs.close_quiet(move std.os.from_raw(rfds[0]))
+    }
+}

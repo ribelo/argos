@@ -1,31 +1,154 @@
+/// The `argos` program: runs a session daemon, sends one request to a running one, or exports a journal.
 namespace argos
 
-pub fn main() -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("argos: headless Wayland agent WM (bootstrap)")
-    0
+priv const EXIT_FAILURE: u8 = 1
+priv const EXIT_USAGE: u8 = 2
+
+/// The line `start` prints once both sockets accept connections.
+@derive(std.Json)
+priv struct ReadyBanner {
+    session: str
+    wayland_display: str
+    wayland_socket: str
+    rpc_socket: str
+    journal_path: str
 }
 
-test "argos links bwl scm_rights FFI cleanly" {
-    provide { std.sys.Unix.Live, std.sys.SystemFs, std.sys.Net.Live, bwl.ScmSys } {
-        let (tx, rx) = std.sys.Unix.pair_nonblocking()?
-        defer std.sys.Net.close_quiet(move tx)
-        defer std.sys.Net.close_quiet(move rx)
-
-        let payload = std.bytes.of_str("argos-ping")
-        {
-            let fd = bwl.memfd_from_bytes(c"argos-test", payload.view_of(), true)?
-            defer std.sys.Fs.close_quiet(move fd)
-            let send_fds: [i32; 1] = [fd.borrow().raw_fd()]
-            let hdr = std.bytes.of_str("OK")
-            let sent = bwl.scm_send_raw(tx.borrow().raw_fd(), hdr.view_of(), send_fds)?
-            assert sent == 2
+/// Exits 0 on success, 1 when the command failed or its reply is a JSON-RPC error, 2 on bad usage.
+pub fn main() -> u8
+    needs {
+        std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Poll,
+        std.sys.Unix, std.sys.Net
+    }
+{
+    // A paste target or a reader of our output may close its pipe before we write.
+    std.sys.Process.ignore_sigpipe()
+    let args = std.os.args()
+    if args.len() > 0 && args[0] is "--help" | "-h" {
+        return finish(try print_out(cli_usage()))
+    }
+    let command = parse_cli_args(args) catch {
+        e => {
+            std.sys.Stdio.eprintln("argos: ${error_message(e)}\n\n${cli_usage()}")
+            return EXIT_USAGE
         }
+    }
+    match command {
+        .Start { session, runtime_dir } => provide { bwl.ScmSys, bwl.SocketIo.Live } {
+            finish(try serve_session(session, runtime_dir))
+        }
+        .ExportScript { journal_path } => finish(try export_script(journal_path))
+        _ => match (try send_command(command)) {
+            .Ok(true) => 0
+            .Ok(false) => EXIT_FAILURE
+            .Err(e) => finish(.Err(e.clone()))
+        }
+    }
+}
 
-        let rbuf: [u8; 8] = [0; 8]
-        let rfds: [i32; 4] = [-1; 4]
-        let got = bwl.scm_recv_raw(rx.borrow().raw_fd(), mut rbuf, mut rfds)?
-        assert got.bytes == 2
-        assert got.fds == 1
-        std.sys.Fs.close_quiet(move std.os.from_raw(rfds[0]))
+/// Reports a failure on standard error and returns the exit status.
+priv fn finish(outcome: Result<(), ArgosError>) -> u8 needs { std.sys.Stdio } {
+    match outcome {
+        .Ok(_) => 0
+        .Err(e) => {
+            std.sys.Stdio.eprintln("argos: ${error_message(e)}")
+            EXIT_FAILURE
+        }
+    }
+}
+
+priv fn print_out(text: str) needs { std.sys.Stdio } fails { ArgosError } {
+    std.sys.Stdio.write_out(text) catch { e => fail io_error("write to standard output", e) }
+}
+
+priv fn export_script(journal_path: str) needs { std.sys.Stdio, std.sys.Fs } fails { ArgosError } {
+    print_out(export_psychoscript(read_journal_file(journal_path)?))?
+}
+
+/// `path` seen from this process's directory, for a daemon that runs in another one.
+priv fn absolute_path(path: str) -> str needs { std.sys.Env } {
+    if path.starts_with("/") {
+        return path.clone()
+    }
+    std.path.join(std.sys.Env.var("PWD") ?? "", path)
+}
+
+/// Runs the daemon of `session` until `argos stop`. `runtime_dir` holds the session directories.
+priv fn serve_session(session: str, runtime_dir: Option<str>)
+    needs {
+        std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Poll,
+        std.sys.Unix, std.sys.Net, bwl.ScmSys, bwl.SocketIo
+    }
+    fails { ArgosError }
+{
+    let paths = match runtime_dir {
+        .Some(root) => SessionPaths.resolve(session, absolute_path(root))?
+        .None => default_paths(session)?
+    }
+    let daemon = ArgosDaemon.start(DaemonConfig { paths: paths.clone() })?
+    defer ArgosDaemon.close(move daemon)
+    let banner = ReadyBanner {
+        session: paths.session.clone(),
+        wayland_display: paths.wayland_display.clone(),
+        wayland_socket: paths.wayland_socket.clone(),
+        rpc_socket: paths.rpc_socket.clone(),
+        journal_path: paths.journal_path.clone(),
+    }
+    print_out("${std.json.encode(banner)}\n")?
+    daemon.run_until_shutdown()?
+}
+
+/// The session directory clients look in without `--socket`: that of [[resolve_rpc_socket]].
+priv fn default_paths(session: str) -> SessionPaths needs { std.sys.Env } fails { ArgosError } {
+    let socket = resolve_rpc_socket(session, .None)?
+    try {
+        SessionPaths.resolve(session, std.path.parent(std.path.parent(socket)?)?)?
+    } catch {
+        std.NotFound {} => fail .InvalidParams { detail: "'$socket' has no session directory" }
+        _ => ?
+    }
+}
+
+/// Sends `command` to its session's daemon and prints the reply. Returns whether it is a result.
+priv fn send_command(command: CliCommand) -> bool
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Unix, std.sys.Net }
+    fails { ArgosError }
+{
+    let resolved = match command {
+        .Shot { session, socket, win_id, out_path: .Some(path), format } => CliCommand.Shot {
+            session: session.clone(),
+            socket: socket.clone(),
+            win_id,
+            out_path: .Some(absolute_path(path)),
+            format: format.clone(),
+        }
+        _ => command.clone()
+    }
+    let .Some((method, params)) = build_cli_rpc_request(resolved)? else {
+        fail .InvalidParams { detail: "the command has no request" }
+    }
+    let request = try {
+        jsonrpc.encode_request(jsonrpc.Request.with_params_raw(.Int { value: 1 }, method, params)?)?
+    } catch {
+        jsonrpc.Error { message, .. } => fail .InvalidParams { detail: message.clone() }
+    }
+    let reply = send_rpc_line(command_socket(command)?, request)?
+    print_out("$reply\n")?
+    try {
+        jsonrpc.parse_response(reply)?.is_ok()
+    } catch {
+        jsonrpc.Error { message, .. } => fail .BackendError { detail: "malformed reply: $message" }
+    }
+}
+
+priv fn command_socket(command: CliCommand) -> str needs { std.sys.Env } fails { ArgosError } {
+    match command {
+        .Stop { session, socket } | .SessionInfo { session, socket } | .Windows { session, socket }
+        | .Shot { session, socket, .. } | .Type { session, socket, .. } | .Key { session, socket, .. }
+        | .Click { session, socket, .. } | .Scroll { session, socket, .. } | .WaitDamage { session, socket, .. }
+        | .WaitIdle { session, socket, .. } | .WaitWindow { session, socket, .. }
+        | .ClipboardGet { session, socket, .. } | .ClipboardSet { session, socket, .. }
+        | .Spawn { session, socket, .. } => resolve_rpc_socket(session, socket)?
+        .Start { .. } | .ExportScript { .. } => fail .InvalidParams { detail: "the command has no socket" }
     }
 }
