@@ -1024,7 +1024,7 @@ async function main(options: Options, argos: string): Promise<void> {
     await step("stop the sessions", () => Promise.all(sessions.map((session) => session.stop())));
     await step("stop the whiteboard", () => end(server));
     await step("end what is left", () => sweep(base, orphans));
-    await step("delete the run directory", async () => rmSync(base, { recursive: true, force: true, maxRetries: 5 }));
+    await step("delete the run directory", async () => { Bun.spawnSync(["rm", "-rf", base]); });
     if (intruded) {
       await step("delete the film", async () => rmSync(options.out, { force: true }));
       log("deleted the film, which may show more than the demo");
