@@ -23,7 +23,7 @@
     let
       system = "x86_64-linux";
       pkgs = import nixpkgs { inherit system; };
-      blood = blood-nix.packages.${system}.blood;
+      blood = blood-nix.packages.${system}.blood-nightly;
     in
     {
       devShells.${system}.default = pkgs.mkShellNoCC {

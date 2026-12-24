@@ -211,12 +211,14 @@ pub fn ArgosDaemon.start(config: DaemonConfig) -> ArgosDaemon
     }
 }
 
-/// Listens on the control socket at `path` and watches it under `token`.
+/// Listens on the control socket at `path`, which only the user may connect to, and watches it under `token`.
 priv fn listen_control(path: str, token: u64, mut poller: std.sys.Poller) -> std.os.Fd
     needs { std.sys.Poll, std.sys.Unix, std.sys.Net }
     fails { ArgosError }
 {
-    let listener = std.sys.Unix.listen(path, RPC_BACKLOG) catch { e => fail io_error("listen on '$path'", e) }
+    let listener = std.sys.Unix.listen_with_mode(path, RPC_BACKLOG, 0o600) catch {
+        e => fail io_error("listen on '$path'", e)
+    }
     errdefer std.sys.Net.close_quiet(move listener)
     try {
         std.sys.Net.set_nonblocking(listener, true)?

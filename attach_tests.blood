@@ -243,15 +243,15 @@ test "attach live: argos in argos shows foot and Chrome, takes a window over, an
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
         std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live
     } {
-        let dir = std.r#test.TempDir.with_prefix("argos-n")?
-        defer std.r#test.TempDir.close_quiet(move dir)
-        let program = std.path.join(dir.path(), "argos")
-        build_argos(program, proof_path("argos-attach-bin-db", dir.path()))?
+        let dir = socket_dir("n")?
+        defer close_socket_dir(move dir)
+        let program = std.path.join(dir.path, "argos")
+        build_argos(program, proof_path("argos-attach-bin-db", dir.path))?
 
         let sockets: Vec<str> = []
         {
-            let outer_paths = SessionPaths.resolve("outer", dir.path())?
-            let inner_paths = SessionPaths.resolve("inner", dir.path())?
+            let outer_paths = SessionPaths.resolve("outer", dir.path)?
+            let inner_paths = SessionPaths.resolve("inner", dir.path)?
             for paths in [outer_paths.clone(), inner_paths.clone()] {
                 sockets.push(paths.rpc_socket.clone())
                 sockets.push(paths.admin_socket.clone())
@@ -260,7 +260,7 @@ test "attach live: argos in argos shows foot and Chrome, takes a window over, an
             let n = NestedSessions.start(outer_paths, inner_paths)?
             defer NestedSessions.close(move n)
 
-            let typed_path = std.path.join(dir.path(), "typed")
+            let typed_path = std.path.join(dir.path, "typed")
             let script = "printf '\\033[1;32mARGOS_INNER_FOOT\\033[0m\\n'; exec cat >\"$0\""
             let foot_argv: Vec<str> = [
                 "foot", "--config", "/dev/null", "--override", "main.font=monospace:size=28", "--", "sh", "-c", script,
@@ -276,7 +276,7 @@ test "attach live: argos in argos shows foot and Chrome, takes a window over, an
             let chrome: WindowInfo = n.respond(.Inner, "wait_window", chrome_wait)?.decode_result()?
             for _ in 0..20 {
                 n.settled(.Inner, chrome.win_id)?
-                if page_pixels(n.picture(.Inner, chrome.win_id, std.path.join(dir.path(), "chrome.png"))?).1 > 500 {
+                if page_pixels(n.picture(.Inner, chrome.win_id, std.path.join(dir.path, "chrome.png"))?).1 > 500 {
                     break
                 }
             }
@@ -285,14 +285,14 @@ test "attach live: argos in argos shows foot and Chrome, takes a window over, an
 
             let before: SessionInfoResult = n.respond(.Inner, "session_info", "{}")?.decode_result()?
             assert !before.human_attached && before.window_count == 2
-            let status_path = std.path.join(dir.path(), "status-1")
+            let status_path = std.path.join(dir.path, "status-1")
             n.start_viewer(program, status_path, [])?
             let viewer_wait = std.json.encode(WaitWindowParams { app_id: .Some("argos-attach"), timeout_ms: 20000 })
             let viewer: WindowInfo = n.respond(.Outer, "wait_window", viewer_wait)?.decode_result()?
             let _ = n.settled(.Outer, viewer.win_id)?
             assert viewer.title == "argos: inner" && viewer.width == 1280 && viewer.height == 800
 
-            let overview_path = proof_path("argos-nested-overview-proof.png", dir.path())
+            let overview_path = proof_path("argos-nested-overview-proof.png", dir.path)
             let overview = n.picture(.Outer, viewer.win_id, overview_path)?
             let (blue, yellow) = page_pixels(overview)
             let backdrop = count_color(overview, 0x1e, 0x23, 0x26)
@@ -327,9 +327,9 @@ test "attach live: argos in argos shows foot and Chrome, takes a window over, an
             let shift = std.json.encode(KeyParams { win_id: chrome.win_id, key: "Shift" })
             assert n.code(.Inner, "key", shift)? == 0
 
-            let takeover_path = proof_path("argos-nested-takeover-proof.png", dir.path())
+            let takeover_path = proof_path("argos-nested-takeover-proof.png", dir.path)
             let takeover = n.picture(.Outer, viewer.win_id, takeover_path)?
-            let foot_shot = n.picture(.Inner, foot_id, std.path.join(dir.path(), "foot.png"))?
+            let foot_shot = n.picture(.Inner, foot_id, std.path.join(dir.path, "foot.png"))?
             let (equal, different) = compare_centered(takeover, foot_shot)
             let coral = count_color(takeover, 0xe6, 0x98, 0x75)
             std.sys.Stdio.eprintln("takeover: $equal pixels as in foot, $different others, $coral coral")
@@ -374,7 +374,7 @@ test "attach live: argos in argos shows foot and Chrome, takes a window over, an
             assert std.sys.Fs.read_text(typed_path)? == "aB\nx\n"
 
             // A viewer that starts in takeover releases the window when it is killed.
-            let killed_path = std.path.join(dir.path(), "status-2")
+            let killed_path = std.path.join(dir.path, "status-2")
             n.start_viewer(program, killed_path, ["--win-id", "${chrome.win_id}"])?
             let second: WindowInfo = n.respond(.Outer, "wait_window", viewer_wait)?.decode_result()?
             let chrome_id = chrome.win_id
@@ -383,7 +383,7 @@ test "attach live: argos in argos shows foot and Chrome, takes a window over, an
             assert n.viewer_status(killed_path)? == ("0", "")
             assert_unharmed(mut n, [foot.clone(), chrome.clone()])?
 
-            let missing_path = std.path.join(dir.path(), "status-3")
+            let missing_path = std.path.join(dir.path, "status-3")
             n.start_viewer(program, missing_path, ["--win-id", "999"])?
             let (status, message) = n.viewer_status(missing_path)?
             std.sys.Stdio.eprintln("missing window: status $status, $message")
@@ -402,15 +402,7 @@ test "attach live: argos in argos shows foot and Chrome, takes a window over, an
         for socket in sockets {
             assert !std.sys.Fs.exists(socket)?
         }
-        let left = processes_naming(dir.path())?
-        for _ in 0..100 {
-            if left == 0 {
-                break
-            }
-            std.sys.Clock.sleep(std.time.millis(50))
-            left = processes_naming(dir.path())?
-        }
-        assert left == 0
+        assert await_true(5_000) { processes_naming(dir.path)? == 0 }?
     }
 }
 
@@ -473,21 +465,16 @@ test "attach live: the CLI finds the right socket, and a viewer that loses the k
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
         std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live
     } {
-        let dir = std.r#test.TempDir.with_prefix("argos-k")?
-        defer std.r#test.TempDir.close_quiet(move dir)
-        let root = dir.path()
+        let dir = socket_dir("k")?
+        defer close_socket_dir(move dir)
+        let root = dir.path
         let program = std.path.join(root, "argos-bin")
         build_argos(program, proof_path("argos-keyboard-bin-db", root))?
         let paths = SessionPaths.resolve("cli", std.path.join(root, "argos"))?
         let daemon = cli_process(program, root, ["start"])?
         let exit = {
             defer std.sys.IoChild.abort(move daemon)
-            for _ in 0..500 {
-                if std.sys.Fs.exists(paths.admin_socket)? {
-                    break
-                }
-                std.sys.Clock.sleep(std.time.millis(10))
-            }
+            assert await_true(5_000) { std.sys.Fs.exists(paths.admin_socket)? }?
             let typed_path = std.path.join(root, "typed")
             cli_output(program, root, ["spawn", "--", "foot", "--config", "/dev/null", "--", "sh", "-c", "exec cat >\"$$0\"", typed_path.clone()])?
             cli_output(program, root, ["wait-window", "--app-id", "foot", "--timeout-ms", "20000"])?
@@ -497,12 +484,9 @@ test "attach live: the CLI finds the right socket, and a viewer that loses the k
             let handoff = cli_process(program, root, ["handoff", "1", "--reason", "solve captcha"])?
             let handed_back = {
                 defer std.sys.IoChild.abort(move handoff)
-                for _ in 0..500 {
-                    if cli_output(program, root, ["windows"])?.contains("\"handoff_reason\":\"solve captcha\"") {
-                        break
-                    }
-                    std.sys.Clock.sleep(std.time.millis(10))
-                }
+                assert await_true(10_000) {
+                    cli_output(program, root, ["windows"])?.contains("\"handoff_reason\":\"solve captcha\"")
+                }?
                 assert handoff.try_wait()? is .None
                 cli_output(program, root, ["resume", "1"])?
                 handoff.wait_within(10_000_000_000)?

@@ -27,6 +27,21 @@ priv fn test_pid_gone(pid: i32) -> bool needs { std.sys.Process } {
     }
 }
 
+/// Asks `holds` again and again, at first after 1 ms and later every 16 ms, until it is true. Returns false if it
+/// still is not after `within_ms`. For what a process does without telling us.
+priv fn await_true(within_ms: u64, holds: () -> bool fails E) -> bool needs { std.sys.Clock } fails E {
+    let end = monotonic_ms() + within_ms
+    let gap_ms: i64 = 1
+    while !holds()? {
+        if monotonic_ms() >= end {
+            return false
+        }
+        std.sys.Clock.sleep(std.time.millis(gap_ms))
+        gap_ms = std.num.min(gap_ms * 2, 16)
+    }
+    true
+}
+
 /// Polls `path` for up to five seconds until it holds a complete line.
 priv fn test_wait_line(path: str) -> str needs { std.sys.Fs, std.sys.Clock } {
     for _ in 0..500 {
@@ -154,14 +169,10 @@ test "spawned children see the session, their cwd, and die with their descendant
         env_app.cwd = .Some(root.clone())
         let done = spawner.spawn_app(env_app)?
         assert test_wait_line(std.path.join(root, "env.txt")) == "wayland-0 $root/live $root\n"
-        for _ in 0..500 {
+        assert await_true(5_000) {
             spawner.reap_exited()
-            if spawner_active_count(spawner) == 0 {
-                break
-            }
-            std.sys.Clock.sleep(std.time.millis(10))
+            spawner_active_count(spawner) == 0
         }
-        assert spawner_active_count(spawner) == 0
         assert test_pid_gone(done.pid)
 
         let tree = test_sh("sleep 30 & echo $$! > grandchild.txt; wait")
@@ -174,13 +185,7 @@ test "spawned children see the session, their cwd, and die with their descendant
         spawner_terminate_all(mut spawner)
         assert spawner_active_count(spawner) == 0
         // The grandchild is reaped by init, not by us, so allow it a moment.
-        for _ in 0..500 {
-            if test_pid_gone(grandchild) {
-                break
-            }
-            std.sys.Clock.sleep(std.time.millis(10))
-        }
-        assert test_pid_gone(grandchild)
+        assert await_true(5_000) { test_pid_gone(grandchild) }
     }
 }
 

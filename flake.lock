@@ -3,11 +3,11 @@
     "blood-nightly": {
       "flake": false,
       "locked": {
-        "lastModified": 1797996269,
-        "narHash": "sha256-LjnV8iYia4mhyqvWGI1PHfLb35iCjsHiRlSHfTpe2/U=",
+        "lastModified": 1798094668,
+        "narHash": "sha256-tf/3SyVmUXU8I/7eeaC61po4o6dFXKHDh7c876KD3Ug=",
         "owner": "anomalyco",
         "repo": "blood",
-        "rev": "8b8b8bfc0129115ab6fbaa7ec587eb6b0d24a36d",
+        "rev": "13cb1a1a6d68be3f9a8d38c04f0c17128d4da8a1",
         "type": "github"
       },
       "original": {
@@ -25,11 +25,11 @@
         "tree-sitter-blood": "tree-sitter-blood"
       },
       "locked": {
-        "lastModified": 1798011186,
-        "narHash": "sha256-mWphpr6A/NFQZhTOixIq0asfSFWxwcCYaOiIHyDfCDA=",
+        "lastModified": 1798094735,
+        "narHash": "sha256-AeiuWegTzbZXvfE/ZSDyW4U/yx4RgRBFgdSu4wrF7og=",
         "owner": "sakompella",
         "repo": "blood.nix",
-        "rev": "3fb57d44e78202e2f12e956e6db9d7603a7a4194",
+        "rev": "3b20603d8a5590a334fc017986eb6e4400d59dd8",
         "type": "github"
       },
       "original": {
