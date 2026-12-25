@@ -11,6 +11,7 @@ pub enum ArgosError {
     BackendError { detail: str }
     SpawnFailed { detail: str }
     Unauthorized { detail: str }
+    StaleSeq { win_id: u64, expected_seq: u64, actual_seq: u64 }
 }
 
 /// Maps `ArgosError` to a JSON-RPC 2.0 application error code (`-32000..-32099`).
@@ -23,6 +24,7 @@ pub fn ArgosError.rpc_code(e: ArgosError) -> i64 {
         .SpawnFailed { .. } => -32004
         .BackendError { .. } => -32005
         .Unauthorized { .. } => -32006
+        .StaleSeq { .. } => -32007
     }
 }
 
@@ -88,13 +90,15 @@ pub struct ShotResult {
     pub changed: bool = true
 }
 
-/// Parameters for `type`: direct UTF-8 text injection (`zwp_text_input_v3` with clipboard+paste fallback).
+/// Parameters for `type`: direct UTF-8 text injection (`zwp_text_input_v3` with key/clipboard fallback).
 @derive(std.Json, std.Eq, std.Show)
 pub struct TypeParams {
     pub win_id: u64
     pub text: str
     /// When true, the session journal records `"<redacted>"` instead of plaintext (for passwords/secrets).
     pub redact: bool = false
+    /// Optional atomic freshness check: fails with `StaleSeq` (`-32007`) if `damage_seq != expect_seq`.
+    pub expect_seq: Option<u64> = .None
 }
 
 /// Parameters for `key`: single key event or chord (`"tap"`, `"down"`, `"up"`).
@@ -104,6 +108,8 @@ pub struct KeyParams {
     pub key: str
     pub mods: Vec<str> = []
     pub action: str = "tap"
+    /// Optional atomic freshness check: fails with `StaleSeq` (`-32007`) if `damage_seq != expect_seq`.
+    pub expect_seq: Option<u64> = .None
 }
 
 /// Parameters for `pointer`: `"move"`, `"click"`, `"down"`, `"up"`, `"drag"`, or `"scroll"`.
@@ -123,6 +129,75 @@ pub struct PointerParams {
     pub to_y: Option<f64> = .None
     pub dx: f64 = 0.0
     pub dy: f64 = 0.0
+    /// Optional atomic freshness check: fails with `StaleSeq` (`-32007`) if `damage_seq != expect_seq`.
+    pub expect_seq: Option<u64> = .None
+}
+
+/// One ordered event inside `input_batch`.
+@derive(std.Json, std.Eq, std.Show)
+pub struct BatchInputEvent {
+    /// `"key"`, `"type"`, or `"pointer"`.
+    pub kind: str
+    /// Optional atomic freshness check against `damage_seq` before applying this event.
+    pub expect_seq: Option<u64> = .None
+    pub text: str = ""
+    pub redact: bool = false
+    pub key: str = ""
+    pub mods: Vec<str> = []
+    pub action: str = "tap"
+    pub pointer_kind: str = "click"
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub button: str = "left"
+    pub clicks: u32 = 1
+    pub to_x: Option<f64> = .None
+    pub to_y: Option<f64> = .None
+    pub dx: f64 = 0.0
+    pub dy: f64 = 0.0
+}
+
+/// Parameters for `input_batch`: ordered input events with per-event `expect_seq` and `stop_on_stale`.
+@derive(std.Json, std.Eq, std.Show)
+pub struct InputBatchParams {
+    pub win_id: u64
+    pub events: Vec<BatchInputEvent>
+    pub stop_on_stale: bool = true
+}
+
+/// Result of `input_batch`.
+@derive(Copy, std.Json, std.Eq, std.Show)
+pub struct InputBatchResult {
+    pub win_id: u64
+    pub applied: u64
+    pub total: u64
+    pub stopped_stale: bool
+    pub seq: u64
+    pub expected_seq: Option<u64> = .None
+}
+
+/// A window-local axis-aligned rectangle in logical pixels.
+@derive(Copy, std.Json, std.Eq, std.Show)
+pub struct DamageRect {
+    pub x: i32
+    pub y: i32
+    pub width: u32
+    pub height: u32
+}
+
+/// Parameters for `damage_rects`: returns accumulated damage rectangles since `since_seq`.
+@derive(Copy, std.Json, std.Eq, std.Show)
+pub struct DamageRectsParams {
+    pub win_id: u64
+    pub since_seq: u64 = 0
+}
+
+/// Result of `damage_rects`. When `overflowed` is true, `rects` covers the full window bounds.
+@derive(std.Json, std.Eq, std.Show)
+pub struct DamageRectsResult {
+    pub win_id: u64
+    pub seq: u64
+    pub overflowed: bool
+    pub rects: Vec<DamageRect>
 }
 
 /// Parameters for `wait_damage`: blocks until `damage_seq > since_seq` or `timeout_ms` elapses.
@@ -133,12 +208,27 @@ pub struct WaitDamageParams {
     pub timeout_ms: u64 = 5000
 }
 
-/// Parameters for `wait_idle`: blocks until no damage arrives for `quiet_ms`.
-@derive(Copy, std.Json, std.Eq, std.Show)
+/// Parameters for `wait_idle`: blocks until no non-ignored damage arrives for `quiet_ms`,
+/// or until `timeout_ms` elapses.
+@derive(std.Json, std.Eq, std.Show)
 pub struct WaitIdleParams {
     pub win_id: u64
     pub quiet_ms: u64 = 250
     pub timeout_ms: u64 = 5000
+    /// Window-local rectangles whose damage does not reset the quiet timer (e.g. blinking cursors/clocks).
+    pub ignore_rects: Vec<DamageRect> = []
+}
+
+/// Result of `wait_idle`, always returning cleanly on both idle and timeout with `reason` and `seq`.
+@derive(std.Json, std.Eq, std.Show)
+pub struct WaitIdleResult {
+    pub win_id: u64
+    pub idle: bool
+    /// `"idle"` or `"timeout"`.
+    pub reason: str
+    pub seq: u64
+    pub damage_seq: u64
+    pub ignored_commits: u64 = 0
 }
 
 /// Parameters for `wait_window`: blocks until a mapped window matches optional `app_id`/`title` substrings.
@@ -275,7 +365,7 @@ pub struct ViewerFrameParams {
     pub include_popups: bool = true
 }
 
-/// Metadata returned by `viewer_frame`.
+/// Metadata returned by `viewer_frame` and read-only `frame` on `agent.sock`.
 @derive(Copy, std.Json, std.Eq, std.Show)
 pub struct ViewerFrameResult {
     pub win_id: u64
@@ -285,6 +375,12 @@ pub struct ViewerFrameResult {
     pub origin_x: i32
     pub origin_y: i32
     pub damage_seq: u64
+}
+
+/// Result of read-only `frame_attach` / `frame_detach` on `agent.sock`.
+@derive(Copy, std.Json, std.Eq, std.Show)
+pub struct FrameAttachResult {
+    pub attached: bool
 }
 
 /// Parameters for `viewer_key`: raw Linux evdev key forwarded from an attached human viewer.

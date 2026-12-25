@@ -71,7 +71,28 @@ priv layer McpBackend.Mock: McpBackend needs { McpCalls, MockSessions } {
                 let clip = ClipboardResult { mime: "text/plain", text: "copied", available_mimes: ["text/plain"] }
                 jsonrpc.encode_result_into(id, clip, mut out)
             }
-            "wait_window" | "wait_damage" | "wait_idle" => {
+            "wait_idle" => {
+                if params_json.contains("\"win_id\":9") {
+                    encode_argos_error(id, .WindowNotFound { win_id: 9 }, mut out)
+                } else {
+                    let idle = !params_json.contains("25000")
+                    let reason = if idle { "idle" } else { "timeout" }
+                    let waited = WaitIdleResult { win_id: 1, idle, reason, seq: 41, damage_seq: 41, ignored_commits: 2 }
+                    jsonrpc.encode_result_into(id, waited, mut out)
+                }
+            }
+            "input_batch" => {
+                let p: InputBatchParams = std.json.decode(params_json) catch { _ => fail .InvalidParams { detail: "batch" } }
+                let done = InputBatchResult {
+                    win_id: 1, applied: 1, total: p.events.len(), stopped_stale: true, seq: 41, expected_seq: .Some(40),
+                }
+                jsonrpc.encode_result_into(id, done, mut out)
+            }
+            "damage_rects" => {
+                let rects: Vec<DamageRect> = [DamageRect { x: 1, y: 2, width: 3, height: 4 }]
+                jsonrpc.encode_result_into(id, DamageRectsResult { win_id: 1, seq: 41, overflowed: false, rects }, mut out)
+            }
+            "wait_window" | "wait_damage" => {
                 if params_json.contains("25000") {
                     encode_argos_error(id, .Timeout { op: method.clone() }, mut out)
                 } else if params_json.contains("\"win_id\":9") {
@@ -89,6 +110,10 @@ priv layer McpBackend.Mock: McpBackend needs { McpCalls, MockSessions } {
                 jsonrpc.encode_result_into(id, status, mut out)
             }
             "key" | "close_window" | "resize" => {
+                if params_json.contains("\"expect_seq\":40") {
+                    encode_argos_error(id, .StaleSeq { win_id: 1, expected_seq: 40, actual_seq: 41 }, mut out)
+                    return out.into_str_lossy()
+                }
                 if params_json.contains("\"win_id\":2") {
                     encode_argos_error(id, .HumanControlLocked { win_id: 2 }, mut out)
                 } else {
@@ -142,9 +167,10 @@ priv fn is_tool_error(reply: str) -> bool {
     reply.contains("\"isError\":true")
 }
 
-priv const SESSION_TOOLS: [str; 19] = [
+priv const SESSION_TOOLS: [str; 21] = [
     "spawn", "windows", "shot", "click", "move", "drag", "scroll", "key", "type", "wait_window", "wait_damage", "wait_idle",
     "clipboard_get", "clipboard_set", "handoff_request", "handoff_wait", "handoff_cancel", "close_window", "resize",
+    "input_batch", "damage_rects",
 ]
 
 test "mcp attached: the catalog neither starts nor stops sessions, and no tool takes one" {
@@ -370,13 +396,48 @@ test "mcp input: pointer verbs, taps and submitted text map to agent requests" {
     }
 }
 
+test "mcp freshness: input carries its expected seq, a batch is one request, and damage comes as rectangles" {
+    provide { McpCalls.Memory, MockSessions.Memory, McpBackend.Mock } {
+        let config = attached_config()
+        let session = ready_session(config)?
+        for (tool, rest) in [
+            ("click", r#""x":1,"y":2"#), ("move", r#""x":1,"y":2"#), ("scroll", r#""x":1,"y":2"#), ("key", r#""chord":"a""#),
+            ("type", r#""text":"hi""#),
+        ] {
+            assert !is_tool_error(mcp_tool(config, mut session, tool, "{\"win_id\":1,$rest,\"expect_seq\":41}"))
+            let calls = McpCalls.take()
+            assert calls.len() == 1 && calls[0].contains("\"expect_seq\":41")
+        }
+        let stale = mcp_tool(config, mut session, "key", r#"{"win_id":1,"chord":"a","expect_seq":40}"#)
+        assert is_tool_error(stale) && stale.contains("window 1 is at damage_seq 41, not at the expected 40")
+        McpCalls.take()
+
+        let batch = r#"{"win_id":1,"events":[{"kind":"type","text":"hi","expect_seq":41},{"kind":"key","key":"ctrl+enter","mods":["shift"]},{"kind":"pointer","x":1,"y":2,"mods":["alt"]}]}"#
+        let done = mcp_tool(config, mut session, "input_batch", batch)
+        assert done.contains(r#""structuredContent":{"win_id":1,"applied":1,"total":3,"stopped_stale":true,"seq":41,"expected_seq":40}"#)
+        let sent = InputBatchParams {
+            win_id: 1,
+            events: [
+                BatchInputEvent { kind: "type", text: "hi", expect_seq: .Some(41) },
+                BatchInputEvent { kind: "key", key: "Return", mods: ["Ctrl", "Shift"] },
+                BatchInputEvent { kind: "pointer", x: 1.0, y: 2.0, mods: ["Alt"] },
+            ],
+        }
+        assert McpCalls.take() == ["s1 input_batch ${std.json.encode(sent)}"]
+        assert is_tool_error(mcp_tool(config, mut session, "input_batch", r#"{"win_id":1,"events":[{"kind":"key"}]}"#))
+        assert is_tool_error(mcp_tool(config, mut session, "input_batch", r#"{"win_id":1}"#)) && McpCalls.take().is_empty()
+
+        let damage = mcp_tool(config, mut session, "damage_rects", r#"{"win_id":1,"since_seq":40}"#)
+        assert damage.contains(r#""structuredContent":{"win_id":1,"seq":41,"overflowed":false,"rects":[{"x":1,"y":2,"width":3,"height":4}]}"#)
+        assert McpCalls.take() == [r#"s1 damage_rects {"win_id":1,"since_seq":40}"#]
+    }
+}
+
 test "mcp waits: a timeout is an answer, and no wait outlasts the limit" {
     provide { McpCalls.Memory, MockSessions.Memory, McpBackend.Mock } {
         let config = attached_config()
         let session = ready_session(config)?
-        let waits: [(str, str); 3] = [
-            ("wait_window", r#""app_id":"foot""#), ("wait_damage", r#""win_id":1"#), ("wait_idle", r#""win_id":1"#),
-        ]
+        let waits: [(str, str); 2] = [("wait_window", r#""app_id":"foot""#), ("wait_damage", r#""win_id":1"#)]
         for (tool, arg) in waits {
             let late = mcp_tool(config, mut session, tool, "{$arg,\"timeout_ms\":999999}")
             assert !is_tool_error(late) && late.contains(r#""structuredContent":{"timed_out":true,"window":null}"#)
@@ -385,6 +446,13 @@ test "mcp waits: a timeout is an answer, and no wait outlasts the limit" {
             assert met.contains(r#""structuredContent":{"timed_out":false,"window":{"win_id":1"#)
             assert McpCalls.take()[0].contains("\"timeout_ms\":40")
         }
+        let busy = mcp_tool(config, mut session, "wait_idle", r#"{"win_id":1,"timeout_ms":999999}"#)
+        assert !is_tool_error(busy)
+        assert busy.contains(r#""structuredContent":{"win_id":1,"idle":false,"reason":"timeout","seq":41,"damage_seq":41,"ignored_commits":2}"#)
+        let masked = mcp_tool(config, mut session, "wait_idle", r#"{"win_id":1,"ignore_rects":[{"x":-1,"y":2,"width":3,"height":4}]}"#)
+        assert masked.contains(r#""idle":true,"reason":"idle""#)
+        let want = WaitIdleParams { win_id: 1, ignore_rects: [DamageRect { x: -1, y: 2, width: 3, height: 4 }] }
+        assert McpCalls.take()[1] == "s1 wait_idle ${std.json.encode(want)}"
         // Every other failure of a wait stays one.
         let gone = mcp_tool(config, mut session, "wait_idle", r#"{"win_id":9}"#)
         assert is_tool_error(gone) && gone.contains("window 9 not found")
@@ -539,7 +607,8 @@ test "mcp live: the program starts, drives and ends a session over its standard 
                 let opened: McpWaited = mcp_result(mut server, "wait_window", r#"{"app_id":"foot","timeout_ms":20000}"#)?
                 let .Some(foot) = opened.window else { fail std.NotFound {} }
                 let win = "\"win_id\":${foot.win_id}"
-                let _: McpWaited = mcp_result(mut server, "wait_idle", "{$win,\"quiet_ms\":700,\"timeout_ms\":15000}")?
+                let settled: WaitIdleResult = mcp_result(mut server, "wait_idle", "{$win,\"quiet_ms\":700,\"timeout_ms\":15000}")?
+                assert settled.idle
 
                 let shown = mcp_ask(mut server, tool_call_line("shot", "{$win}"))?
                 assert shown.contains("\"type\":\"image\"") && shown.contains("\"mimeType\":\"image/png\"")

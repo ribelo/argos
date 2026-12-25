@@ -122,6 +122,19 @@ priv fn viewer_call(mut d: ArgosDaemon, fd: std.os.Fd, method: str, params_json:
     jsonrpc.parse_response(await_reply(mut d, fd, line)?)?
 }
 
+/// Waits with the parameters `params_json` until a window is quiet, which must happen in time.
+priv fn await_idle(mut d: ArgosDaemon, params_json: str) -> WaitIdleResult
+    needs {
+        std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env,
+        bwl.ScmSys, bwl.SocketIo, bwl.DmabufBackend
+    }
+    fails { ArgosError, std.sys.IoError, std.Malformed, jsonrpc.Error }
+{
+    let waited: WaitIdleResult = daemon_call(mut d, "wait_idle", params_json)?.decode_result()?
+    assert waited.idle && waited.reason == "idle" && waited.seq == waited.damage_seq
+    waited
+}
+
 /// Attaches the connection `fd` as a viewer. Returns the memory file for its frames.
 priv fn viewer_file(mut d: ArgosDaemon, fd: std.os.Fd) -> std.os.Fd
     needs {
@@ -130,16 +143,30 @@ priv fn viewer_file(mut d: ArgosDaemon, fd: std.os.Fd) -> std.os.Fd
     }
     fails { ArgosError, std.sys.IoError, std.Malformed, jsonrpc.Error }
 {
-    send_request(fd, 4, "viewer_attach", "{}")?
+    let (reply, file) = file_reply(mut d, fd, "viewer_attach")?
+    errdefer std.sys.Net.close_quiet(move file)
+    let state: HumanControlResult = reply.decode_result()?
+    assert state.human_attached
+    file
+}
+
+/// Calls `method` on the connection `fd`. Returns its reply and the one file that came with it.
+priv fn file_reply(mut d: ArgosDaemon, fd: std.os.Fd, method: str) -> (jsonrpc.Response, std.os.Fd)
+    needs {
+        std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env,
+        bwl.ScmSys, bwl.SocketIo, bwl.DmabufBackend
+    }
+    fails { ArgosError, std.sys.IoError, std.Malformed, jsonrpc.Error }
+{
+    send_request(fd, 4, method, "{}")?
     let (rx, files) = (std.bytes.Bytes.new(), Vec.new<i32>())
     let start = std.sys.Clock.now()
     while !receive_with_files(fd, mut rx, mut files)? {
         assert std.sys.Clock.now() - start < REPLY_LIMIT_NS
         d.step(.Some(20_000_000))?
     }
-    let state: HumanControlResult = jsonrpc.parse_response(rx.to_str()?)?.decode_result()?
-    assert state.human_attached && files.len() == 1
-    std.os.from_raw(files[0])
+    assert files.len() == 1
+    (jsonrpc.parse_response(rx.to_str()?)?, std.os.from_raw(files[0]))
 }
 
 /// The pixels that a `viewer_frame` left in `file`.
@@ -271,7 +298,7 @@ test "daemon live: foot is spawned, seen, captured and typed into, and its journ
             let mapped: WindowInfo = daemon_call(mut d, "wait_window", std.json.encode(wait))?.decode_result()?
             let win_id = mapped.win_id
             let idle = std.json.encode(WaitIdleParams { win_id, quiet_ms: 300, timeout_ms: 10000 })
-            let _: WindowInfo = daemon_call(mut d, "wait_idle", idle)?.decode_result()?
+            await_idle(mut d, idle)?
 
             let windows: Vec<WindowInfo> = daemon_call(mut d, "windows", "{}")?.decode_result()?
             assert windows.len() == 1
@@ -313,7 +340,7 @@ test "daemon live: foot is spawned, seen, captured and typed into, and its journ
                 let damage = std.json.encode(WaitDamageParams { win_id, since_seq: seq })
                 let after: WindowInfo = daemon_call(mut d, "wait_damage", damage)?.decode_result()?
                 assert after.damage_seq > seq
-                let _: WindowInfo = daemon_call(mut d, "wait_idle", idle)?.decode_result()?
+                await_idle(mut d, idle)?
                 let next: ShotResult = daemon_call(mut d, "shot", shot_params)?.decode_result()?
                 assert !hashes.contains(next.pixel_hash)
                 std.sys.Stdio.eprintln("foot $method: seq $seq -> ${next.damage_seq}")
@@ -490,7 +517,7 @@ test "daemon live: a viewer controls a locked window, and its lock ends with its
                 assert daemon_error(mut d, method, params)? == -32002
             }
 
-            let settled: WindowInfo = viewer_call(mut d, viewer, "wait_idle", idle)?.decode_result()?
+            let settled: WaitIdleResult = viewer_call(mut d, viewer, "wait_idle", idle)?.decode_result()?
             let frame: ViewerFrameResult = viewer_call(mut d, viewer, "viewer_frame", frame_params)?.decode_result()?
             let pixels = pixels_in(file, frame)?
             std.sys.Stdio.eprintln("viewer frame: $frame, ${pixels.len()} bytes")
@@ -519,7 +546,7 @@ test "daemon live: a viewer controls a locked window, and its lock ends with its
                 }
                 let damage = std.json.encode(WaitDamageParams { win_id, since_seq: seq })
                 let _: WindowInfo = viewer_call(mut d, viewer, "wait_damage", damage)?.decode_result()?
-                let _: WindowInfo = viewer_call(mut d, viewer, "wait_idle", idle)?.decode_result()?
+                let _: WaitIdleResult = viewer_call(mut d, viewer, "wait_idle", idle)?.decode_result()?
                 let next: ViewerFrameResult = viewer_call(mut d, viewer, "viewer_frame", frame_params)?.decode_result()?
                 let hash = hash_rgba_hex(pixels_in(file, next)?)
                 std.sys.Stdio.eprintln("viewer key, modifiers $shift: seq $seq -> ${next.damage_seq}")
@@ -959,7 +986,8 @@ read line; printf '\033]52;c;%s\a' "$(printf 'copied by foot: żółw' | base64 
             let mapped: WindowInfo = daemon_call(mut d, "wait_window", std.json.encode(wait))?.decode_result()?
             let win_id = mapped.win_id
             let idle = std.json.encode(WaitIdleParams { win_id, quiet_ms: 500, timeout_ms: 15000 })
-            let settled: WindowInfo = daemon_call(mut d, "wait_idle", idle)?.decode_result()?
+            await_idle(mut d, idle)?
+            let settled = only_window(mut d)?
             assert settled.handoff_reason is .None && !settled.human_control
             let enter = std.json.encode(KeyParams { win_id, key: "Return" })
 
@@ -1208,7 +1236,7 @@ test "daemon live: a shot of an unchanged window costs no image, by damage and b
 
         assert daemon_error(mut d, "key", std.json.encode(KeyParams { win_id, key: "a" }))? == 0
         assert daemon_error(mut d, "wait_damage", std.json.encode(WaitDamageParams { win_id, since_seq: seq }))? == 0
-        assert daemon_error(mut d, "wait_idle", std.json.encode(WaitIdleParams { win_id }))? == 0
+        await_idle(mut d, std.json.encode(WaitIdleParams { win_id }))?
         for p in [ShotParams { out_path: .None, ..since.clone() }, ShotParams { out_path: .None, ..hash.clone() }] {
             let after: ShotResult = daemon_call(mut d, "shot", std.json.encode(p))?.decode_result()?
             assert after.changed && after.base64 is .Some(_) && after.pixel_hash != full.pixel_hash && after.damage_seq > seq
@@ -1245,7 +1273,7 @@ test "daemon live: Chrome counts the clicks of one request and sees its modifier
         let wait = WaitWindowParams { title: .Some("CLICKS"), timeout_ms: 25000 }
         let mapped: WindowInfo = daemon_call(mut d, "wait_window", std.json.encode(wait))?.decode_result()?
         let win_id = mapped.win_id
-        assert daemon_error(mut d, "wait_idle", std.json.encode(WaitIdleParams { win_id, quiet_ms: 500, timeout_ms: 15000 }))? == 0
+        await_idle(mut d, std.json.encode(WaitIdleParams { win_id, quiet_ms: 500, timeout_ms: 15000 }))?
         let clicks: Vec<(PointerParams, str)> = [
             (PointerParams { win_id, kind: "click", x: 300.0, y: 300.0, clicks: 3, mods: ["Ctrl", "Shift"] }, "n3CS;"),
             (PointerParams { win_id, kind: "click", x: 500.0, y: 450.0 }, "n1;"),
@@ -1345,7 +1373,7 @@ test "daemon live: typing into Chrome keeps the clipboard, and an unchanged shot
         let mapped: WindowInfo = daemon_call(mut d, "wait_window", std.json.encode(wait))?.decode_result()?
         let win_id = mapped.win_id
         let idle = std.json.encode(WaitIdleParams { win_id, quiet_ms: 700, timeout_ms: 15000 })
-        assert daemon_error(mut d, "wait_idle", idle)? == 0
+        await_idle(mut d, idle)?
         assert daemon_error(mut d, "pointer", std.json.encode(PointerParams { win_id, kind: "click", x: 300.0, y: 400.0 }))? == 0
 
         assert daemon_error(mut d, "clipboard_set", std.json.encode(ClipboardSetParams { text: "1905" }))? == 0
@@ -1363,7 +1391,8 @@ test "daemon live: typing into Chrome keeps the clipboard, and an unchanged shot
 
         // Outside the field, whose blinking caret would be a change.
         assert daemon_error(mut d, "pointer", std.json.encode(PointerParams { win_id, kind: "click", x: 900.0, y: 400.0 }))? == 0
-        let last: WindowInfo = daemon_call(mut d, "wait_idle", idle)?.decode_result()?
+        await_idle(mut d, idle)?
+        let last = only_window(mut d)?
         let full: ShotResult = daemon_call(mut d, "shot", std.json.encode(ShotParams { win_id }))?.decode_result()?
         let since = ShotParams { win_id, if_changed_since_seq: .Some(full.damage_seq) }
         let same: ShotResult = daemon_call(mut d, "shot", std.json.encode(since))?.decode_result()?
@@ -1387,8 +1416,7 @@ priv fn foot_running(mut d: ArgosDaemon, script: str, path: str) -> u64
     let wait = WaitWindowParams { app_id: .Some("foot"), timeout_ms: 20000 }
     let mapped: WindowInfo = daemon_call(mut d, "wait_window", std.json.encode(wait))?.decode_result()?
     let idle = std.json.encode(WaitIdleParams { win_id: mapped.win_id, quiet_ms: 300, timeout_ms: 15000 })
-    let settled: WindowInfo = daemon_call(mut d, "wait_idle", idle)?.decode_result()?
-    settled.win_id
+    await_idle(mut d, idle)?.win_id
 }
 
 /// The text `clipboard_get` returns.
@@ -1798,6 +1826,269 @@ test "daemon live: a window takes a new size and closes when asked, but not whil
         let script = export_psychoscript(parse_journal_jsonl(std.sys.Fs.read_text(d.config.paths.journal_path)?)?)
         assert script.contains("await argos.resize($resize);") && script.contains("await argos.close_window($close);")
         assert !script.contains("4294967295")
+    }
+}
+
+@timeout(ms: 60000)
+test "daemon live: input is refused for a window that drew since, and a batch ends at its first stale event" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live,
+        bwl.DmabufBackend.Disabled
+    } {
+
+        let dir = socket_dir("e")?
+        defer close_socket_dir(move dir)
+        let d = test_daemon(dir.path)?
+        defer ArgosDaemon.close(move d)
+        let typed = std.path.join(dir.path, "typed")
+        let win_id = foot_running(mut d, "exec cat >\"$0\"", typed)?
+        let seq = only_window(mut d)?.damage_seq
+        let wrong: Option<u64> = .Some(seq + 1)
+
+        for (method, params) in [
+            ("type", std.json.encode(TypeParams { win_id, text: "LATE", expect_seq: wrong })),
+            ("key", std.json.encode(KeyParams { win_id, key: "z", expect_seq: wrong })),
+            ("pointer", std.json.encode(PointerParams { win_id, kind: "click", x: 5.0, y: 5.0, expect_seq: wrong })),
+        ] {
+            let refused = daemon_call(mut d, method, params)?
+            let .Some(e) = refused.error() else { fail std.NotFound {} }
+            assert e.code == -32007 && e.message.contains("damage_seq $seq")
+            let data: StaleData = std.json.decode(e.data ?? "")?
+            assert data.stale && data.win_id == win_id && data.expected_seq == seq + 1 && data.seq == seq
+        }
+        step_for(mut d, 300)?
+        assert only_window(mut d)?.damage_seq == seq
+
+        // Met, it lets the input through. The human's lock comes before it.
+        let met = std.json.encode(TypeParams { win_id, text: "x", expect_seq: .Some(seq) })
+        assert daemon_error(mut d, "type", met)? == 0
+        assert daemon_error(mut d, "wait_damage", std.json.encode(WaitDamageParams { win_id, since_seq: seq }))? == 0
+        let now = await_idle(mut d, std.json.encode(WaitIdleParams { win_id }))?.seq
+        assert now > seq
+        let text = BatchInputEvent { kind: "type", text: "y", expect_seq: .Some(now) }
+        let enter = BatchInputEvent { kind: "key", key: "Return" }
+        let late = BatchInputEvent { kind: "type", text: "LATE", expect_seq: .Some(seq) }
+        let events: Vec<BatchInputEvent> = [text.clone(), enter.clone(), late.clone(), text.clone()]
+        let batch = std.json.encode(InputBatchParams { win_id, events: events.clone() })
+        assert admin_call(mut d, "human_control", std.json.encode(HumanControlParams { win_id: .Some(win_id), active: true }))?.is_ok()
+        assert daemon_error(mut d, "input_batch", batch)? == -32002 && daemon_error(mut d, "type", met)? == -32002
+        assert admin_call(mut d, "human_control", r#"{"active":false}"#)?.is_ok()
+
+        let stopped: InputBatchResult = daemon_call(mut d, "input_batch", batch)?.decode_result()?
+        assert stopped
+            == InputBatchResult { win_id, applied: 2, total: 4, stopped_stale: true, seq: now, expected_seq: .Some(seq) }
+        assert await_text(mut d, typed, "\n")? == "xy\n"
+
+        // Without stopping, only the stale event is left out.
+        let quiet = await_idle(mut d, std.json.encode(WaitIdleParams { win_id }))?.seq
+        let secret = BatchInputEvent { kind: "type", text: "s3cret", redact: true }
+        let click = BatchInputEvent { kind: "pointer", x: 300.0, y: 300.0 }
+        let rest: Vec<BatchInputEvent> = [click, late.clone(), secret, enter.clone()]
+        let skipping = std.json.encode(InputBatchParams { win_id, events: rest, stop_on_stale: false })
+        let skipped: InputBatchResult = daemon_call(mut d, "input_batch", skipping)?.decode_result()?
+        assert skipped == InputBatchResult { win_id, applied: 3, total: 4, stopped_stale: false, seq: quiet, expected_seq: .None }
+        assert await_text(mut d, typed, "s3cret\n")? == "xy\ns3cret\n"
+
+        // One bad event keeps the good ones before it from being sent.
+        let long: Vec<BatchInputEvent> = []
+        for _ in 0..257 { long.push(enter.clone()) }
+        let bad: Vec<Vec<BatchInputEvent>> = [
+            [], long, [enter.clone(), BatchInputEvent { kind: "paste" }], [enter.clone(), BatchInputEvent { kind: "key", key: "Nope" }],
+            [enter.clone(), BatchInputEvent { kind: "key", key: "a", mods: ["Hyper"] }],
+            [enter.clone(), BatchInputEvent { kind: "key", key: "a", action: "hold" }],
+            [enter.clone(), BatchInputEvent { kind: "pointer", pointer_kind: "drag" }],
+            [enter.clone(), BatchInputEvent { kind: "type", text: "a".repeat(4097) }],
+        ]
+        for events in bad {
+            assert daemon_error(mut d, "input_batch", std.json.encode(InputBatchParams { win_id, events: events.clone() }))? == -32602
+        }
+        assert daemon_error(mut d, "input_batch", std.json.encode(InputBatchParams { win_id: 99, events }))? == -32001
+        step_for(mut d, 300)?
+        assert std.sys.Fs.read_text(typed)? == "xy\ns3cret\n"
+
+        // The journal holds each input that was applied as a request of its own, which a replay can send at any seq.
+        assert d.flush_journal() == 0
+        let journal = std.sys.Fs.read_text(d.config.paths.journal_path)?
+        assert !journal.contains("LATE") && !journal.contains("s3cret") && !journal.contains("input_batch")
+        let inputs: Vec<str> = []
+        for record in parse_journal_jsonl(journal)? {
+            if record.entry is .Action { method, params_json } && method is "type" | "key" | "pointer" {
+                inputs.push("$method $params_json")
+            }
+        }
+        let typing = std.json.encode(TypeParams { win_id, text: "y" })
+        let pressed = std.json.encode(KeyParams { win_id, key: "Return" })
+        assert inputs == [
+            "type ${std.json.encode(TypeParams { win_id, text: "x" })}", "type $typing", "key $pressed",
+            "pointer ${std.json.encode(PointerParams { win_id, kind: "click", x: 300.0, y: 300.0 })}",
+            "type ${std.json.encode(TypeParams { win_id, text: REDACTED_TEXT, redact: true })}", "key $pressed",
+        ]
+
+        // The largest batch does not overrun the application's connection.
+        let drag = BatchInputEvent {
+            kind: "pointer", pointer_kind: "drag", x: 300.0, y: 300.0, to_x: .Some(500.0), to_y: .Some(400.0),
+        }
+        let most: Vec<BatchInputEvent> = [BatchInputEvent { kind: "type", text: "A".repeat(4096) }]
+        for _ in 0..255 { most.push(drag.clone()) }
+        let full: InputBatchResult = daemon_call(mut d, "input_batch", std.json.encode(InputBatchParams { win_id, events: most }))?.decode_result()?
+        assert full.applied == 256 && !full.stopped_stale
+        step_for(mut d, 500)?
+        assert only_window(mut d)?.win_id == win_id
+    }
+}
+
+priv fn damage_since_params(win_id: u64, since_seq: u64) -> str {
+    std.json.encode(DamageRectsParams { win_id, since_seq })
+}
+
+priv fn r(x: i32, y: i32, width: u32, height: u32) -> DamageRect {
+    DamageRect { x, y, width, height }
+}
+
+/// The seqs that [[commits_since]] finds.
+priv fn seqs_since(log: [DamageEntry], since: u64, seq: u64) -> Option<Vec<u64>> {
+    match commits_since(log, since, seq) {
+        .Some(commits) => .Some([c.seq for c in commits])
+        .None => .None
+    }
+}
+
+test "damage: the log tells the commits since a seq, or that it forgot some" {
+    let log: Vec<DamageEntry> = [DamageEntry { seq: 5, rects: [r(0, 0, 1, 1)] }, DamageEntry { seq: 6, rects: [r(2, 2, 3, 3)] }]
+    assert seqs_since(log, 4, 6) == .Some([5, 6]) && seqs_since(log, 5, 6) == .Some([6])
+    assert seqs_since(log, 6, 6) == .Some([]) && seqs_since(log, std.u64.MAX, 6) == .Some([])
+    // Forgotten at its start, or not told yet at its end.
+    assert seqs_since(log, 3, 6) == .None && seqs_since(log, 5, 7) == .None && commits_since([], 0, 1) is .None
+
+    let mask: Vec<DamageRect> = [r(-5, 10, 20, 10), r(100, 0, 4_294_967_295, 5)]
+    assert is_masked([r(-5, 10, 20, 10), r(0, 12, 1, 1)], mask) && is_masked([r(2_147_483_647, 0, 2_147_483_647, 5)], mask)
+    assert !is_masked([], mask) && !is_masked([r(0, 12, 1, 1)], [])
+    for outside in [r(-6, 10, 2, 2), r(0, 9, 2, 2), r(14, 10, 2, 2), r(0, 19, 1, 2), r(100, 0, 1, 6)] {
+        assert !is_masked([outside], mask) && !is_masked([r(0, 12, 1, 1), outside], mask)
+    }
+}
+
+@timeout(ms: 60000)
+test "daemon live: damage is told by its rectangles, and a masked blink keeps no window from being idle" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live,
+        bwl.DmabufBackend.Disabled
+    } {
+
+        let dir = socket_dir("r")?
+        defer close_socket_dir(move dir)
+        let d = test_daemon(dir.path)?
+        defer ArgosDaemon.close(move d)
+        // While the file is there, the top left cell blinks.
+        let blink = std.path.join(dir.path, "blink")
+        let script = "while :; do if [ -e \"$0\" ]; then printf '\\033[HX'; sleep .04; printf '\\033[H '; fi; sleep .04; done"
+        let win_id = foot_running(mut d, script, blink)?
+        let since = only_window(mut d)?.damage_seq
+        for seen in [since, since + 5] {
+            let none: DamageRectsResult = daemon_call(mut d, "damage_rects", damage_since_params(win_id, seen))?.decode_result()?
+            assert none == DamageRectsResult { win_id, seq: since, overflowed: false, rects: [] }
+        }
+        assert daemon_error(mut d, "damage_rects", r#"{"win_id":99}"#)? == -32001
+
+        std.sys.Fs.write(blink, [])?
+        while only_window(mut d)?.damage_seq < since + 3 { d.step(.Some(10_000_000))? }
+        let drawn: DamageRectsResult = daemon_call(mut d, "damage_rects", damage_since_params(win_id, since))?.decode_result()?
+        std.sys.Stdio.eprintln("blink: $drawn")
+        assert drawn.seq >= since + 3 && !drawn.overflowed && drawn.rects.len() >= 3
+        let top = DamageRect { x: 0, y: 0, width: 1280, height: 60 }
+        assert is_masked(drawn.rects, [top])
+        // Exactly what each commit told, and nothing of the ones before.
+        let last: DamageRectsResult = daemon_call(mut d, "damage_rects", damage_since_params(win_id, drawn.seq - 1))?.decode_result()?
+        let told: Vec<DamageRect> = []
+        for entry in d.windows[0].damage_log {
+            if entry.seq >= drawn.seq && entry.seq <= last.seq { told.append_copy(entry.rects) }
+        }
+        assert last.rects == told && last.seq >= drawn.seq
+
+        let wait = WaitIdleParams { win_id, quiet_ms: 300, timeout_ms: 1000 }
+        let elsewhere = DamageRect { x: 0, y: 400, width: 1280, height: 60 }
+        for mask in [Vec.new<DamageRect>(), [elsewhere]] {
+            let params = std.json.encode(WaitIdleParams { ignore_rects: mask.clone(), ..wait.clone() })
+            let busy: WaitIdleResult = daemon_call(mut d, "wait_idle", params)?.decode_result()?
+            assert !busy.idle && busy.reason == "timeout" && busy.ignored_commits == 0 && busy.seq > since
+            assert busy.damage_seq == busy.seq
+        }
+        let masked = await_idle(mut d, std.json.encode(WaitIdleParams { ignore_rects: [elsewhere, top], ..wait.clone() }))?
+        std.sys.Stdio.eprintln("masked: $masked")
+        assert masked.ignored_commits > 0 && masked.seq > since
+
+        while only_window(mut d)?.damage_seq <= since + DAMAGE_LOG_LEN { d.step(.Some(10_000_000))? }
+        assert d.windows[0].damage_log.len() == DAMAGE_LOG_LEN
+        let forgot: DamageRectsResult = daemon_call(mut d, "damage_rects", damage_since_params(win_id, since))?.decode_result()?
+        assert forgot.overflowed && forgot.rects == [DamageRect { x: 0, y: 0, width: 1280, height: 800 }]
+        std.sys.Fs.remove(blink)?
+        assert await_idle(mut d, std.json.encode(wait))?.ignored_commits == 0
+    }
+}
+
+@timeout(ms: 60000)
+test "daemon live: an agent gets raw frames through a file of its own, without acting as the human" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live,
+        bwl.DmabufBackend.Disabled
+    } {
+
+        let dir = socket_dir("f")?
+        defer close_socket_dir(move dir)
+        let d = test_daemon(dir.path)?
+        defer ArgosDaemon.close(move d)
+        let win_id = foot_running(mut d, "printf 'FRAME\\n'; exec cat", "sh")?
+        let params = std.json.encode(ViewerFrameParams { win_id })
+        let agent = std.sys.Unix.connect(d.config.paths.rpc_socket)?
+        defer std.sys.Net.close_quiet(move agent)
+        std.sys.Net.set_nonblocking(agent, true)?
+        assert error_code(viewer_call(mut d, agent, "frame", params)?) == -32006
+        assert daemon_exchange(mut d, r#"[{"jsonrpc":"2.0","id":1,"method":"frame_attach"}]"#, false)?.contains("-32602")
+
+        let (reply, file) = file_reply(mut d, agent, "frame_attach")?
+        defer std.sys.Net.close_quiet(move file)
+        assert reply.decode_result<FrameAttachResult>()?.attached && open_copies(file)? == 2
+        let frame: ViewerFrameResult = viewer_call(mut d, agent, "frame", params)?.decode_result()?
+        let shot: ShotResult = daemon_call(mut d, "shot", std.json.encode(ShotParams { win_id }))?.decode_result()?
+        assert frame.width == shot.width && frame.height == shot.height && frame.damage_seq == shot.damage_seq
+        assert hash_rgba_hex(pixels_in(file, frame)?) == shot.pixel_hash
+        assert error_code(viewer_call(mut d, agent, "frame", r#"{"win_id":99}"#)?) == -32001
+
+        // The file makes no viewer of the agent: nothing is locked, and what is the human's stays refused.
+        let info: SessionInfoResult = viewer_call(mut d, agent, "session_info", "{}")?.decode_result()?
+        assert !info.human_attached && !d.takeover.session_locked && d.windows[0].viewer_origin is .None
+        for (method, args) in [
+            ("viewer_key", std.json.encode(ViewerKeyParams { win_id, key: 30, pressed: true })),
+            ("viewer_pointer", std.json.encode(ViewerPointerParams { win_id, kind: "move", local_x: 1.0, local_y: 1.0 })),
+            ("viewer_modifiers", std.json.encode(ViewerModifiersParams { win_id, depressed: 0, latched: 0, locked: 0, group: 0 })),
+            ("viewer_frame", params.clone()), ("viewer_attach", "{}"), ("viewer_detach", "{}"), ("human_control", r#"{"active":true}"#),
+            ("resume", std.json.encode(ResumeParams { win_id })), ("shutdown", "{}"),
+        ] {
+            assert error_code(viewer_call(mut d, agent, method, args)?) == -32006
+        }
+        assert daemon_error(mut d, "key", std.json.encode(KeyParams { win_id, key: "a" }))? == 0
+
+        let detached: FrameAttachResult = viewer_call(mut d, agent, "frame_detach", "{}")?.decode_result()?
+        assert !detached.attached && open_copies(file)? == 1
+        assert error_code(viewer_call(mut d, agent, "frame", params)?) == -32006
+
+        // The end of a connection closes its file too. The admin socket serves the same.
+        let other = {
+            let brief = std.sys.Unix.connect(d.config.paths.admin_socket)?
+            defer std.sys.Net.close_quiet(move brief)
+            std.sys.Net.set_nonblocking(brief, true)?
+            let (_, held) = file_reply(mut d, brief, "frame_attach")?
+            errdefer std.sys.Net.close_quiet(move held)
+            assert viewer_call(mut d, brief, "frame", params)?.is_ok() && !d.takeover.human_attached
+            held
+        }
+        defer std.sys.Net.close_quiet(move other)
+        for _ in 0..5 { d.step(.Some(20_000_000))? }
+        assert open_copies(other)? == 1
+        assert d.flush_journal() == 0 && !std.sys.Fs.read_text(d.config.paths.journal_path)?.contains("\"frame")
     }
 }
 

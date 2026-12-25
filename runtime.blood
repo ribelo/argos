@@ -81,7 +81,14 @@ pub struct DaemonConfig {
 @derive(std.Eq, std.Show)
 pub enum WaitKind {
     Damage { win_id: WinId, since_seq: u64 }
-    Idle { win_id: WinId, quiet_ms: u64, last_seq: u64, quiet_since_ms: u64 }
+    Idle {
+        win_id: WinId
+        quiet_ms: u64
+        last_seq: u64
+        quiet_since_ms: u64
+        ignore_rects: Vec<DamageRect> = []
+        ignored_commits: u64 = 0
+    }
     Window { app_id: Option<str>, title: Option<str> }
     Handoff { win_id: WinId, reason: str }
     /// Non-destructive wait for a `handoff_request` lock: timing out or disconnecting never clears the lock.
@@ -104,12 +111,13 @@ pub enum CliCommand {
     SessionInfo { session: str, socket: Option<str> }
     Windows { session: str, socket: Option<str> }
     Shot { session: str, socket: Option<str>, win_id: u64, out_path: Option<str>, format: str }
-    Type { session: str, socket: Option<str>, win_id: u64, text: str, redact: bool }
-    Key { session: str, socket: Option<str>, win_id: u64, key: str, mods: Vec<str>, action: str }
-    Click { session: str, socket: Option<str>, win_id: u64, x: f64, y: f64, button: str }
-    Scroll { session: str, socket: Option<str>, win_id: u64, x: f64, y: f64, dx: f64, dy: f64 }
+    Type { session: str, socket: Option<str>, win_id: u64, text: str, redact: bool, expect_seq: Option<u64> = .None }
+    Key { session: str, socket: Option<str>, win_id: u64, key: str, mods: Vec<str>, action: str, expect_seq: Option<u64> = .None }
+    Click { session: str, socket: Option<str>, win_id: u64, x: f64, y: f64, button: str, expect_seq: Option<u64> = .None }
+    Scroll { session: str, socket: Option<str>, win_id: u64, x: f64, y: f64, dx: f64, dy: f64, expect_seq: Option<u64> = .None }
+    DamageRects { session: str, socket: Option<str>, win_id: u64, since_seq: u64 }
     WaitDamage { session: str, socket: Option<str>, win_id: u64, since_seq: u64, timeout_ms: u64 }
-    WaitIdle { session: str, socket: Option<str>, win_id: u64, quiet_ms: u64, timeout_ms: u64 }
+    WaitIdle { session: str, socket: Option<str>, win_id: u64, quiet_ms: u64, timeout_ms: u64, ignore_rects: Vec<DamageRect> = [] }
     WaitWindow { session: str, socket: Option<str>, app_id: Option<str>, title: Option<str>, timeout_ms: u64 }
     ClipboardGet { session: str, socket: Option<str>, mime: str }
     ClipboardSet { session: str, socket: Option<str>, mime: str, text: str }

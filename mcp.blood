@@ -77,6 +77,7 @@ priv struct McpClickArgs {
     button: str = "left"
     clicks: u32 = 1
     mods: Vec<str> = []
+    expect_seq: Option<u64> = .None
 }
 
 @derive(std.Json)
@@ -86,6 +87,7 @@ priv struct McpMoveArgs {
     win_id: u64
     x: f64
     y: f64
+    expect_seq: Option<u64> = .None
 }
 
 @derive(std.Json)
@@ -109,6 +111,7 @@ priv struct McpScrollArgs {
     y: f64
     dx: f64 = 0.0
     dy: f64 = 0.0
+    expect_seq: Option<u64> = .None
 }
 
 @derive(std.Json)
@@ -117,6 +120,7 @@ priv struct McpKeyArgs {
     session: Option<str> = .None
     win_id: u64
     chord: str
+    expect_seq: Option<u64> = .None
 }
 
 @derive(std.Json)
@@ -127,6 +131,24 @@ priv struct McpTypeArgs {
     text: str
     submit: bool = false
     redact: bool = false
+    expect_seq: Option<u64> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpInputBatchArgs {
+    session: Option<str> = .None
+    win_id: u64
+    events: Vec<BatchInputEvent>
+    stop_on_stale: bool = true
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpDamageRectsArgs {
+    session: Option<str> = .None
+    win_id: u64
+    since_seq: u64 = 0
 }
 
 @derive(std.Json)
@@ -154,6 +176,7 @@ priv struct McpWaitIdleArgs {
     win_id: u64
     quiet_ms: u64 = 250
     timeout_ms: u64 = 5000
+    ignore_rects: Vec<DamageRect> = []
 }
 
 @derive(std.Json)
@@ -245,6 +268,8 @@ priv const SESSION_PROP: str = r#""session":{"type":"string","description":"Sess
 priv const WIN_PROP: str = r#""win_id":{"type":"integer","minimum":1,"description":"Window ID, from wait_window or windows."}"#
 priv const POINT_PROPS: str = r#""x":{"type":"number","description":"Pixels from the left edge of a full shot."},"y":{"type":"number","description":"Pixels from the top edge of a full shot."}"#
 priv const BUTTON_PROP: str = r#""button":{"type":"string","enum":["left","right","middle"],"default":"left"}"#
+priv const EXPECT_PROP: str = r#""expect_seq":{"type":"integer","minimum":0,"description":"Refuse the input when the damage_seq of the window is another one, because it drew something since you looked."}"#
+priv const MODS_PROP: str = r#""mods":{"type":"array","items":{"type":"string","enum":["ctrl","shift","alt","super"]}}"#
 priv const MIME_PROP: str = r#""mime":{"type":"string","default":"text/plain;charset=utf-8"}"#
 
 priv fn timeout_prop(fallback: u64) -> str {
@@ -326,12 +351,12 @@ priv fn mcp_catalog(config: McpServerConfig) -> mcp.Catalog fails { mcp.Error } 
         [
             WIN_PROP, POINT_PROPS, BUTTON_PROP,
             r#""clicks":{"type":"integer","minimum":1,"maximum":3,"default":1}"#,
-            r#""mods":{"type":"array","items":{"type":"string","enum":["ctrl","shift","alt","super"]}}"#,
+            MODS_PROP, EXPECT_PROP,
         ],
         ["win_id", "x", "y"], false,
     )?)
     tools.push(session_tool(
-        config, "move", "Move the pointer over a window.", [WIN_PROP, POINT_PROPS], ["win_id", "x", "y"], false,
+        config, "move", "Move the pointer over a window.", [WIN_PROP, POINT_PROPS, EXPECT_PROP], ["win_id", "x", "y"], false,
     )?)
     tools.push(session_tool(
         config, "drag", "Press at x, y, move to to_x, to_y and release there.",
@@ -340,12 +365,15 @@ priv fn mcp_catalog(config: McpServerConfig) -> mcp.Catalog fails { mcp.Error } 
     )?)
     tools.push(session_tool(
         config, "scroll", "Scroll at a point of a window. A positive dy scrolls down.",
-        [WIN_PROP, POINT_PROPS, r#""dx":{"type":"number","default":0},"dy":{"type":"number","default":0}"#],
+        [WIN_PROP, POINT_PROPS, r#""dx":{"type":"number","default":0},"dy":{"type":"number","default":0}"#, EXPECT_PROP],
         ["win_id", "x", "y"], false,
     )?)
     tools.push(session_tool(
         config, "key", "Press and release a key or a chord.",
-        [WIN_PROP, r#""chord":{"type":"string","description":"Such as Return, ctrl+shift+t or alt+F4. Use type for text."}"#],
+        [
+            WIN_PROP, r#""chord":{"type":"string","description":"Such as Return, ctrl+shift+t or alt+F4. Use type for text."}"#,
+            EXPECT_PROP,
+        ],
         ["win_id", "chord"], false,
     )?)
     tools.push(session_tool(
@@ -355,8 +383,29 @@ priv fn mcp_catalog(config: McpServerConfig) -> mcp.Catalog fails { mcp.Error } 
             r#""text":{"type":"string"}"#,
             r#""submit":{"type":"boolean","default":false,"description":"Press Return afterwards."}"#,
             r#""redact":{"type":"boolean","default":false,"description":"Keep the text out of the session journal."}"#,
+            EXPECT_PROP,
         ],
         ["win_id", "text"], false,
+    )?)
+    let event_props: Vec<str> = [
+        r#""kind":{"type":"string","enum":["type","key","pointer"]}"#, EXPECT_PROP,
+        r#""text":{"type":"string","description":"For type."}"#,
+        r#""redact":{"type":"boolean","default":false,"description":"For type: keep the text out of the session journal."}"#,
+        r#""key":{"type":"string","description":"For key: a key or a chord, such as Return or ctrl+shift+t."}"#, MODS_PROP,
+        r#""action":{"type":"string","enum":["tap","down","up"],"default":"tap","description":"For key."}"#,
+        r#""pointer_kind":{"type":"string","enum":["click","move","down","up","drag","scroll"],"default":"click"}"#,
+        POINT_PROPS, BUTTON_PROP, r#""clicks":{"type":"integer","minimum":1,"maximum":3,"default":1}"#,
+        r#""to_x":{"type":"number"},"to_y":{"type":"number"},"dx":{"type":"number","default":0},"dy":{"type":"number","default":0}"#,
+    ]
+    let event = "{\"type\":\"object\",\"properties\":{${std.text.join(event_props, ",")}},\"required\":[\"kind\"],\"additionalProperties\":false}"
+    tools.push(session_tool(
+        config, "input_batch",
+        "Send several inputs to a window in order, with nothing in between. All are checked first, so an invalid one sends none. An event whose expect_seq is not met ends the batch: stopped_stale is then true, and applied tells how many were sent.",
+        [
+            WIN_PROP, "\"events\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":$MAX_BATCH_EVENTS,\"items\":$event}",
+            r#""stop_on_stale":{"type":"boolean","default":true,"description":"If false, only the event whose expect_seq is not met is left out."}"#,
+        ],
+        ["win_id", "events"], false,
     )?)
     tools.push(session_tool(
         config, "close_window",
@@ -377,8 +426,18 @@ priv fn mcp_catalog(config: McpServerConfig) -> mcp.Catalog fails { mcp.Error } 
         [WIN_PROP, r#""since_seq":{"type":"integer","minimum":0,"default":0}"#, timeout_prop(5_000)], ["win_id"], true,
     )?)
     tools.push(session_tool(
-        config, "wait_idle", "Wait until a window drew nothing for quiet_ms.",
-        [WIN_PROP, r#""quiet_ms":{"type":"integer","minimum":0,"default":250}"#, timeout_prop(5_000)], ["win_id"], true,
+        config, "damage_rects",
+        "List the rectangles of a window that were drawn after since_seq, in pixels from the corner of its main surface. When overflowed is true, that is too long ago to tell and the one rectangle is the whole window.",
+        [WIN_PROP, r#""since_seq":{"type":"integer","minimum":0,"default":0}"#], ["win_id"], true,
+    )?)
+    tools.push(session_tool(
+        config, "wait_idle",
+        "Wait until a window drew nothing for quiet_ms. When the time runs out first, idle is false and reason is timeout.",
+        [
+            WIN_PROP, r#""quiet_ms":{"type":"integer","minimum":0,"default":250}"#, timeout_prop(5_000),
+            r#""ignore_rects":{"type":"array","items":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"},"width":{"type":"integer","minimum":1},"height":{"type":"integer","minimum":1}},"required":["x","y","width","height"],"additionalProperties":false},"description":"Overlook what is drawn within one of these, such as a blinking cursor. Coordinates as in damage_rects."}"#,
+        ],
+        ["win_id"], true,
     )?)
     tools.push(session_tool(config, "clipboard_get", "Read the clipboard of the session.", [MIME_PROP], [], true)?)
     tools.push(session_tool(
@@ -468,11 +527,14 @@ priv fn call_mcp_tool(config: McpServerConfig, name: str, args: str) -> mcp.Tool
             }
             point(config, a.session, PointerParams {
                 win_id: a.win_id, kind: "click", x: a.x, y: a.y, button: a.button.clone(), clicks: a.clicks, mods,
+                expect_seq: a.expect_seq,
             })?
         }
         "move" => {
             let a: McpMoveArgs = decode_args(args)?
-            point(config, a.session, PointerParams { win_id: a.win_id, kind: "move", x: a.x, y: a.y })?
+            point(config, a.session, PointerParams {
+                win_id: a.win_id, kind: "move", x: a.x, y: a.y, expect_seq: a.expect_seq,
+            })?
         }
         "drag" => {
             let a: McpDragArgs = decode_args(args)?
@@ -484,20 +546,21 @@ priv fn call_mcp_tool(config: McpServerConfig, name: str, args: str) -> mcp.Tool
         "scroll" => {
             let a: McpScrollArgs = decode_args(args)?
             point(config, a.session, PointerParams {
-                win_id: a.win_id, kind: "scroll", x: a.x, y: a.y, dx: a.dx, dy: a.dy,
+                win_id: a.win_id, kind: "scroll", x: a.x, y: a.y, dx: a.dx, dy: a.dy, expect_seq: a.expect_seq,
             })?
         }
         "key" => {
             let a: McpKeyArgs = decode_args(args)?
             let (key, mods) = parse_chord(a.chord)?
             let session = target_session(config, a.session)?
-            tell_agent(session, "key", std.json.encode(KeyParams { win_id: a.win_id, key, mods, action: "tap" }))?
+            let params = KeyParams { win_id: a.win_id, key, mods, action: "tap", expect_seq: a.expect_seq }
+            tell_agent(session, "key", std.json.encode(params))?
             structured(McpDone { ok: true })?
         }
         "type" => {
             let a: McpTypeArgs = decode_args(args)?
             let session = target_session(config, a.session)?
-            let params = TypeParams { win_id: a.win_id, text: a.text.clone(), redact: a.redact }
+            let params = TypeParams { win_id: a.win_id, text: a.text.clone(), redact: a.redact, expect_seq: a.expect_seq }
             tell_agent(session, "type", std.json.encode(params))?
             if a.submit {
                 tell_agent(session, "key", std.json.encode(KeyParams { win_id: a.win_id, key: "Return" })) catch {
@@ -508,6 +571,22 @@ priv fn call_mcp_tool(config: McpServerConfig, name: str, args: str) -> mcp.Tool
                 }
             }
             structured(McpDone { ok: true })?
+        }
+        "input_batch" => {
+            let a: McpInputBatchArgs = decode_args(args)?
+            let events: Vec<BatchInputEvent> = []
+            for ev in a.events {
+                events.push(session_event(ev)?)
+            }
+            let params = InputBatchParams { win_id: a.win_id, events, stop_on_stale: a.stop_on_stale }
+            let done: InputBatchResult = ask_agent(target_session(config, a.session)?, "input_batch", std.json.encode(params))?
+            structured(done)?
+        }
+        "damage_rects" => {
+            let a: McpDamageRectsArgs = decode_args(args)?
+            let params = std.json.encode(DamageRectsParams { win_id: a.win_id, since_seq: a.since_seq })
+            let damage: DamageRectsResult = ask_agent(target_session(config, a.session)?, "damage_rects", params)?
+            structured(damage)?
         }
         "close_window" => {
             let a: McpWindowArgs = decode_args(args)?
@@ -535,8 +614,11 @@ priv fn call_mcp_tool(config: McpServerConfig, name: str, args: str) -> mcp.Tool
         }
         "wait_idle" => {
             let a: McpWaitIdleArgs = decode_args(args)?
-            let params = WaitIdleParams { win_id: a.win_id, quiet_ms: a.quiet_ms, timeout_ms: wait_limit(a.timeout_ms) }
-            await_window(target_session(config, a.session)?, "wait_idle", std.json.encode(params))?
+            let params = WaitIdleParams {
+                win_id: a.win_id, quiet_ms: a.quiet_ms, timeout_ms: wait_limit(a.timeout_ms), ignore_rects: a.ignore_rects.clone(),
+            }
+            let waited: WaitIdleResult = ask_agent(target_session(config, a.session)?, "wait_idle", std.json.encode(params))?
+            structured(waited)?
         }
         "clipboard_get" => {
             let a: McpClipboardGetArgs = decode_args(args)?
@@ -771,6 +853,16 @@ priv fn parse_chord(chord: str) -> (str, Vec<str>) fails { McpToolError } {
         return (std.text.ascii_lower_str(key), mods)
     }
     (key_name(key), mods)
+}
+
+/// An event of `input_batch` with its key and modifiers under the names the session knows.
+priv fn session_event(ev: BatchInputEvent) -> BatchInputEvent fails { McpToolError } {
+    let no_mods: Vec<str> = []
+    let (key, mods) = if ev.kind == "key" { parse_chord(ev.key)? } else { ("", no_mods) }
+    for held in ev.mods {
+        mods.push(modifier_name(held)?)
+    }
+    BatchInputEvent { key, mods, ..ev.clone() }
 }
 
 priv fn modifier_name(name: str) -> str fails { McpToolError } {

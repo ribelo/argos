@@ -189,11 +189,28 @@ priv fn run_call(mut d: ArgosDispatcher, req: jsonrpc.Request, mut out: std.byte
         .Ok(known) => if !known {
             jsonrpc.encode_error_into(req.id, jsonrpc.RpcError.method_not_found_name(req.method), mut out)
         }
-        .Err(e) => {
-            let err = jsonrpc.RpcError.new(e.rpc_code().to_i32(), error_message(e))
-            jsonrpc.encode_error_into(req.id, err, mut out)
-        }
+        .Err(e) => encode_argos_error(req.id, e, mut out)
     }
+}
+
+/// The `data` of a `StaleSeq` error. `seq` is where the window is now.
+@derive(Copy, std.Json)
+priv struct StaleData {
+    stale: bool
+    win_id: u64
+    expected_seq: u64
+    seq: u64
+}
+
+priv fn encode_argos_error(id: jsonrpc.Id, e: ArgosError, mut out: std.bytes.Bytes) {
+    let data: Option<str> = match e {
+        .StaleSeq { win_id, expected_seq, actual_seq } => {
+            .Some(std.json.encode(StaleData { stale: true, win_id, expected_seq, seq: actual_seq }))
+        }
+        _ => .None
+    }
+    let error = jsonrpc.RpcError { code: e.rpc_code().to_i32(), message: error_message(e), data }
+    jsonrpc.encode_error_into(id, error, mut out)
 }
 
 priv fn error_message(e: ArgosError) -> str {
@@ -205,6 +222,9 @@ priv fn error_message(e: ArgosError) -> str {
         .BackendError { detail } => "backend error: $detail"
         .SpawnFailed { detail } => "spawn failed: $detail"
         .Unauthorized { detail } => "unauthorized: $detail"
+        .StaleSeq { win_id, expected_seq, actual_seq } => {
+            "window $win_id is at damage_seq $actual_seq, not at the expected $expected_seq"
+        }
     }
 }
 
@@ -220,12 +240,14 @@ priv fn dispatch(mut d: ArgosDispatcher, req: jsonrpc.Request, mut out: std.byte
         "type" => {
             let p: TypeParams = decode_params(req)?
             d.takeover.check_agent_input(p.win_id)?
+            check_backend_seq(p.win_id, p.expect_seq)?
             WindowBackend.inject_text(WinId { raw: p.win_id }, p.text)?
             jsonrpc.encode_result_null_into(req.id, mut out)
         }
         "key" => {
             let p: KeyParams = decode_params(req)?
             d.takeover.check_agent_input(p.win_id)?
+            check_backend_seq(p.win_id, p.expect_seq)?
             check_key(p)?
             WindowBackend.inject_key(WinId { raw: p.win_id }, p.key, p.mods, p.action)?
             jsonrpc.encode_result_null_into(req.id, mut out)
@@ -233,9 +255,15 @@ priv fn dispatch(mut d: ArgosDispatcher, req: jsonrpc.Request, mut out: std.byte
         "pointer" => {
             let p: PointerParams = decode_params(req)?
             d.takeover.check_agent_input(p.win_id)?
+            check_backend_seq(p.win_id, p.expect_seq)?
             check_pointer(p)?
             WindowBackend.inject_pointer(p)?
             jsonrpc.encode_result_null_into(req.id, mut out)
+        }
+        "input_batch" => {
+            let p: InputBatchParams = decode_params(req)?
+            d.takeover.check_agent_input(p.win_id)?
+            jsonrpc.encode_result_into(req.id, run_backend_batch(p)?, mut out)
         }
         "close_window" => {
             let p: CloseWindowParams = decode_params(req)?
@@ -298,6 +326,112 @@ priv fn decode_params<P: std.Json>(req: jsonrpc.Request) -> P fails { ArgosError
     } catch {
         std.json.Bad { at, .. } => fail .InvalidParams { detail: "params do not match '${req.method}' at byte $at" }
     }
+}
+
+/// Refuses input to a window that drew something since the caller looked at it.
+priv fn check_seq(win_id: u64, expect_seq: Option<u64>, actual_seq: u64) fails { ArgosError } {
+    if expect_seq is .Some(expected_seq) && expected_seq != actual_seq {
+        fail .StaleSeq { win_id, expected_seq, actual_seq }
+    }
+}
+
+priv fn check_backend_seq(win_id: u64, expect_seq: Option<u64>) needs { WindowBackend } fails { ArgosError } {
+    if expect_seq is .Some(_) {
+        check_seq(win_id, expect_seq, WindowBackend.window_damage_seq(WinId { raw: win_id })?)?
+    }
+}
+
+/// The most events of one `input_batch`, and the most bytes of all its texts. A batch reaches the application in one
+/// piece, and one that does not read is disconnected once 1 MiB waits for it (`bwl.MAX_TX_BACKLOG`).
+priv const MAX_BATCH_EVENTS: u64 = 256
+priv const MAX_BATCH_TEXT: u64 = 4_096
+
+/// An event of an `input_batch` as the request that does the same alone.
+priv enum BatchInput {
+    Type { p: TypeParams }
+    Key { p: KeyParams }
+    Pointer { p: PointerParams }
+}
+
+/// The inputs of a batch, in order. Fails unless every one of them is valid, so that a bad batch does nothing.
+priv fn batch_inputs(p: InputBatchParams) -> Vec<BatchInput> fails { ArgosError } {
+    if p.events.is_empty() || p.events.len() > MAX_BATCH_EVENTS {
+        fail .InvalidParams { detail: "a batch takes from 1 to $MAX_BATCH_EVENTS events, got ${p.events.len()}" }
+    }
+    let inputs: Vec<BatchInput> = []
+    let text_bytes: u64 = 0
+    for i in 0..p.events.len() {
+        let input = batch_input(p.win_id, p.events[i]) catch {
+            ArgosError.InvalidParams { detail } => fail .InvalidParams { detail: "event $i: $detail" }
+            other => fail other.clone()
+        }
+        if input is .Type { p: typed } {
+            text_bytes += typed.text.len()
+        }
+        inputs.push(move input)
+    }
+    if text_bytes > MAX_BATCH_TEXT {
+        fail .InvalidParams { detail: "the texts of a batch may have $MAX_BATCH_TEXT bytes, got $text_bytes" }
+    }
+    inputs
+}
+
+priv fn batch_input(win_id: u64, ev: BatchInputEvent) -> BatchInput fails { ArgosError } {
+    match ev.kind {
+        "type" => .Type { p: TypeParams { win_id, text: ev.text.clone(), redact: ev.redact } }
+        "key" => {
+            let p = KeyParams { win_id, key: ev.key.clone(), mods: ev.mods.clone(), action: ev.action.clone() }
+            check_key(p)?
+            if bwl.evdev_key_from_name(p.key) is .None {
+                fail .InvalidParams { detail: "unknown key '${p.key}'" }
+            }
+            modifier_mask(p.mods)?
+            .Key { p }
+        }
+        "pointer" => {
+            let p = PointerParams {
+                win_id, kind: ev.pointer_kind.clone(), x: ev.x, y: ev.y, button: ev.button.clone(), clicks: ev.clicks,
+                mods: ev.mods.clone(), to_x: ev.to_x, to_y: ev.to_y, dx: ev.dx, dy: ev.dy,
+            }
+            check_pointer(p)?
+            .Pointer { p }
+        }
+        _ => fail .InvalidParams { detail: "unknown kind '${ev.kind}', expected 'type', 'key' or 'pointer'" }
+    }
+}
+
+/// Whether the event does not apply to a window at `seq`.
+priv fn is_stale(ev: BatchInputEvent, seq: u64) -> bool {
+    ev.expect_seq is .Some(expected) && expected != seq
+}
+
+priv fn batch_result(p: InputBatchParams, applied: u64, seq: u64, stale: Option<u64>) -> InputBatchResult {
+    InputBatchResult {
+        win_id: p.win_id, applied, total: p.events.len(), stopped_stale: stale is .Some(_), seq, expected_seq: stale,
+    }
+}
+
+/// Applies the events in order. A stale one ends the batch, or without `stop_on_stale` is left out.
+priv fn run_backend_batch(p: InputBatchParams) -> InputBatchResult needs { WindowBackend } fails { ArgosError } {
+    let win_id = WinId { raw: p.win_id }
+    let inputs = batch_inputs(p)?
+    let applied: u64 = 0
+    for i in 0..inputs.len() {
+        let seq = WindowBackend.window_damage_seq(win_id)?
+        if is_stale(p.events[i], seq) {
+            if p.stop_on_stale {
+                return batch_result(p, applied, seq, p.events[i].expect_seq)
+            }
+            continue
+        }
+        match inputs[i] {
+            .Type { p: input } => WindowBackend.inject_text(win_id, input.text)?
+            .Key { p: input } => WindowBackend.inject_key(win_id, input.key, input.mods, input.action)?
+            .Pointer { p: input } => WindowBackend.inject_pointer(input)?
+        }
+        applied += 1
+    }
+    batch_result(p, applied, WindowBackend.window_damage_seq(win_id)?, .None)
 }
 
 priv fn list_windows(takeover: TakeoverState) -> Vec<WindowInfo> needs { WindowBackend } fails { ArgosError } {

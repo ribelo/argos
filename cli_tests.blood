@@ -89,6 +89,40 @@ test "close and resize parse and map to requests that decode as protocol params"
     }
 }
 
+test "expected damage, damage-rects and ignored rectangles parse and map to requests" {
+    let expected: Option<u64> = .Some(41)
+    for (line, method) in [
+        ("type 7 pw --expect-seq 41", "type"), ("key 7 t --expect-seq=41", "key"), ("--expect-seq 41 click 7 1 2", "pointer"),
+        ("scroll 7 1 2 3 4 --expect-seq 41", "pointer"),
+    ] {
+        let (name, params) = request_of(parse_words(line)?)?
+        let seq = match name {
+            "type" => std.json.decode<TypeParams>(params)?.expect_seq
+            "key" => std.json.decode<KeyParams>(params)?.expect_seq
+            _ => std.json.decode<PointerParams>(params)?.expect_seq
+        }
+        assert name == method && seq == expected
+    }
+
+    assert parse_words("damage-rects 7")? == .DamageRects { session: "default", socket: .None, win_id: 7, since_seq: 0 }
+    let (damage, damage_params) = request_of(parse_words("damage-rects 7 --since-seq 4")?)?
+    assert damage == "damage_rects"
+    assert std.json.decode<DamageRectsParams>(damage_params)? == DamageRectsParams { win_id: 7, since_seq: 4 }
+    provide { std.sys.Env.Fixed((move std.sys.EnvMap.empty()).set("XDG_RUNTIME_DIR", "/r")?) } {
+        assert command_socket(parse_words("damage-rects 7")?)? == "/r/argos/default/agent.sock"
+    }
+
+    let rects: Vec<DamageRect> = [
+        DamageRect { x: -5, y: 0, width: 10, height: 20 }, DamageRect { x: 1, y: -2, width: 3, height: 4 },
+    ]
+    let idle = parse_words("wait-idle --ignore-rect -5,0,10,20 7 --ignore-rect=1,-2,3,4")?
+    assert idle == .WaitIdle {
+        session: "default", socket: .None, win_id: 7, quiet_ms: 250, timeout_ms: 5000, ignore_rects: rects.clone(),
+    }
+    let (_, idle_params) = request_of(idle)?
+    assert std.json.decode<WaitIdleParams>(idle_params)? == WaitIdleParams { win_id: 7, ignore_rects: rects }
+}
+
 test "wait commands parse with protocol defaults and overrides" {
     assert parse_words("wait-damage 7")?
         == .WaitDamage { session: "default", socket: .None, win_id: 7, since_seq: 0, timeout_ms: 5000 }
@@ -240,7 +274,15 @@ test "mcp parses attached and self-managed, and is no single request" {
 }
 
 test "invalid arguments fail with a message that names them" {
-    let cases: [(str, str); 68] = [
+    let cases: [(str, str); 76] = [
+        ("key 1 a --expect-seq soon", "--expect-seq must be an unsigned integer, got 'soon'"),
+        ("close 1 --expect-seq 4", "option '--expect-seq' does not apply to 'close'"),
+        ("wait-damage 1 --ignore-rect 1,2,3,4", "option '--ignore-rect' does not apply to 'wait-damage'"),
+        ("wait-idle 1 --ignore-rect", "option '--ignore-rect' needs a value"),
+        ("wait-idle 1 --ignore-rect 1,2,3", "--ignore-rect must be X,Y,W,H, got '1,2,3'"),
+        ("wait-idle 1 --ignore-rect 1,b,3,4", "Y of --ignore-rect must be an integer, got 'b'"),
+        ("wait-idle 1 --ignore-rect 1,2,0,4", "W of --ignore-rect must be from 1 to"),
+        ("damage-rects", "'damage-rects' needs WIN_ID"),
         ("mcp --socket /a", "'mcp' needs --session with --socket"),
         ("mcp --session s1 --socket /a --runtime-dir /b", "'mcp' takes --socket or --runtime-dir, not both"),
         ("mcp foot", "unexpected operand 'foot'"),
@@ -326,7 +368,7 @@ test "usage lists every command once" {
     let usage = cli_usage()
     let wrong: Vec<str> = []
     for name in [
-        "start", "stop", "session-info", "windows", "shot", "type", "key", "click", "scroll", "close", "resize", "wait-damage",
+        "start", "stop", "session-info", "windows", "shot", "type", "key", "click", "scroll", "close", "resize", "damage-rects", "wait-damage",
         "wait-idle", "wait-window", "clipboard-get", "clipboard-set", "handoff", "resume", "spawn", "record-canvas", "export-script",
         "mcp",
     ] {

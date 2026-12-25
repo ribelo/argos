@@ -42,6 +42,9 @@ priv const DAMAGE_RECORD_MS: u64 = 100
 priv const PROFILE_REMOVALS: u32 = 20
 priv const PROFILE_REMOVAL_GAP_MS: u64 = 50
 
+/// How many commits of a window `damage_rects` and `wait_idle` can look back on.
+priv const DAMAGE_LOG_LEN: u64 = 64
+
 /// Pointer positions a drag passes through, its end included.
 priv const DRAG_STEPS: u32 = 8
 
@@ -63,11 +66,19 @@ priv const TERMINAL_APP_IDS: [str; 11] = [
     "xterm",
 ]
 
+/// What one commit changed, in pixels from the corner of the root surface.
+priv struct DamageEntry {
+    seq: u64
+    rects: Vec<DamageRect>
+}
+
 /// A mapped window. A window that is hidden and shown again gets a new ID.
 priv struct ManagedWindow {
     win_id: WinId
     surface: bwl.SurfaceId
     last_damage_ms: u64
+    /// The last [[DAMAGE_LOG_LEN]] commits, oldest first.
+    damage_log: Vec<DamageEntry>
     /// Where the corner of the last `viewer_frame` lies on the root surface.
     viewer_origin: Option<(i32, i32)>
     /// The pixels of the last full capture, popups included, and the damage it showed.
@@ -113,8 +124,8 @@ priv struct RpcClient {
     is_admin: bool
     /// Whether a human watches through this connection, from `viewer_attach` on.
     viewer: bool
-    /// The memory file into which `viewer_frame` writes pixels, which the viewer got with the reply to
-    /// `viewer_attach`. Owned, and there exactly as long as `viewer` is set.
+    /// The memory file into which `viewer_frame` and `frame` write pixels, which the client got with the reply to
+    /// `viewer_attach` or `frame_attach`. Owned, and always there while `viewer` is set.
     frame_fd: Option<i32>
     /// Files that go out with the next byte of `tx`. Owned, and closed once they are sent.
     pending_tx_fds: Vec<i32>
@@ -149,6 +160,7 @@ priv enum Handled {
 /// What a wait is answered with.
 priv enum WaitReply {
     Window { info: WindowInfo }
+    Idle { result: WaitIdleResult }
     Handoff { status: HandoffStatusResult }
 }
 
@@ -290,8 +302,13 @@ pub fn ArgosDaemon.step(mut d: ArgosDaemon, timeout_ns: Option<u64>) -> bool
     let wait = d.capped_timeout(timeout_ns, before)
     let stepped = try d.compositor.step(mut d.poller, wait, before.to_u32(), mut events)
     let now = monotonic_ms()
-    for event in events {
-        d.on_event(event, now)?
+    // Requests come last: the compositor already is where the other events lead to.
+    for is_request in [false, true] {
+        for event in events {
+            if (event is .External { .. }) == is_request {
+                d.on_event(event, now)?
+            }
+        }
     }
     if stepped is .Err(e) {
         fail io_error("run the compositor", e)
@@ -445,8 +462,9 @@ priv fn ArgosDaemon.on_event(mut d: ArgosDaemon, event: bwl.CompositorEvent, now
                 d.record_event("title_changed", d.windows[at].win_id, .None, std.json.encode(title))
             }
         }
-        .WindowDamaged { surface, damage_seq } => {
+        .WindowDamaged { surface, damage_seq, rects } => {
             if d.window_of_surface(surface) is .Some(at) {
+                d.windows[at].log_damage(damage_seq, rects)
                 d.windows[at].last_damage_ms = now
                 d.windows[at].unrecorded_damage = .Some(damage_seq)
                 let window = d.windows[at].clone()
@@ -455,6 +473,44 @@ priv fn ArgosDaemon.on_event(mut d: ArgosDaemon, event: bwl.CompositorEvent, now
         }
         .External { event: ready } => d.on_rpc_ready(ready)
     }
+}
+
+priv fn ManagedWindow.log_damage(mut w: ManagedWindow, seq: u64, rects: [bwl.Rect]) {
+    let kept: Vec<DamageRect> = []
+    for r in rects {
+        if r.width > 0 && r.height > 0 {
+            kept.push(DamageRect { x: r.x, y: r.y, width: r.width.to_u32(), height: r.height.to_u32() })
+        }
+    }
+    if w.damage_log.len() == DAMAGE_LOG_LEN {
+        w.damage_log = w.damage_log.slice(1, DAMAGE_LOG_LEN)
+    }
+    w.damage_log.push(DamageEntry { seq, rects: kept })
+}
+
+/// The commits after `since_seq` up to `seq`, or `.None` when `log` does not hold all of them.
+priv fn commits_since(log: [DamageEntry], since_seq: u64, seq: u64) -> Option<Vec<DamageEntry>> {
+    if seq <= since_seq {
+        return .Some([])
+    }
+    if log.is_empty() || log[0].seq > since_seq + 1 || log[log.len() - 1].seq < seq {
+        return .None
+    }
+    .Some([entry.clone() for entry in log if entry.seq > since_seq])
+}
+
+/// Whether `inner` lies within `outer`. In 64 bits, since the edges of both may lie past 32.
+priv fn DamageRect.is_within(inner: DamageRect, outer: DamageRect) -> bool {
+    let (left, top) = (inner.x.to_i64(), inner.y.to_i64())
+    let (outer_left, outer_top) = (outer.x.to_i64(), outer.y.to_i64())
+    left >= outer_left && top >= outer_top
+        && left + inner.width.to_i64() <= outer_left + outer.width.to_i64()
+        && top + inner.height.to_i64() <= outer_top + outer.height.to_i64()
+}
+
+/// Whether each rectangle of a commit lies within one of `ignored`. A commit that names none is never masked.
+priv fn is_masked(rects: [DamageRect], ignored: [DamageRect]) -> bool {
+    !rects.is_empty() && rects.all({ r => ignored.any({ m => r.is_within(m) }) })
 }
 
 priv fn ArgosDaemon.window_of_surface(d: ArgosDaemon, surface: bwl.SurfaceId) -> Option<u64> {
@@ -476,6 +532,7 @@ priv fn ArgosDaemon.map_window(mut d: ArgosDaemon, surface: bwl.SurfaceId, now: 
         win_id: WinId { raw: d.next_win_id },
         surface,
         last_damage_ms: now,
+        damage_log: [],
         viewer_origin: .None,
         last_pixel_hash: .None,
         last_pixel_seq: 0,
@@ -600,15 +657,48 @@ priv fn ArgosDaemon.record_event(mut d: ArgosDaemon, kind: str, win_id: WinId, d
     d.persist(record)
 }
 
-/// The params of `req` as the journal holds them: without the text that `type` was told to keep secret.
-priv fn journaled_params(req: jsonrpc.Request) -> str {
-    if req.method == "type" {
-        let p: TypeParams = std.json.decode(req.params ?? "") catch { std.json.Bad { .. } => return "{}" }
-        if p.redact {
-            return std.json.encode(TypeParams { win_id: p.win_id, text: REDACTED_TEXT, redact: true })
+/// The params of an action as the journal holds them: without the text that `type` was told to keep secret, and
+/// without `expect_seq`, which was met and would refuse a replay, where windows draw at other times.
+priv fn journaled_params(method: str, params_json: str) -> str {
+    try {
+        match method {
+            "type" => {
+                let p: TypeParams = std.json.decode(params_json)?
+                if p.redact {
+                    return std.json.encode(TypeParams { win_id: p.win_id, text: REDACTED_TEXT, redact: true })
+                }
+                if p.expect_seq is .Some(_) {
+                    return std.json.encode(TypeParams { expect_seq: .None, ..p.clone() })
+                }
+            }
+            "key" => {
+                let p: KeyParams = std.json.decode(params_json)?
+                if p.expect_seq is .Some(_) {
+                    return std.json.encode(KeyParams { expect_seq: .None, ..p.clone() })
+                }
+            }
+            "pointer" => {
+                let p: PointerParams = std.json.decode(params_json)?
+                if p.expect_seq is .Some(_) {
+                    return std.json.encode(PointerParams { expect_seq: .None, ..p.clone() })
+                }
+            }
+            _ => ()
         }
+    } catch {
+        std.json.Bad { .. } => return "{}"
     }
-    (req.params ?? "{}").clone()
+    params_json.clone()
+}
+
+priv fn ArgosDaemon.record_action(mut d: ArgosDaemon, actor: ActorKind, method: str, params_json: str)
+    needs { std.sys.Fs, std.sys.Clock }
+{
+    if d.config.record_journal {
+        let elapsed = d.elapsed_ms()
+        let action = d.journal.record_action(elapsed, actor, method, journaled_params(method, params_json))
+        d.persist(action)
+    }
 }
 
 /// Records a request that succeeded, or a wait that began, and the keyframe a full capture makes.
@@ -618,11 +708,10 @@ priv fn ArgosDaemon.record_request(mut d: ArgosDaemon, actor: ActorKind, req: js
     if !d.config.record_journal {
         return
     }
-    let elapsed = d.elapsed_ms()
-    let action = d.journal.record_action(elapsed, actor, req.method, journaled_params(req))
-    d.persist(action)
+    d.record_action(actor, req.method, req.params ?? "{}")
     if handled is .Shot { result, keyframe } && keyframe {
         let path = result.out_path ?? ""
+        let elapsed = d.elapsed_ms()
         let frame = d.journal.record_keyframe(
             elapsed, result.win_id, result.damage_seq, result.pixel_hash, result.format, path,
         )
@@ -764,7 +853,7 @@ priv fn close_all(mut fds: Vec<i32>) needs { std.sys.Net } {
     fds.clear()
 }
 
-/// Closes the file the viewer's frames go to, if there is one.
+/// Closes the file the client's frames go to, if there is one.
 priv fn close_frame_file(mut c: RpcClient) needs { std.sys.Net } {
     if c.frame_fd.take() is .Some(fd) {
         std.sys.Net.close_quiet(move std.os.from_raw(fd))
@@ -777,8 +866,8 @@ priv fn close_files(mut c: RpcClient) needs { std.sys.Net } {
     close_all(mut c.pending_tx_fds)
 }
 
-/// Has the reply to `viewer_attach` carry the file for the viewer's frames, which is made on the first attach. A
-/// viewer that attaches again gets the same file.
+/// Has the reply to `viewer_attach` or `frame_attach` carry the file for the client's frames, which is made on the
+/// first attach. A client that attaches again gets the same file.
 priv fn send_frame_file(mut c: RpcClient) needs { bwl.ScmSys } fails { ArgosError } {
     try {
         let file = match c.frame_fd {
@@ -1113,18 +1202,21 @@ priv fn ArgosDaemon.run_request(
     let outcome: Result<Handled, ArgosError> = try {
         d.authorize(fd, req.method)?
         // Refused before it runs, because a handoff that nobody waits for would never end.
-        // The file that `viewer_attach` answers with needs a reply of its own to travel with.
+        // The file that `viewer_attach` and `frame_attach` answer with needs a reply of its own to travel with.
         let needs_own_reply = req.method is "wait_damage" | "wait_idle" | "wait_window" | "handoff" | "handoff_wait"
-            | "viewer_attach"
+            | "viewer_attach" | "frame_attach"
         if !may_wait && needs_own_reply {
             fail ArgosError.InvalidParams { detail: "'${req.method}' cannot run in a batch or as a notification" }
         }
         let handled = d.dispatch(fd, req, mut reply)?
         // A replayed shutdown would end the session that replays it, and an attached viewer polls
-        // `windows` and `viewer_frame` at its frame rate.
+        // `windows` and `viewer_frame` at its frame rate. An agent polls frames and damage alike, and
+        // `input_batch` has recorded each input it applied.
         let actor = d.actor_of(fd, req.method)
         let viewer_poll = actor == .HumanAttach && req.method == "windows"
-        if !(handled is .Unknown) && !(req.method is "shutdown" | "viewer_frame") && !viewer_poll {
+        let unrecorded = req.method is "shutdown" | "viewer_frame" | "frame_attach" | "frame" | "frame_detach"
+            | "damage_rects" | "input_batch"
+        if !(handled is .Unknown) && !unrecorded && !viewer_poll {
             d.record_request(actor, req, handled)
         }
         handled
@@ -1140,10 +1232,6 @@ priv fn ArgosDaemon.run_request(
         }
         .Err(e) => encode_argos_error(req.id, e, mut out)
     }
-}
-
-priv fn encode_argos_error(id: jsonrpc.Id, e: ArgosError, mut out: std.bytes.Bytes) {
-    jsonrpc.encode_error_into(id, jsonrpc.RpcError.new(e.rpc_code().to_i32(), error_message(e)), mut out)
 }
 
 /// Runs `req` of the client on `fd`, writing the response into `out` when it returns `Replied`.
@@ -1171,12 +1259,14 @@ priv fn ArgosDaemon.dispatch(mut d: ArgosDaemon, fd: i32, req: jsonrpc.Request, 
         "type" => {
             let p: TypeParams = decode_params(req)?
             let window = d.input_window(p.win_id)?
+            check_seq(p.win_id, p.expect_seq, d.window_info(window)?.damage_seq)?
             d.type_text(window, p.text, p.redact)?
             jsonrpc.encode_result_null_into(req.id, mut out)
         }
         "key" => {
             let p: KeyParams = decode_params(req)?
             let window = d.input_window(p.win_id)?
+            check_seq(p.win_id, p.expect_seq, d.window_info(window)?.damage_seq)?
             check_key(p)?
             d.press_key(window, p)?
             jsonrpc.encode_result_null_into(req.id, mut out)
@@ -1184,9 +1274,18 @@ priv fn ArgosDaemon.dispatch(mut d: ArgosDaemon, fd: i32, req: jsonrpc.Request, 
         "pointer" => {
             let p: PointerParams = decode_params(req)?
             let window = d.input_window(p.win_id)?
+            check_seq(p.win_id, p.expect_seq, d.window_info(window)?.damage_seq)?
             check_pointer(p)?
             d.send_pointer(window, p)?
             jsonrpc.encode_result_null_into(req.id, mut out)
+        }
+        "input_batch" => {
+            let p: InputBatchParams = decode_params(req)?
+            jsonrpc.encode_result_into(req.id, d.run_batch(d.actor_of(fd, req.method), p)?, mut out)
+        }
+        "damage_rects" => {
+            let p: DamageRectsParams = decode_params(req)?
+            jsonrpc.encode_result_into(req.id, d.damage_since(p)?, mut out)
         }
         "close_window" => {
             let p: CloseWindowParams = decode_params(req)?
@@ -1283,9 +1382,22 @@ priv fn ArgosDaemon.dispatch(mut d: ArgosDaemon, fd: i32, req: jsonrpc.Request, 
             d.set_viewer(fd, false)
             jsonrpc.encode_result_into(req.id, d.control_state(), mut out)
         }
-        "viewer_frame" => {
+        "frame_attach" => {
+            if d.clients.find_index({ c => c.fd == fd }) is .Some(at) {
+                send_frame_file(mut d.clients[at])?
+            }
+            jsonrpc.encode_result_into(req.id, FrameAttachResult { attached: true }, mut out)
+        }
+        "frame_detach" => {
+            // A viewer goes on drawing from its file until `viewer_detach`.
+            if d.clients.find_index({ c => c.fd == fd && !c.viewer }) is .Some(at) {
+                close_frame_file(mut d.clients[at])
+            }
+            jsonrpc.encode_result_into(req.id, FrameAttachResult { attached: false }, mut out)
+        }
+        "viewer_frame" | "frame" => {
             let p: ViewerFrameParams = decode_params(req)?
-            jsonrpc.encode_result_into(req.id, d.write_viewer_frame(fd, p)?, mut out)
+            jsonrpc.encode_result_into(req.id, d.write_frame(fd, p)?, mut out)
         }
         "viewer_key" => {
             let p: ViewerKeyParams = decode_params(req)?
@@ -1338,6 +1450,7 @@ priv fn ArgosDaemon.dispatch(mut d: ArgosDaemon, fd: i32, req: jsonrpc.Request, 
                 quiet_ms: p.quiet_ms,
                 last_seq: d.window_info(window)?.damage_seq,
                 quiet_since_ms: monotonic_ms(),
+                ignore_rects: p.ignore_rects.clone(),
             }
             return .Waiting { kind, timeout_ms: p.timeout_ms }
         }
@@ -1378,6 +1491,7 @@ priv fn ArgosDaemon.resolve_waits(mut d: ArgosDaemon)
         let reply = std.bytes.Bytes.new()
         match (try d.check_wait(mut wait.pending, now)) {
             .Ok(.Some(.Window { info })) => jsonrpc.encode_result_into(wait.pending.rpc_id, info, mut reply)
+            .Ok(.Some(.Idle { result })) => jsonrpc.encode_result_into(wait.pending.rpc_id, result, mut reply)
             .Ok(.Some(.Handoff { status })) => jsonrpc.encode_result_into(wait.pending.rpc_id, status, mut reply)
             .Ok(.None) => {
                 d.waits.push(wait.clone())
@@ -1404,7 +1518,7 @@ priv fn ArgosDaemon.resolve_waits(mut d: ArgosDaemon)
 }
 
 /// What ends `wait`, or `.None` to go on waiting. Fails `Timeout` past the deadline, except for a
-/// `handoff_wait`, which then answers that the handoff is still pending.
+/// `handoff_wait`, which then answers that the handoff is still pending, and a `wait_idle`, which says why it ended.
 priv fn ArgosDaemon.check_wait(d: ArgosDaemon, mut wait: PendingWait, now: u64) -> Option<WaitReply> fails { ArgosError } {
     let kind = wait.kind.clone()
     let op = match kind {
@@ -1415,15 +1529,30 @@ priv fn ArgosDaemon.check_wait(d: ArgosDaemon, mut wait: PendingWait, now: u64) 
             }
             "wait_damage"
         }
-        .Idle { win_id, quiet_ms, last_seq, quiet_since_ms } => {
+        .Idle { win_id, quiet_ms, last_seq, quiet_since_ms, ignore_rects, ignored_commits } => {
             let window = d.window(win_id.raw)?
-            let info = d.window_info(window)?
-            let since = if info.damage_seq == last_seq { quiet_since_ms } else { window.last_damage_ms }
-            if now.saturating_sub(since) >= quiet_ms {
-                return .Some(.Window { info })
+            let seq = d.window_info(window)?.damage_seq
+            let (since, ignored) = (quiet_since_ms, ignored_commits)
+            match commits_since(window.damage_log, last_seq, seq) {
+                .Some(commits) => for commit in commits {
+                    if is_masked(commit.rects, ignore_rects) {
+                        ignored += 1
+                    } else {
+                        since = window.last_damage_ms
+                    }
+                }
+                // What the forgotten commits drew may lie anywhere.
+                .None => since = now
             }
-            wait.kind = .Idle { win_id, quiet_ms, last_seq: info.damage_seq, quiet_since_ms: since }
-            "wait_idle"
+            let idle = now.saturating_sub(since) >= quiet_ms
+            if idle || now >= wait.deadline_ms {
+                let reason = if idle { "idle" } else { "timeout" }
+                return .Some(.Idle {
+                    result: WaitIdleResult { win_id: win_id.raw, idle, reason, seq, damage_seq: seq, ignored_commits: ignored },
+                })
+            }
+            wait.kind = .Idle { win_id, quiet_ms, last_seq: seq, quiet_since_ms: since, ignore_rects, ignored_commits: ignored }
+            return .None
         }
         .Window { app_id, title } => {
             for window in d.windows {
@@ -1518,15 +1647,33 @@ priv fn ArgosDaemon.capture_shot(mut d: ArgosDaemon, p: ShotParams) -> ShotResul
     shot
 }
 
-/// Writes the raw pixels of one window to the start of the file that the viewer on `fd` holds as well. The viewer
+/// The damage of one window since the caller looked, or its whole bounds when the log does not reach back that far.
+priv fn ArgosDaemon.damage_since(d: ArgosDaemon, p: DamageRectsParams) -> DamageRectsResult fails { ArgosError } {
+    let window = d.window(p.win_id)?
+    let seq = d.window_info(window)?.damage_seq
+    let rects: Vec<DamageRect> = []
+    let known = commits_since(window.damage_log, p.since_seq, seq)
+    match known {
+        .Some(commits) => for commit in commits {
+            rects.append_copy(commit.rects)
+        }
+        .None => {
+            let b = d.compositor.window_bounds(window.surface, true) catch { e => fail compositor_error(p.win_id, e) }
+            rects.push(DamageRect { x: b.origin_x, y: b.origin_y, width: b.width, height: b.height })
+        }
+    }
+    DamageRectsResult { win_id: p.win_id, seq, overflowed: known is .None, rects }
+}
+
+/// Writes the raw pixels of one window to the start of the file that the client on `fd` holds as well. The client
 /// reads them before it asks for the next frame, so it never sees half a one.
-priv fn ArgosDaemon.write_viewer_frame(mut d: ArgosDaemon, fd: i32, p: ViewerFrameParams) -> ViewerFrameResult
+priv fn ArgosDaemon.write_frame(mut d: ArgosDaemon, fd: i32, p: ViewerFrameParams) -> ViewerFrameResult
     needs { bwl.ScmSys, bwl.DmabufBackend }
     fails { ArgosError }
 {
     let attached = d.clients.find_index({ c => c.fd == fd && c.frame_fd.is_some() })
     let file: Option<i32> = if attached is .Some(at) { d.clients[at].frame_fd } else { .None }
-    let .Some(frame_fd) = file else { fail .Unauthorized { detail: "'viewer_frame' needs 'viewer_attach'" } }
+    let .Some(frame_fd) = file else { fail .Unauthorized { detail: "'frame' needs 'frame_attach' on the same connection" } }
     let window = d.window(p.win_id)?
     let captured = d.compositor.capture_window(window.surface, p.include_popups) catch {
         e => fail compositor_error(p.win_id, e)
@@ -1535,7 +1682,9 @@ priv fn ArgosDaemon.write_viewer_frame(mut d: ArgosDaemon, fd: i32, p: ViewerFra
         std.os.Errno { code } => fail io_error("hand over a frame", std.sys.io_of(code, ""))
     }
     let (origin_x, origin_y) = (captured.origin_x, captured.origin_y)
-    if d.window_of_surface(window.surface) is .Some(at) {
+    // Only a viewer aims its pointer at the frame.
+    let from_viewer = d.clients.any({ c => c.fd == fd && c.viewer })
+    if from_viewer && d.window_of_surface(window.surface) is .Some(at) {
         d.windows[at].viewer_origin = .Some((origin_x, origin_y))
     }
     ViewerFrameResult {
@@ -1593,6 +1742,42 @@ priv fn ArgosDaemon.input_window(d: ArgosDaemon, win_id: u64) -> ManagedWindow f
         fail .HumanControlLocked { win_id }
     }
     window
+}
+
+/// Applies the events in order and records each as the request it stands for, so that a journal replays what was
+/// applied. A stale one ends the batch, or without `stop_on_stale` is left out.
+priv fn ArgosDaemon.run_batch(mut d: ArgosDaemon, actor: ActorKind, p: InputBatchParams) -> InputBatchResult
+    needs { std.sys.Clock, std.sys.Fs, bwl.SocketIo }
+    fails { ArgosError }
+{
+    let window = d.input_window(p.win_id)?
+    let inputs = batch_inputs(p)?
+    let applied: u64 = 0
+    for i in 0..inputs.len() {
+        let seq = d.window_info(window)?.damage_seq
+        if is_stale(p.events[i], seq) {
+            if p.stop_on_stale {
+                return batch_result(p, applied, seq, p.events[i].expect_seq)
+            }
+            continue
+        }
+        match inputs[i] {
+            .Type { p: input } => {
+                d.type_text(window, input.text, input.redact)?
+                d.record_action(actor, "type", std.json.encode(input))
+            }
+            .Key { p: input } => {
+                d.press_key(window, input)?
+                d.record_action(actor, "key", std.json.encode(input))
+            }
+            .Pointer { p: input } => {
+                d.send_pointer(window, input)?
+                d.record_action(actor, "pointer", std.json.encode(input))
+            }
+        }
+        applied += 1
+    }
+    batch_result(p, applied, d.window_info(window)?.damage_seq, .None)
 }
 
 /// The characters of the keys of `bwl.MINIMAL_XKB_KEYMAP` that print, and below each what it gives with Shift.

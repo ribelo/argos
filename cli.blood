@@ -2,10 +2,11 @@
 /// JSON-RPC client over the session's Unix socket.
 namespace argos
 
-/// Arguments split into operands (the subcommand first) and options by name.
+/// Arguments split into operands (the subcommand first), options by name, and `--ignore-rect`, which may be repeated.
 priv struct CliScan {
     operands: Vec<str>
     options: Map<str, str>
+    ignore_rects: Vec<str>
 }
 
 /// Returns the usage text: one line for each subcommand.
@@ -18,14 +19,15 @@ pub fn cli_usage() -> str {
       session-info
       windows
       shot WIN_ID [--out PATH] [--format png|webp]
-      type WIN_ID TEXT [--redact]
-      key WIN_ID KEY [--mods MOD,MOD] [--action tap|down|up]
-      click WIN_ID X Y [--button left|right|middle]
-      scroll WIN_ID X Y DX DY
+      type WIN_ID TEXT [--redact] [--expect-seq SEQ]
+      key WIN_ID KEY [--mods MOD,MOD] [--action tap|down|up] [--expect-seq SEQ]
+      click WIN_ID X Y [--button left|right|middle] [--expect-seq SEQ]
+      scroll WIN_ID X Y DX DY [--expect-seq SEQ]
       close WIN_ID
       resize WIN_ID WIDTH HEIGHT
       wait-damage WIN_ID [--since-seq SEQ] [--timeout-ms MS]
-      wait-idle WIN_ID [--quiet-ms MS] [--timeout-ms MS]
+      wait-idle WIN_ID [--quiet-ms MS] [--timeout-ms MS] [--ignore-rect X,Y,W,H]...
+      damage-rects WIN_ID [--since-seq SEQ]
       wait-window [--app-id TEXT] [--title TEXT] [--timeout-ms MS]
       clipboard-get [--mime TYPE]
       clipboard-set TEXT [--mime TYPE]
@@ -39,6 +41,8 @@ pub fn cli_usage() -> str {
       mcp [--runtime-dir DIR] [--allow-raw-spawn]
 
     Options may stand before or after COMMAND. After -- everything is an operand.
+    --expect-seq refuses the input when the window drew something since damage_seq SEQ. --ignore-rect has wait-idle
+    overlook what is drawn within a rectangle, such as a blinking cursor.
     stop, resume and attach use the session's admin.sock, all others its agent.sock. --socket names the
     one the command needs. attach --all and record-canvas show every session of --runtime-dir, or those that
     --sessions names. The --storyboard file holds the keyframes of the camera. --follow-handoff moves the camera to
@@ -64,6 +68,9 @@ pub fn parse_cli_args(args: [str]) -> CliCommand fails { ArgosError } {
     let command = parse_command(mut scan, name)?
     for option in scan.options.keys_view() {
         fail .InvalidParams { detail: "option '$option' does not apply to '$name'" }
+    }
+    if !scan.ignore_rects.is_empty() {
+        fail .InvalidParams { detail: "option '--ignore-rect' does not apply to '$name'" }
     }
     command
 }
@@ -117,7 +124,8 @@ priv fn parse_command(mut scan: CliScan, name: str) -> CliCommand fails { ArgosE
             check_operands(scan, ["WIN_ID", "TEXT"])?
             let win_id = parse_count("WIN_ID", scan.operands[1])?
             let redact = scan.options.remove("--redact") is .Some(_)
-            .Type { session, socket, win_id, text: scan.operands[2].clone(), redact }
+            let expect_seq = take_seq(mut scan)?
+            .Type { session, socket, win_id, text: scan.operands[2].clone(), redact, expect_seq }
         }
         "key" => {
             check_operands(scan, ["WIN_ID", "KEY"])?
@@ -127,7 +135,8 @@ priv fn parse_command(mut scan: CliScan, name: str) -> CliCommand fails { ArgosE
                 .None => []
             }
             let action = take_choice(mut scan, "--action", base.action, ["tap", "down", "up"])?
-            .Key { session, socket, win_id: base.win_id, key: base.key.clone(), mods, action }
+            let expect_seq = take_seq(mut scan)?
+            .Key { session, socket, win_id: base.win_id, key: base.key.clone(), mods, action, expect_seq }
         }
         "click" => {
             check_operands(scan, ["WIN_ID", "X", "Y"])?
@@ -136,7 +145,7 @@ priv fn parse_command(mut scan: CliScan, name: str) -> CliCommand fails { ArgosE
             let y = parse_number("Y", scan.operands[3])?
             let base = PointerParams { win_id, kind: "click", x, y }
             let button = take_choice(mut scan, "--button", base.button, ["left", "right", "middle"])?
-            .Click { session, socket, win_id, x, y, button }
+            .Click { session, socket, win_id, x, y, button, expect_seq: take_seq(mut scan)? }
         }
         "scroll" => {
             check_operands(scan, ["WIN_ID", "X", "Y", "DX", "DY"])?
@@ -148,6 +157,7 @@ priv fn parse_command(mut scan: CliScan, name: str) -> CliCommand fails { ArgosE
                 y: parse_number("Y", scan.operands[3])?,
                 dx: parse_number("DX", scan.operands[4])?,
                 dy: parse_number("DY", scan.operands[5])?,
+                expect_seq: take_seq(mut scan)?,
             }
         }
         "close" => {
@@ -164,6 +174,11 @@ priv fn parse_command(mut scan: CliScan, name: str) -> CliCommand fails { ArgosE
                 height: parse_positive("HEIGHT", scan.operands[3])?,
             }
         }
+        "damage-rects" => {
+            check_operands(scan, ["WIN_ID"])?
+            let base = DamageRectsParams { win_id: parse_count("WIN_ID", scan.operands[1])? }
+            .DamageRects { session, socket, win_id: base.win_id, since_seq: take_count(mut scan, "--since-seq", base.since_seq)? }
+        }
         "wait-damage" => {
             check_operands(scan, ["WIN_ID"])?
             let base = WaitDamageParams { win_id: parse_count("WIN_ID", scan.operands[1])? }
@@ -176,7 +191,11 @@ priv fn parse_command(mut scan: CliScan, name: str) -> CliCommand fails { ArgosE
             let base = WaitIdleParams { win_id: parse_count("WIN_ID", scan.operands[1])? }
             let quiet_ms = take_count(mut scan, "--quiet-ms", base.quiet_ms)?
             let timeout_ms = take_count(mut scan, "--timeout-ms", base.timeout_ms)?
-            .WaitIdle { session, socket, win_id: base.win_id, quiet_ms, timeout_ms }
+            let ignore_rects: Vec<DamageRect> = []
+            for text in std.mem.take(mut scan.ignore_rects) {
+                ignore_rects.push(parse_rect("--ignore-rect", text)?)
+            }
+            .WaitIdle { session, socket, win_id: base.win_id, quiet_ms, timeout_ms, ignore_rects }
         }
         "wait-window" => {
             check_operands(scan, [])?
@@ -288,7 +307,7 @@ priv fn parse_record_canvas(mut scan: CliScan) -> CliCommand fails { ArgosError 
 }
 
 priv fn scan_args(args: [str]) -> CliScan fails { ArgosError } {
-    let scan = CliScan { operands: [], options: Map.new() }
+    let scan = CliScan { operands: [], options: Map.new(), ignore_rects: [] }
     let i: u64 = 0
     while i < args.len() {
         let arg = args[i]
@@ -328,7 +347,11 @@ priv fn scan_args(args: [str]) -> CliScan fails { ArgosError } {
         if value.is_empty() {
             fail .InvalidParams { detail: "option '$name' has an empty value" }
         }
-        scan.options.insert(name, value)
+        if name == "--ignore-rect" {
+            scan.ignore_rects.push(value)
+        } else {
+            scan.options.insert(name, value)
+        }
     }
     for arg in args[i..args.len()] {
         scan.operands.push(arg.clone())
@@ -352,6 +375,7 @@ priv fn takes_value(name: str) -> bool {
         "--button" | "--since-seq" | "--quiet-ms" | "--timeout-ms" | "--app-id" | "--title" | "--mime" => true
         "--win-id" | "--fps" | "--width" | "--height" | "--display" | "--reason" => true
         "--sessions" | "--storyboard" | "--duration-ms" | "--camera-track" | "--dmabuf-node" => true
+        "--expect-seq" | "--ignore-rect" => true
         _ => false
     }
 }
@@ -394,6 +418,30 @@ priv fn parse_positive(name: str, text: str) -> u32 fails { ArgosError } {
         fail .InvalidParams { detail: "$name must be from 1 to ${std.i32.MAX}, got '$value'" }
     }
     value.to_u32()
+}
+
+/// Parses `X,Y,W,H`. The corner may lie left of or above the window's.
+priv fn parse_rect(name: str, text: str) -> DamageRect fails { ArgosError } {
+    let parts = text.split(",")
+    if parts.len() != 4 {
+        fail .InvalidParams { detail: "$name must be X,Y,W,H, got '$text'" }
+    }
+    DamageRect {
+        x: parse_offset("X of $name", parts[0])?,
+        y: parse_offset("Y of $name", parts[1])?,
+        width: parse_positive("W of $name", parts[2])?,
+        height: parse_positive("H of $name", parts[3])?,
+    }
+}
+
+priv fn parse_offset(name: str, text: str) -> i32 fails { ArgosError } {
+    let value = std.num.parse_i64(text) catch {
+        _ => fail .InvalidParams { detail: "$name must be an integer, got '$text'" }
+    }
+    if value < std.i32.MIN.to_i64() || value > std.i32.MAX.to_i64() {
+        fail .InvalidParams { detail: "$name is out of range: '$text'" }
+    }
+    value.to_i32()
 }
 
 priv fn parse_number(name: str, text: str) -> f64 fails { ArgosError } {
@@ -444,6 +492,14 @@ priv fn take_count(mut scan: CliScan, option: str, fallback: u64) -> u64 fails {
     match scan.options.remove(option) {
         .Some(text) => parse_count(option, text)?
         .None => fallback
+    }
+}
+
+/// The `damage_seq` of `--expect-seq`, if given.
+priv fn take_seq(mut scan: CliScan) -> Option<u64> fails { ArgosError } {
+    match scan.options.remove("--expect-seq") {
+        .Some(text) => .Some(parse_count("--expect-seq", text)?)
+        .None => .None
     }
 }
 
@@ -510,26 +566,30 @@ pub fn build_cli_rpc_request(cmd: CliCommand) -> Option<(str, str)> fails { Argo
             let params = ShotParams { win_id, format: format.clone(), out_path: out_path.clone() }
             .Some(("shot", std.json.encode(params)))
         }
-        .Type { win_id, text, redact, .. } => {
-            .Some(("type", std.json.encode(TypeParams { win_id, text: text.clone(), redact })))
+        .Type { win_id, text, redact, expect_seq, .. } => {
+            .Some(("type", std.json.encode(TypeParams { win_id, text: text.clone(), redact, expect_seq })))
         }
-        .Key { win_id, key, mods, action, .. } => {
-            let params = KeyParams { win_id, key: key.clone(), mods: mods.clone(), action: action.clone() }
+        .Key { win_id, key, mods, action, expect_seq, .. } => {
+            let params = KeyParams { win_id, key: key.clone(), mods: mods.clone(), action: action.clone(), expect_seq }
             .Some(("key", std.json.encode(params)))
         }
-        .Click { win_id, x, y, button, .. } => {
-            encode_pointer(PointerParams { win_id, kind: "click", x, y, button: button.clone() })?
+        .Click { win_id, x, y, button, expect_seq, .. } => {
+            encode_pointer(PointerParams { win_id, kind: "click", x, y, button: button.clone(), expect_seq })?
         }
-        .Scroll { win_id, x, y, dx, dy, .. } => {
-            encode_pointer(PointerParams { win_id, kind: "scroll", x, y, dx, dy })?
+        .Scroll { win_id, x, y, dx, dy, expect_seq, .. } => {
+            encode_pointer(PointerParams { win_id, kind: "scroll", x, y, dx, dy, expect_seq })?
         }
         .CloseWindow { win_id, .. } => .Some(("close_window", std.json.encode(CloseWindowParams { win_id })))
         .Resize { win_id, width, height, .. } => .Some(("resize", std.json.encode(ResizeParams { win_id, width, height })))
+        .DamageRects { win_id, since_seq, .. } => {
+            .Some(("damage_rects", std.json.encode(DamageRectsParams { win_id, since_seq })))
+        }
         .WaitDamage { win_id, since_seq, timeout_ms, .. } => {
             .Some(("wait_damage", std.json.encode(WaitDamageParams { win_id, since_seq, timeout_ms })))
         }
-        .WaitIdle { win_id, quiet_ms, timeout_ms, .. } => {
-            .Some(("wait_idle", std.json.encode(WaitIdleParams { win_id, quiet_ms, timeout_ms })))
+        .WaitIdle { win_id, quiet_ms, timeout_ms, ignore_rects, .. } => {
+            let params = WaitIdleParams { win_id, quiet_ms, timeout_ms, ignore_rects: ignore_rects.clone() }
+            .Some(("wait_idle", std.json.encode(params)))
         }
         .WaitWindow { app_id, title, timeout_ms, .. } => {
             let params = WaitWindowParams { app_id: app_id.clone(), title: title.clone(), timeout_ms }

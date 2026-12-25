@@ -221,7 +221,7 @@ priv fn command_socket(command: CliCommand) -> str needs { std.sys.Env } fails {
         .SessionInfo { session, socket } | .Windows { session, socket }
         | .Shot { session, socket, .. } | .Type { session, socket, .. } | .Key { session, socket, .. }
         | .Click { session, socket, .. } | .Scroll { session, socket, .. } | .CloseWindow { session, socket, .. }
-        | .Resize { session, socket, .. } | .WaitDamage { session, socket, .. }
+        | .Resize { session, socket, .. } | .DamageRects { session, socket, .. } | .WaitDamage { session, socket, .. }
         | .WaitIdle { session, socket, .. } | .WaitWindow { session, socket, .. }
         | .ClipboardGet { session, socket, .. } | .ClipboardSet { session, socket, .. }
         | .Handoff { session, socket, .. } | .Spawn { session, socket, .. } => resolve_rpc_socket(session, socket)?

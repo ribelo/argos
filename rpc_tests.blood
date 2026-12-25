@@ -314,6 +314,51 @@ test "takeover of a window blocks agent input there only, and release restores i
     }
 }
 
+test "input that expects another damage_seq is refused with where the window is" {
+    provide { RpcCalls.Memory, WindowBackend.Mock, ProcessSpawner.Mock, std.sys.MemFs } {
+        let d = test_dispatcher()
+        for (method, rest, done) in [
+            ("type", r#""text":"hi""#, "text 1 hi"), ("key", r#""key":"l""#, "key 1  l tap"),
+            ("pointer", r#""kind":"click","x":1.0,"y":2.0"#, "pointer 1 click left"),
+        ] {
+            let refused = call(mut d, method, "{\"win_id\":1,$rest,\"expect_seq\":40}")?
+            let .Some(e) = refused.error() else { fail std.NotFound {} }
+            assert e.code == -32007 && e.data == .Some(r#"{"stale":true,"win_id":1,"expected_seq":40,"seq":41}"#)
+            assert e.message == "window 1 is at damage_seq 41, not at the expected 40" && RpcCalls.take().is_empty()
+            assert call_code(mut d, method, "{\"win_id\":1,$rest,\"expect_seq\":41}")? == 0
+            assert RpcCalls.take() == [done.clone()]
+        }
+        assert call_code(mut d, "type", r#"{"win_id":9,"text":"hi","expect_seq":41}"#)? == -32001
+        assert call_code(mut d, "human_control", r#"{"win_id":1,"active":true}"#)? == 0
+        assert call_code(mut d, "type", r#"{"win_id":1,"text":"hi","expect_seq":40}"#)? == -32002
+    }
+}
+
+test "a batch applies its events in order until one is stale, and nothing when one is invalid" {
+    provide { RpcCalls.Memory, WindowBackend.Mock, ProcessSpawner.Mock, std.sys.MemFs } {
+        let d = test_dispatcher()
+        let events = r#"[{"kind":"type","text":"a","expect_seq":41},{"kind":"key","key":"Return","mods":["Ctrl"]},{"kind":"pointer","x":1,"y":2,"expect_seq":42},{"kind":"type","text":"b"}]"#
+        let stopped: InputBatchResult = call(mut d, "input_batch", "{\"win_id\":1,\"events\":$events}")?.decode_result()?
+        assert stopped
+            == InputBatchResult { win_id: 1, applied: 2, total: 4, stopped_stale: true, seq: 41, expected_seq: .Some(42) }
+        assert RpcCalls.take() == ["text 1 a", "key 1 Ctrl Return tap"]
+        let rest: InputBatchResult = call(mut d, "input_batch", "{\"win_id\":1,\"events\":$events,\"stop_on_stale\":false}")?.decode_result()?
+        assert rest == InputBatchResult { win_id: 1, applied: 3, total: 4, stopped_stale: false, seq: 41, expected_seq: .None }
+        assert RpcCalls.take() == ["text 1 a", "key 1 Ctrl Return tap", "text 1 b"]
+
+        for bad in [
+            "[]", r#"[{"kind":"type","text":"a"},{"kind":"wheel"}]"#, r#"[{"kind":"type","text":"a"},{"kind":"key"}]"#,
+            r#"[{"kind":"type","text":"a"},{"kind":"pointer","clicks":4}]"#,
+        ] {
+            assert call_code(mut d, "input_batch", "{\"win_id\":1,\"events\":$bad}")? == -32602
+        }
+        assert call_code(mut d, "input_batch", "{\"win_id\":9,\"events\":$events}")? == -32001
+        assert call_code(mut d, "human_control", r#"{"win_id":1,"active":true}"#)? == 0
+        assert call_code(mut d, "input_batch", "{\"win_id\":1,\"events\":$events}")? == -32002
+        assert RpcCalls.take().is_empty()
+    }
+}
+
 test "close_window and resize reach the window, unless a human controls it" {
     provide { RpcCalls.Memory, WindowBackend.Mock, ProcessSpawner.Mock, std.sys.MemFs } {
         let d = test_dispatcher()

@@ -125,7 +125,11 @@ priv fn NestedSessions.settled(mut n: NestedSessions, side: Side, win_id: u64) -
     fails { ArgosError, std.sys.IoError, std.Malformed, jsonrpc.Error }
 {
     let idle = std.json.encode(WaitIdleParams { win_id, quiet_ms: 400, timeout_ms: 15000 })
-    n.respond(side, "wait_idle", idle)?.decode_result()?
+    let waited: WaitIdleResult = n.respond(side, "wait_idle", idle)?.decode_result()?
+    assert waited.idle
+    let windows: Vec<WindowInfo> = n.respond(side, "windows", "{}")?.decode_result()?
+    let .Some(at) = windows.find_index({ w => w.win_id == win_id }) else { fail ArgosError.WindowNotFound { win_id } }
+    windows[at].clone()
 }
 
 priv fn NestedSessions.picture(mut n: NestedSessions, side: Side, win_id: u64, path: str) -> image.Image
