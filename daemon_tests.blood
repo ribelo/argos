@@ -1305,7 +1305,7 @@ priv fn printable_ascii() -> str {
     std.text.from_utf8_lossy(all)
 }
 
-test "daemon: every printable ASCII character, Return and Tab has a key, and other text has none" {
+test "daemon: every printable ASCII character, Return and Tab has a key, and control characters have none" {
     let text = "${printable_ascii()}\n"
     let .Some(keys) = keys_of_text(text) else { fail std.NotFound {} }
     assert text.len() == 97 && keys.len() == 97
@@ -1325,6 +1325,14 @@ test "daemon: every printable ASCII character, Return and Tab has a key, and oth
         assert keys_of_text(other) is .None
     }
     assert keys_of_text("A".repeat(MAX_KEYED_TEXT)) is .Some(_)
+
+    for keyable in ["${text}zażółć\r\n", "\u{a0}\u{ffff}", "ż".repeat(MAX_KEYED_TEXT / 2)] {
+        assert is_keyable(keyable)
+    }
+    for other in ["a\u{0}", "ż\r", "\rż", "\r\r\n", "\u{1b}", "\u{7f}", "\u{80}", "\u{9f}", "ż🚀", "ż".repeat(MAX_KEYED_TEXT / 2 + 1)] {
+        assert !is_keyable(other)
+    }
+    assert unicode_chunk("ab") == (2, []) && unicode_chunk("żaż€") == (8, [0x17c, 0x20ac])
 }
 
 @timeout(ms: 60000)
@@ -1351,6 +1359,44 @@ test "daemon live: text without a text input is typed key by key, and leaves the
         assert daemon_error(mut d, "type", std.json.encode(TypeParams { win_id, text: long.clone() }))? == 0
         assert await_text(mut d, typed_path, long)? == "$all\r$long"
         assert clipboard_text(mut d)? == "1905"
+
+        // Characters beyond ASCII are keys too, in order with other keys, even when they take several keymaps.
+        let utf8: Vec<u8> = []
+        for i in 0u32..200 {
+            for byte in [0xe4u32, 0xb8 + (i >> 6), 0x80 + (i & 63)] {
+                utf8.push(byte.to_u8())
+            }
+        }
+        let many = std.text.from_utf8_lossy(utf8)
+        assert unicode_chunk(many).0 == 3 * bwl.UNICODE_KEYCODE_COUNT
+        let typed = "$all\r$long"
+        for text in ["Łódź\t10\nKraków\t20\n", "é\r\nß 日本 €\r\n", "a${many}b\t$many\n", "${"Bł".repeat(1_800)}\n"] {
+            assert daemon_error(mut d, "type", std.json.encode(TypeParams { win_id, text: text.clone() }))? == 0
+            assert daemon_error(mut d, "key", std.json.encode(KeyParams { win_id, key: "z", mods: ["Shift"] }))? == 0
+            typed = "$typed${text.replace("\r\n", "\n").replace("\n", "\r")}Z"
+            assert await_text(mut d, typed_path, typed)? == typed
+            assert clipboard_text(mut d)? == "1905"
+        }
+
+        // Held modifiers do not act on such text, and are held again after it.
+        for (key, action) in [("Shift", "down"), ("", ""), ("x", "tap"), ("Shift", "up"), ("y", "tap")] {
+            let (method, params) = if key == "" {
+                ("type", std.json.encode(TypeParams { win_id, text: "żab" }))
+            } else {
+                ("key", std.json.encode(KeyParams { win_id, key: key.clone(), action: action.clone() }))
+            }
+            assert daemon_error(mut d, method, params)? == 0
+        }
+        typed = "${typed}żabXy"
+        assert await_text(mut d, typed_path, typed)? == typed
+
+        // Longer text is pasted once and whole, so that no part of it takes the clipboard from another.
+        let line = "ż".repeat(MAX_KEYED_TEXT / 2)
+        let pasted = "1\t2\n$line\t3\n$line"
+        assert daemon_error(mut d, "type", std.json.encode(TypeParams { win_id, text: pasted.clone() }))? == 0
+        typed = "$typed${pasted.replace("\n", "\r")}"
+        assert await_text(mut d, typed_path, typed)? == typed
+        assert clipboard_text(mut d)? == pasted
     }
 }
 
@@ -1377,9 +1423,11 @@ test "daemon live: typing into Chrome keeps the clipboard, and an unchanged shot
         assert daemon_error(mut d, "pointer", std.json.encode(PointerParams { win_id, kind: "click", x: 300.0, y: 400.0 }))? == 0
 
         assert daemon_error(mut d, "clipboard_set", std.json.encode(ClipboardSetParams { text: "1905" }))? == 0
+        // Emoji have no key that Chrome understands, so they are pasted.
         for (text, title, clipboard) in [
             ("argos-mcp", "typed:argos-mcp", "1905"), (" Q&A_{1}", "typed:argos-mcp Q&A_{1}", "1905"),
-            ("zażółć", "typed:argos-mcp Q&A_{1}zażółć", "zażółć"),
+            ("zażółć 日本€", "typed:argos-mcp Q&A_{1}zażółć 日本€", "1905"),
+            (" 🚀ż", "typed:argos-mcp Q&A_{1}zażółć 日本€ 🚀ż", " 🚀ż"),
         ] {
             assert daemon_error(mut d, "type", std.json.encode(TypeParams { win_id, text: text.clone() }))? == 0
             let retitled = WaitWindowParams { title: .Some(title.clone()), timeout_ms: 10000 }
@@ -1529,7 +1577,8 @@ test "daemon live: redacted text that is pasted reaches the application alone, a
     } {
         let dir = socket_dir("r")?
         defer close_socket_dir(move dir)
-        let secret = "hunter2-żółw"
+        // U+0085 is a control character, so no key types it and the text is pasted.
+        let secret = "hunter2-żółw\u{85}"
         let journal = {
             let d = test_daemon(dir.path)?
             defer ArgosDaemon.close(move d)
@@ -1581,11 +1630,11 @@ if [ "$line" = copy ]; then sleep 0.1; printf '\033]52;c;%s\a' "$(printf 'copied
 
             assert daemon_error(mut d, "type", password)? == 0
             step_for(mut d, 50)?
-            assert daemon_error(mut d, "type", std.json.encode(TypeParams { win_id, text: " in the open, żółw" }))? == 0
+            assert daemon_error(mut d, "type", std.json.encode(TypeParams { win_id, text: " in the open, żółw\u{85}" }))? == 0
             step_for(mut d, 400)?
-            assert clipboard_text(mut d)? == " in the open, żółw"
+            assert clipboard_text(mut d)? == " in the open, żółw\u{85}"
             assert daemon_error(mut d, "key", enter)? == 0
-            assert await_text(mut d, typed_path, "open, żółw\n")?.ends_with("$secret in the open, żółw\n")
+            assert await_text(mut d, typed_path, "open, żółw\u{85}\n")?.ends_with("$secret in the open, żółw\u{85}\n")
 
             for key in ["c", "o", "p", "y"] {
                 assert daemon_error(mut d, "key", std.json.encode(KeyParams { win_id, key: key.clone() }))? == 0

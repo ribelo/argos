@@ -1747,7 +1747,7 @@ priv fn ArgosDaemon.input_window(d: ArgosDaemon, win_id: u64) -> ManagedWindow f
 /// Applies the events in order and records each as the request it stands for, so that a journal replays what was
 /// applied. A stale one ends the batch, or without `stop_on_stale` is left out.
 priv fn ArgosDaemon.run_batch(mut d: ArgosDaemon, actor: ActorKind, p: InputBatchParams) -> InputBatchResult
-    needs { std.sys.Clock, std.sys.Fs, bwl.SocketIo }
+    needs { std.sys.Clock, std.sys.Fs, bwl.ScmSys, bwl.SocketIo }
     fails { ArgosError }
 {
     let window = d.input_window(p.win_id)?
@@ -1786,7 +1786,7 @@ priv const SHIFTED_KEYS: str = r#"~!@#$%^&*()_+{}|:"<>?ABCDEFGHIJKLMNOPQRSTUVWXY
 
 /// The most text to type key by key. A client that does not read is disconnected once 1 MiB waits for it
 /// (`bwl.MAX_TX_BACKLOG`), and a character takes up to 152 bytes of events.
-priv const MAX_KEYED_TEXT: u64 = 4_096
+priv const MAX_KEYED_TEXT: u64 = 6_144
 
 /// The name of the key that types the byte `c`, and whether Shift is held for it. `.None` when no key does.
 priv fn key_of_ascii(c: u8) -> Option<(str, bool)> {
@@ -1817,24 +1817,69 @@ priv fn keys_of_text(text: str) -> Option<Vec<(str, bool)>> {
     .Some(keys)
 }
 
-/// Types through the client's text input. When it has none enabled, text that the keyboard can type is sent as key
-/// presses, and any other is pasted. Only a paste touches the session clipboard: it leaves `text` there, because the
-/// client reads it only later. If it is `redacted`, it is soon cleared.
+/// Whether [[ArgosDaemon.type_keyed]] can type `text`: it is short enough, and all of it is either ASCII that has a key,
+/// a `\r\n`, or a character beyond it up to U+FFFF. Chrome and LibreOffice do not
+/// take emoji and others above that from a key.
+priv fn is_keyable(text: str) -> bool {
+    if text.len() > MAX_KEYED_TEXT {
+        return false
+    }
+    let after_cr = false
+    for ch in text.chars() {
+        let c: u32 = ch
+        if after_cr && c != '\n' {
+            return false
+        }
+        after_cr = c == '\r'
+        if c > 0xffff || !after_cr && c < 0xa0 && (c >= 0x80 || key_of_ascii(c.to_u8()) is .None) {
+            return false
+        }
+    }
+    !after_cr
+}
+
+/// The longest start of `text` that one Unicode keymap can type: its length, and its characters beyond ASCII, each once.
+priv fn unicode_chunk(text: str) -> (u64, Vec<u32>) {
+    let codepoints: Vec<u32> = []
+    for (at, ch) in text.char_indices() {
+        let c: u32 = ch
+        if c < 0x80 || codepoints.contains(c) {
+            continue
+        }
+        if codepoints.len() == bwl.UNICODE_KEYCODE_COUNT {
+            return (at, codepoints)
+        }
+        codepoints.push(c)
+    }
+    (text.len(), codepoints)
+}
+
+/// Types `text`. All that [[is_keyable]] is sent as key presses, which the client handles in order with its other keys
+/// and clicks: its line ends are Return, its tabs Tab, and characters beyond ASCII get keys of their own.
+///
+/// Text that is too long for that, or holds emoji or other control characters, goes through the client's text input if it is a
+/// single line without tabs, since a text input that is handed those inserts them or crashes the application. When the
+/// client has none enabled, or for any other text, it is pasted whole. Neither is ordered with keys the client has yet
+/// to handle. Only a paste touches the session clipboard: it leaves `text` there, because the client reads it only
+/// later. If it is `redacted`, it is soon cleared.
 priv fn ArgosDaemon.type_text(mut d: ArgosDaemon, w: ManagedWindow, text: str, redacted: bool)
-    needs { std.sys.Clock, bwl.SocketIo }
+    needs { std.sys.Clock, bwl.ScmSys, bwl.SocketIo }
     fails { ArgosError }
 {
-    let win_id = w.win_id.raw
-    let typed = d.compositor.inject_text(w.surface, text) catch { e => fail compositor_error(win_id, e) }
-    if typed || text.is_empty() {
+    if text.is_empty() {
         return
     }
     if keys_of_text(text) is .Some(keys) {
-        for (key, shift) in keys {
-            let mods: Vec<str> = if shift { ["Shift"] } else { [] }
-            d.press_key(w, KeyParams { win_id, key: key.clone(), mods })?
+        return d.press_keys(w, keys)?
+    }
+    if is_keyable(text) {
+        return d.type_keyed(w, text)?
+    }
+    let win_id = w.win_id.raw
+    if !text.contains("\n") && !text.contains("\t") {
+        if d.compositor.inject_text(w.surface, text) catch { e => fail compositor_error(win_id, e) } {
+            return
         }
-        return
     }
     d.fill_clipboard(ClipboardGetParams {}.mime, text, redacted)
     let app_id = d.window_info(w)?.app_id
@@ -1845,6 +1890,82 @@ priv fn ArgosDaemon.type_text(mut d: ArgosDaemon, w: ManagedWindow, text: str, r
         }
     }
     d.press_key(w, KeyParams { win_id, key: "v", mods })?
+}
+
+/// Taps the keys in order, each with Shift held or not.
+priv fn ArgosDaemon.press_keys(mut d: ArgosDaemon, w: ManagedWindow, keys: [(str, bool)])
+    needs { std.sys.Clock, bwl.SocketIo }
+    fails { ArgosError }
+{
+    for (key, shift) in keys {
+        let mods: Vec<str> = if shift { ["Shift"] } else { [] }
+        d.press_key(w, KeyParams { win_id: w.win_id.raw, key: key.clone(), mods })?
+    }
+}
+
+/// Types text that [[is_keyable]] through as many Unicode keymaps as it needs. The client forgets its modifiers with
+/// each, so those an earlier `down` holds are set aside meanwhile and set again at the end.
+priv fn ArgosDaemon.type_keyed(mut d: ArgosDaemon, w: ManagedWindow, text: str)
+    needs { std.sys.Clock, bwl.ScmSys, bwl.SocketIo }
+    fails { ArgosError }
+{
+    let win_id = w.win_id.raw
+    let .Some(snapshot) = d.compositor.window_snapshot(w.surface) else { fail .WindowNotFound { win_id } }
+    let client = snapshot.client_id.raw
+    let held = d.held_mods.lookup(client) ?? 0
+    d.hold_mods(w, client, 0)?
+    let typed = try {
+        let from: u64 = 0
+        while from < text.len() {
+            let (len, codepoints) = unicode_chunk(text[from..])
+            d.type_chunk(w, text[from..from + len], codepoints)?
+            from += len
+        }
+    }
+    // Set again even when typing failed, so that a later `up` finds them.
+    d.hold_mods(w, client, held)?
+    typed?
+}
+
+/// Tells the client that exactly the modifiers `mods` are held, without key events, which could open a menu.
+priv fn ArgosDaemon.hold_mods(mut d: ArgosDaemon, w: ManagedWindow, client: u64, mods: u32)
+    needs { bwl.SocketIo }
+    fails { ArgosError }
+{
+    if (d.held_mods.lookup(client) ?? 0) == mods {
+        return
+    }
+    d.held_mods.insert(client, mods)
+    d.compositor.inject_modifiers(w.surface, bwl.ModifierState { depressed: mods, latched: 0, locked: 0, group: 0 }) catch {
+        e => fail compositor_error(w.win_id.raw, e)
+    }
+}
+
+/// Types a chunk that [[unicode_chunk]] cut, with a keymap that adds its `codepoints`.
+priv fn ArgosDaemon.type_chunk(mut d: ArgosDaemon, w: ManagedWindow, chunk: str, codepoints: [u32])
+    needs { std.sys.Clock, bwl.ScmSys, bwl.SocketIo }
+    fails { ArgosError }
+{
+    let win_id = w.win_id.raw
+    if !codepoints.is_empty() {
+        d.compositor.set_unicode_keymap(w.surface, codepoints) catch { e => fail compositor_error(win_id, e) }
+    }
+    for ch in chunk.chars() {
+        let c: u32 = ch
+        if codepoints.find_index({ known => known == c }) is .Some(i) {
+            let time_ms = monotonic_ms().to_u32()
+            let code = bwl.UNICODE_KEYCODE_FIRST + i.to_u32()
+            try {
+                d.compositor.inject_key(w.surface, time_ms, code, true)?
+                d.compositor.inject_key(w.surface, time_ms, code, false)?
+            } catch {
+                e => fail compositor_error(win_id, e)
+            }
+        } else if key_of_ascii(c.to_u8()) is .Some(key) {
+            // Only the `\r` of a `\r\n` has none.
+            d.press_keys(w, [key])?
+        }
+    }
 }
 
 /// The bits of the modifiers `names`.

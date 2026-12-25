@@ -32,7 +32,7 @@ BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 nix develop --accept-flake-config -c blood t
 - Every mapped window receives paced synthetic `wl_surface.frame` callbacks so Chromium/Blink/Electron never throttle rendering or freeze timers while running headless.
 
 ### 4. Direct per-window input
-- Agents can send keyboard events, key chords, UTF-8 text (`zwp_text_input_v3` `commit_string`, falling back to direct `wl_keyboard` key taps for US-ASCII without touching the clipboard, and clipboard+paste for non-ASCII UTF-8), pointer motion, clicks, drags, and scroll directly to any `win_id` without shifting focus away from or disturbing other windows.
+- Agents can send keyboard events, key chords, UTF-8 text (direct `wl_keyboard` key taps for US-ASCII and BMP Unicode via dynamic `bwl` XKB keymaps without touching the clipboard, falling back to `zwp_text_input_v3` `commit_string` for single-line non-keyable/emoji text and whole-text clipboard+paste otherwise), pointer motion, clicks, drags, and scroll directly to any `win_id` without shifting focus away from or disturbing other windows.
 - Popup and subsurface hit-testing resolves cleanly in the parent window's coordinate space so dropdowns (`<select>`), context menus, and tooltips are clickable.
 
 ### 5. Unoccluded per-window capture
