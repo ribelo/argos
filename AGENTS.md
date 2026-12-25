@@ -7,7 +7,7 @@ Headless, window-centric virtual Wayland window manager for AI agents ("tmux for
 ```sh
 nix develop --accept-flake-config -c blood check
 nix develop --accept-flake-config -c blood test
-nix develop --accept-flake-config -c bash -lc 'blood lint *.blood'
+nix develop --accept-flake-config -c blood lint
 ```
 
 Run memory-scrubbed native tests before finishing a milestone:
