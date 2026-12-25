@@ -1196,6 +1196,10 @@ test "daemon live: a shot of an unchanged window costs no image, by damage and b
         assert full.changed && full.base64 is .Some(_) && full.damage_seq == seq
         let seen: ShotResult = daemon_call(mut d, "shot", std.json.encode(since))?.decode_result()?
         assert !seen.changed && seen.base64 is .None && seen.out_path is .None && seen.pixel_hash == full.pixel_hash
+        assert seen.width == full.width && seen.height == full.height
+        let crop = ShotParams { crop: .Some(CropRect { x: 2, y: 3, width: 40, height: 20 }), ..since.clone() }
+        let part: ShotResult = daemon_call(mut d, "shot", std.json.encode(crop))?.decode_result()?
+        assert !part.changed && part.width == 40 && part.height == 20 && part.pixel_hash == "" && part.base64 is .None
         let hash = ShotParams { win_id, if_changed_from_hash: .Some(full.pixel_hash.clone()), out_path: .Some(path.clone()) }
         let same: ShotResult = daemon_call(mut d, "shot", std.json.encode(hash))?.decode_result()?
         assert !same.changed && same.base64 is .None && same.out_path is .None && same.pixel_hash == full.pixel_hash
@@ -1260,6 +1264,113 @@ test "daemon live: Chrome counts the clicks of one request and sees its modifier
         ] {
             assert daemon_error(mut d, "pointer", std.json.encode(bad))? == -32602
         }
+    }
+}
+
+/// Every character that [[key_of_ascii]] has a key for, but Return.
+priv fn printable_ascii() -> str {
+    let all: Vec<u8> = []
+    for c in 0x20..0x7F {
+        all.push(c.to_u8())
+    }
+    all.push('\t')
+    std.text.from_utf8_lossy(all)
+}
+
+test "daemon: every printable ASCII character, Return and Tab has a key, and other text has none" {
+    let text = "${printable_ascii()}\n"
+    let .Some(keys) = keys_of_text(text) else { fail std.NotFound {} }
+    assert text.len() == 97 && keys.len() == 97
+    let seen: Set<str> = Set.new()
+    for (key, shift) in keys {
+        assert bwl.evdev_key_from_name(key) is .Some(_)
+        // No two characters share a key and its Shift.
+        assert seen.insert("$key $shift")
+    }
+    let named: [(u8, str, bool); 6] = [
+        ('a', "a", false), ('Z', "z", true), ('-', "-", false), ('_', "-", true), ('"', "'", true), (' ', "Space", false),
+    ]
+    for (c, key, shift) in named {
+        assert key_of_ascii(c) == .Some((key.clone(), shift))
+    }
+    for other in ["zażółć", "a\u{0}", "\r", "\u{1b}", "\u{7f}", "a".repeat(MAX_KEYED_TEXT + 1)] {
+        assert keys_of_text(other) is .None
+    }
+    assert keys_of_text("A".repeat(MAX_KEYED_TEXT)) is .Some(_)
+}
+
+@timeout(ms: 60000)
+test "daemon live: text without a text input is typed key by key, and leaves the clipboard alone" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live,
+        bwl.DmabufBackend.Disabled
+    } {
+        let dir = socket_dir("k")?
+        defer close_socket_dir(move dir)
+        let d = test_daemon(dir.path)?
+        defer ArgosDaemon.close(move d)
+        let typed_path = std.path.join(dir.path, "typed")
+        // Turns off foot's text input, and the line editing that would act on some characters. foot reports what it got.
+        let win_id = foot_running(mut d, r#"printf '\033[?737769l'; stty raw -echo; exec cat >"$0""#, typed_path)?
+        assert daemon_error(mut d, "clipboard_set", std.json.encode(ClipboardSetParams { text: "1905" }))? == 0
+
+        let all = printable_ascii()
+        assert daemon_error(mut d, "type", std.json.encode(TypeParams { win_id, text: "$all\n" }))? == 0
+        assert await_text(mut d, typed_path, "\r")? == "$all\r"
+        // The longest text that is not pasted, with the most events for each character.
+        let long = "A".repeat(MAX_KEYED_TEXT)
+        assert daemon_error(mut d, "type", std.json.encode(TypeParams { win_id, text: long.clone() }))? == 0
+        assert await_text(mut d, typed_path, long)? == "$all\r$long"
+        assert clipboard_text(mut d)? == "1905"
+    }
+}
+
+@timeout(ms: 90000)
+test "daemon live: typing into Chrome keeps the clipboard, and an unchanged shot has the size of the last" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live,
+        bwl.DmabufBackend.Disabled
+    } {
+        let dir = socket_dir("y")?
+        defer close_socket_dir(move dir)
+        let d = test_daemon(dir.path)?
+        defer ArgosDaemon.close(move d)
+        let page = "data:text/html;charset=utf-8,<title>TYPING</title><body style='height:100vh'><input style='position:absolute;left:0;top:50px;width:600px;height:500px' oninput='document.title=%22typed:%22%2Bthis.value'>"
+        // The session has no zwp_text_input_v1, so this Chrome never has a text input. Others lack one until their first focus.
+        let argv: Vec<str> = ["google-chrome-stable", "--wayland-text-input-version=1", page]
+        assert daemon_error(mut d, "spawn", std.json.encode(SpawnParams { argv }))? == 0
+        let wait = WaitWindowParams { title: .Some("TYPING"), timeout_ms: 25000 }
+        let mapped: WindowInfo = daemon_call(mut d, "wait_window", std.json.encode(wait))?.decode_result()?
+        let win_id = mapped.win_id
+        let idle = std.json.encode(WaitIdleParams { win_id, quiet_ms: 700, timeout_ms: 15000 })
+        assert daemon_error(mut d, "wait_idle", idle)? == 0
+        assert daemon_error(mut d, "pointer", std.json.encode(PointerParams { win_id, kind: "click", x: 300.0, y: 400.0 }))? == 0
+
+        assert daemon_error(mut d, "clipboard_set", std.json.encode(ClipboardSetParams { text: "1905" }))? == 0
+        for (text, title, clipboard) in [
+            ("argos-mcp", "typed:argos-mcp", "1905"), (" Q&A_{1}", "typed:argos-mcp Q&A_{1}", "1905"),
+            ("zażółć", "typed:argos-mcp Q&A_{1}zażółć", "zażółć"),
+        ] {
+            assert daemon_error(mut d, "type", std.json.encode(TypeParams { win_id, text: text.clone() }))? == 0
+            let retitled = WaitWindowParams { title: .Some(title.clone()), timeout_ms: 10000 }
+            let after: WindowInfo = daemon_call(mut d, "wait_window", std.json.encode(retitled))?.decode_result()?
+            let held = clipboard_text(mut d)?
+            std.sys.Stdio.eprintln("chrome title: ${after.title}, clipboard: $held")
+            assert held == clipboard
+        }
+
+        // Outside the field, whose blinking caret would be a change.
+        assert daemon_error(mut d, "pointer", std.json.encode(PointerParams { win_id, kind: "click", x: 900.0, y: 400.0 }))? == 0
+        let last: WindowInfo = daemon_call(mut d, "wait_idle", idle)?.decode_result()?
+        let full: ShotResult = daemon_call(mut d, "shot", std.json.encode(ShotParams { win_id }))?.decode_result()?
+        let since = ShotParams { win_id, if_changed_since_seq: .Some(full.damage_seq) }
+        let same: ShotResult = daemon_call(mut d, "shot", std.json.encode(since))?.decode_result()?
+        std.sys.Stdio.eprintln("chrome window ${last.width}x${last.height}, shot ${full.width}x${full.height}, unchanged ${same.width}x${same.height}")
+        assert !same.changed && same.width == full.width && same.height == full.height && same.pixel_hash == full.pixel_hash
+        // The shadow around the window is in the shot. Without it this would prove nothing.
+        assert full.width > last.width && full.height > last.height
     }
 }
 
@@ -1442,11 +1553,11 @@ if [ "$line" = copy ]; then sleep 0.1; printf '\033]52;c;%s\a' "$(printf 'copied
 
             assert daemon_error(mut d, "type", password)? == 0
             step_for(mut d, 50)?
-            assert daemon_error(mut d, "type", std.json.encode(TypeParams { win_id, text: " in the open" }))? == 0
+            assert daemon_error(mut d, "type", std.json.encode(TypeParams { win_id, text: " in the open, żółw" }))? == 0
             step_for(mut d, 400)?
-            assert clipboard_text(mut d)? == " in the open"
+            assert clipboard_text(mut d)? == " in the open, żółw"
             assert daemon_error(mut d, "key", enter)? == 0
-            assert await_text(mut d, typed_path, "open\n")?.ends_with("$secret in the open\n")
+            assert await_text(mut d, typed_path, "open, żółw\n")?.ends_with("$secret in the open, żółw\n")
 
             for key in ["c", "o", "p", "y"] {
                 assert daemon_error(mut d, "key", std.json.encode(KeyParams { win_id, key: key.clone() }))? == 0

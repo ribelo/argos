@@ -8,6 +8,9 @@ priv const SESSION_START_NS: u64 = 10_000_000_000
 /// How long a session gets to end its applications and remove its files before it is killed.
 priv const SESSION_STOP_NS: u64 = 5_000_000_000
 
+/// The longest path of a Unix socket on Linux: `sun_path` has 108 bytes, the last of them a NUL.
+priv const MAX_SOCKET_PATH: u64 = 107
+
 /// Request bodies hold one request each, so they all share an ID.
 priv const AGENT_REQUEST_ID: i64 = 1
 
@@ -814,6 +817,17 @@ priv struct OwnedSession {
     child: std.sys.IoChild
 }
 
+/// Fails when a socket of the session would have a longer path than the system takes.
+priv fn check_socket_paths(paths: SessionPaths) fails { ArgosError } {
+    for path in [paths.wayland_socket.clone(), paths.rpc_socket.clone(), paths.admin_socket.clone()] {
+        if path.len() > MAX_SOCKET_PATH {
+            fail .InvalidParams {
+                detail: "the socket path '$path' has ${path.len()} bytes, over the $MAX_SOCKET_PATH-byte limit of Unix sockets; start this server with a shorter --runtime-dir",
+            }
+        }
+    }
+}
+
 /// Starts `argos start` for a session with a name of its own below `base_dir`, and waits until it serves.
 priv fn open_owned_session(base_dir: str) -> (OwnedSession, SessionInfoResult)
     needs { std.sys.Process, std.sys.Random, std.sys.Clock }
@@ -821,14 +835,17 @@ priv fn open_owned_session(base_dir: str) -> (OwnedSession, SessionInfoResult)
 {
     let random = std.sys.Random.bytes(6) catch { e => fail .BackendError { detail: "cannot draw a session name: $e" } }
     let name = "mcp-${std.enc.hex_str(random)}"
+    check_socket_paths(SessionPaths.resolve(name, base_dir)?)?
     let program = std.sys.Process.self_path() catch { e => fail io_error("find the argos program", e) }
     let argv: Vec<str> = [program, "start", "--session", name.clone(), "--runtime-dir", base_dir.clone(), "--exit-on-stdin-eof"]
-    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
+    // A daemon that serves writes next to nothing to its standard error, and `owned_sessions` empties the pipe.
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }
     let child = std.sys.spawn_io(std.sys.argv_command(argv), options) catch { e => fail io_error("start a session", e) }
     let banner = read_banner(mut child) catch {
         e => {
+            let failure = explain_failed_start(mut child, e)
             std.sys.IoChild.abort(move child)
-            fail e
+            fail failure
         }
     }
     let info = SessionInfoResult {
@@ -856,6 +873,24 @@ priv fn read_banner(mut child: std.sys.IoChild) -> ReadyBanner needs { std.sys.C
     std.json.decode<ReadyBanner>(line.into_str_lossy()) catch {
         std.json.Bad { .. } => fail .BackendError { detail: "the session announced itself in an unknown way" }
     }
+}
+
+/// Ends a daemon that did not get ready, and adds to `e` what it wrote to its standard error.
+priv fn explain_failed_start(mut child: std.sys.IoChild, e: ArgosError) -> ArgosError needs { std.sys.Process } {
+    child.close_stdin()
+    let _ = child.wait_within(SESSION_STOP_NS) ?? .None
+    let written = std.bytes.Bytes.new()
+    while (child.read_stderr_within(mut written, 0) ?? 0) > 0 {}
+    let text = written.into_str_lossy()
+    let said = text.trim()
+    if said.is_empty() {
+        return e.clone()
+    }
+    let what = match e {
+        .BackendError { detail } => detail.clone()
+        _ => error_message(e)
+    }
+    ArgosError.BackendError { detail: "$what: $said" }
 }
 
 /// Ends sessions with every process in them: first all are asked to by the end of their standard input, then
@@ -904,8 +939,8 @@ priv layer McpBackend.Live(attached: Option<str>, base_dir: str): McpBackend
 
     fn owned_sessions() -> Vec<str> {
         owned.with_mutex(|mut all: Vec<OwnedSession>| -> Vec<str> {
-            // One whose daemon died is not running any more.
-            close_sessions_where(mut all) { mut s => !((try s.child.try_wait()) is .Ok(.None)) }
+            // One whose daemon died is not running any more. The wait also empties the pipes of the others.
+            close_sessions_where(mut all) { mut s => !((try s.child.wait_within(0)) is .Ok(.None)) }
             [s.name.clone() for s in all]
         })
     }

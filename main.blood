@@ -69,8 +69,11 @@ pub fn main() -> u8
             bwl.ScmSys, std.tasks.PoolTasks
         } {
             finish(try {
+                let root = runtime_root(runtime_dir)?
                 run_attach_multi(MultiSessionAttachConfig {
-                    sessions: discover_session_targets(runtime_root(runtime_dir)?, sessions)?,
+                    sessions: discover_session_targets(root, sessions)?,
+                    // Whoever names sessions wants those and no others.
+                    watch_runtime_dir: if sessions.is_empty() { .Some(root.clone()) } else { .None },
                     host_display: display.clone(),
                     fps,
                     width,

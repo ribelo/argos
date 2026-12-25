@@ -94,12 +94,7 @@ test "the camera on a window in handoff shows it whole, with a margin and never 
 
 /// A scene without sessions, for the camera alone.
 priv fn empty_scene() -> MultiSessionScene {
-    let layout = CanvasLayout.new(CanvasConfig {})
-    let ctrl = AttachController.new(1280, 800, .None, layout)
-    MultiSessionScene {
-        rows: Vec.new_linear(), row_gap: 64.0, ctrl, anim: CameraAnimator.new(ctrl.camera), layout, tiles: [], dirty: false, drawn: .None,
-        next_row: 0, paused: false,
-    }
+    MultiSessionScene.new(64.0, 1280, 800)
 }
 
 test "the camera track plays when its file appears or changes, and its last camera stays" {
@@ -404,6 +399,215 @@ test "live: a session that ends turns grey while the other one stays live and ca
         let after = m.draw(m.ctrl.camera, theme)
         std.sys.Fs.write(proof_path("argos-m6-dead.png", dir.path), encode_shot_bytes(after, "png")?)?
         end_session(s2, mut two)?
+    }
+}
+
+/// Requests a handoff of the first window of the session `paths` as an MCP agent does, without waiting for its end.
+priv fn request_handoff(paths: SessionPaths) needs { std.sys.Unix, std.sys.Net } fails { ArgosError, jsonrpc.Error } {
+    let params = std.json.encode(HandoffRequestParams { win_id: 1, reason: "look here" })
+    let _: HandoffStatusResult = session_call(paths.rpc_socket, "handoff_request", params)?.decode_result()?
+}
+
+/// Pumps `m` for up to 10 s until the first window of row 0 is in handoff or not, as `waits` says.
+priv fn pump_until_handoff(mut m: MultiSessionScene, waits: bool) needs { std.sys.Clock, std.sys.Poll, std.sys.Net, bwl.ScmSys } {
+    assert await_true(10_000) {
+        m.pump_nonblocking(.None, monotonic_ms())
+        m.rows[0].windows.any({ w => w.win_id == 1 && w.handoff_reason.is_some() == waits })
+    }
+}
+
+/// Clicks on the middle of the window `id`, which takes it over.
+priv fn click_on(mut m: MultiSessionScene, id: WinId) needs { std.sys.Clock, std.sys.Poll, std.sys.Net, bwl.ScmSys } {
+    let r = m.layout.window_rect(id) ?? CanvasRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let (x, y) = m.ctrl.camera.world_to_screen(r.x + r.w * 0.5, r.y + r.h * 0.5, 1280.0, 800.0)
+    let commands: Vec<AttachCommand> = []
+    m.ctrl.on_pointer_move(x, y, m.layout, mut commands)
+    m.ctrl.on_pointer_button(BTN_LEFT, true, m.layout, mut commands)
+    assert !m.run_commands(mut commands) && m.ctrl.mode == .Takeover { win_id: id }
+}
+
+test "without a directory to watch, a viewer needs a live session; with one, it starts on the bare backdrop" {
+    provide {
+        std.sys.Poll.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live,
+        std.tasks.PoolTasks, bwl.ScmSys
+    } {
+        let dir = std.r#test.TempDir.with_prefix("argos-w")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.path.join(dir.path(), "argos")
+        let gone = AttachSessionTarget { session: "gone", admin_socket: "/nonexistent/gone/admin.sock" }
+        let none: Vec<AttachSessionTarget> = []
+        for sessions in [none, [gone.clone()]] {
+            let refused = match move (try MultiSessionScene.start(MultiSessionAttachConfig { sessions: sessions.clone() })) {
+                .Ok(m) => {
+                    MultiSessionScene.close(move m)
+                    false
+                }
+                .Err(e) => e is .InvalidParams { .. } | .BackendError { .. }
+            }
+            assert refused
+        }
+
+        let m = MultiSessionScene.start(MultiSessionAttachConfig { sessions: [gone], watch_runtime_dir: .Some(root.clone()) })?
+        defer MultiSessionScene.close(move m)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        m.refresh(.None)
+        // The directory does not even exist; then it holds a socket file that nobody serves.
+        assert !m.discover_new(root, mut poller)
+        std.sys.Fs.make_dir_all(std.path.join(root, "stale"))?
+        std.sys.write_text(std.path.join(root, "stale/admin.sock"), "")?
+        assert !m.discover_new(root, mut poller) && m.joining.is_empty()
+        m.pump_nonblocking(.None, monotonic_ms())
+        assert m.needs_drawing(m.ctrl.camera) && m.tiles.is_empty()
+        assert backdrop_pixels(m.draw(m.ctrl.camera, CanvasTheme {})) == 1280 * 800
+        assert !m.needs_drawing(m.ctrl.camera)
+    }
+}
+
+@timeout(ms: 120000)
+test "live: a session started under an empty viewer joins it, and the camera follows its handoffs there and back" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live,
+        bwl.DmabufBackend.Disabled
+    } {
+        let dir = socket_dir("w")?
+        defer close_socket_dir(move dir)
+        let root = std.path.join(dir.path, "argos")
+        let program = std.path.join(dir.path, "argos-bin")
+        build_argos(program, proof_path("argos-multi-discovery-db", dir.path))?
+        let config = MultiSessionAttachConfig { sessions: [], watch_runtime_dir: .Some(root.clone()), follow_handoff: true }
+        let m = MultiSessionScene.start(config)?
+        defer MultiSessionScene.close(move m)
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let pilot = CameraPilot.new(config)
+        pilot.steer(mut m, 0)
+        assert !m.discover_new(root, mut poller) && m.rows.is_empty()
+        assert backdrop_pixels(m.draw(m.ctrl.camera, config.theme)) == 1280 * 800
+
+        // The first session comes, late in the alphabet, and its window fits the view.
+        let (late, early) = (SessionPaths.resolve("mcp-b", root)?, SessionPaths.resolve("mcp-a", root)?)
+        let one = session_process(program, root, "mcp-b", ["start"])?
+        defer std.sys.IoChild.abort(move one)
+        start_counting_foot(late)?
+        assert await_true(5_000) { m.discover_new(root, mut poller) }
+        assert m.rows.len() == 1 && m.rows[0].session == "mcp-b" && m.rows[0].links.len() == 1 && m.dirty
+        assert await_true(10_000) {
+            m.pump_nonblocking(.None, monotonic_ms())
+            m.tiles.len() == 1
+        }
+        let first = scene_id(0, 1)
+        assert m.tiles[0].win_id == first && m.layout.window_rect(first) == .Some(m.tiles[0].rect)
+        assert m.ctrl.camera == overview_camera(m.layout, 1280, 800) && !is_grey(m.tiles[0].frame.rgba)
+        assert !m.discover_new(root, mut poller) && m.rows.len() == 1 && m.joining.is_empty()
+        // Its socket wakes the viewer.
+        m.refresh(.None)
+        m.pump_nonblocking(.None, monotonic_ms() + SESSION_POLL_MS)
+        let ready: Vec<std.sys.PollEvent> = []
+        assert std.sys.Poll.wait(mut poller, mut ready, .Some(5_000_000_000))? == 1
+        assert ready[0].token.raw == HOST_WINDOW_TOKEN + 1
+
+        // The only window is in handoff, which its camera shows as the overview did.
+        request_handoff(late)?
+        pump_until_handoff(mut m, true)
+        pilot.steer(mut m, 0)
+        let on_first = m.ctrl.camera
+        assert on_first == window_camera(m.tiles[0].rect, 1280, 800)
+
+        // A second session hangs when it is found, which holds up nothing, and joins below once it goes on.
+        let two = session_process(program, root, "mcp-a", ["start"])?
+        defer std.sys.IoChild.abort(move two)
+        start_counting_foot(early)?
+        let pid = two.pid().to_u64()
+        hang(pid)?
+        let before = std.sys.Clock.now()
+        for _ in 0..5 { assert !m.discover_new(root, mut poller) }
+        assert std.sys.Clock.now() - before < 100_000_000 && m.joining.len() == 1
+        std.sys.Process.kill(pid, std.os.SIGCONT)?
+        assert await_true(5_000) { m.discover_new(root, mut poller) }
+        assert m.rows.len() == 2 && m.rows[1].session == "mcp-a" && m.joining.is_empty()
+        assert await_true(10_000) {
+            m.pump_nonblocking(.None, monotonic_ms())
+            m.tiles.len() == 2
+        }
+        let second = scene_id(1, 1)
+        let r = m.tiles[0].rect
+        assert m.rows[1].y >= r.h + 64.0 && m.layout.window_rect(second) is .Some(below) && !below.overlaps(r)
+        // The camera stays on the handoff, though the canvas grew, and returns to all windows on `resume`.
+        pilot.steer(mut m, 0)
+        assert m.ctrl.camera == on_first
+        glide(mut m)
+        std.sys.Fs.write(proof_path("argos-discovery-handoff.png", dir.path), encode_shot_bytes(m.draw(m.ctrl.camera, config.theme), "png")?)?
+        let resume = std.json.encode(ResumeParams { win_id: 1 })
+        session_call(late.admin_socket, "resume", resume)?
+        pump_until_handoff(mut m, false)
+        pilot.steer(mut m, 0)
+        let overview = overview_camera(m.layout, 1280, 800)
+        assert m.ctrl.camera == overview && overview.zoom < on_first.zoom && glide(mut m) > 5
+        std.sys.Fs.write(proof_path("argos-discovery-overview.png", dir.path), encode_shot_bytes(m.draw(m.ctrl.camera, config.theme), "png")?)?
+
+        // The human takes the window in handoff over and gives it back with the escape chord.
+        request_handoff(late)?
+        pump_until_handoff(mut m, true)
+        pilot.steer(mut m, 0)
+        glide(mut m)
+        click_on(mut m, first)
+        pilot.steer(mut m, 0)
+        let commands: Vec<AttachCommand> = []
+        m.ctrl.on_modifiers(MOD_CTRL | MOD_SHIFT)
+        m.ctrl.on_key(KEY_ESC, true, m.layout, mut commands)
+        m.ctrl.on_modifiers(0)
+        assert !m.run_commands(mut commands)
+        // Not even for one frame does the camera go back to the window.
+        for _ in 0..3 {
+            pilot.steer(mut m, 0)
+            assert m.ctrl.mode is .Overview && m.ctrl.camera == overview
+            pump_until_news(mut m, 0)
+        }
+        let given_back = session_window(late)?
+        assert !given_back.human_control && given_back.handoff_reason.is_none()
+
+        // Or `resume` takes it from him, while he holds a key.
+        request_handoff(late)?
+        pump_until_handoff(mut m, true)
+        pilot.steer(mut m, 0)
+        click_on(mut m, first)
+        commands = [.ForwardKey { win_id: first, key: 42, pressed: true }]
+        assert !m.run_commands(mut commands)
+        for _ in 0..3 {
+            pump_until_news(mut m, 0)
+            pilot.steer(mut m, 0)
+            m.release_leftover_keys()
+        }
+        assert m.ctrl.mode == .Takeover { win_id: first } && m.rows[0].links[0].held_keys.len() == 1
+        session_call(late.admin_socket, "resume", resume)?
+        pump_until_handoff(mut m, false)
+        pilot.steer(mut m, 0)
+        m.release_leftover_keys()
+        assert m.ctrl.mode is .Overview && m.ctrl.camera == overview && m.rows[0].links[0].held_keys.is_empty()
+        assert !m.tiles.any({ t => t.focused || t.human_control })
+
+        // A session that ends and starts again under its name gets a new row; the view the human chose stays.
+        let own = Camera { x: 5.0, y: 6.0, zoom: 0.7 }
+        m.ctrl.camera = own
+        end_session(early, mut two)?
+        assert await_true(5_000) {
+            m.pump_nonblocking(.None, monotonic_ms())
+            m.rows[1].links.is_empty()
+        }
+        let again = session_process(program, root, "mcp-a", ["start"])?
+        defer std.sys.IoChild.abort(move again)
+        start_counting_foot(early)?
+        assert await_true(5_000) { m.discover_new(root, mut poller) }
+        assert await_true(10_000) {
+            m.pump_nonblocking(.None, monotonic_ms())
+            m.tiles.len() == 3
+        }
+        pilot.steer(mut m, 0)
+        assert m.rows.len() == 3 && m.rows[2].session == "mcp-a" && m.ctrl.camera == own
+        end_session(late, mut one)?
+        end_session(early, mut again)?
     }
 }
 
@@ -798,5 +1002,61 @@ test "live: attach --all shows both sessions in one host window, routes input to
         assert !session_window(s2)?.human_control
         end_session(s1, mut one)?
         end_session(s2, mut two)?
+    }
+}
+
+@timeout(ms: 120000)
+test "live: attach --all opened before any session shows the one that starts later, and its handoff" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live,
+        bwl.DmabufBackend.Disabled
+    } {
+        let dir = socket_dir("e")?
+        defer close_socket_dir(move dir)
+        let root = std.path.join(dir.path, "argos")
+        let program = std.path.join(dir.path, "argos-bin")
+        build_argos(program, proof_path("argos-multi-late-db", dir.path))?
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let display = std.path.join(dir.path, "host-0")
+        let host = bwl.Compositor.bind(display, bwl.CompositorConfig { focus_policy: .SingleActive }, mut poller)?
+        defer bwl.Compositor.close(move host, mut poller)
+        let argv: Vec<str> = [
+            program.clone(), "attach", "--all", "--runtime-dir", root.clone(), "--display", display.clone(), "--follow-handoff",
+        ]
+        let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }
+        // Sessions that are named must be there.
+        let strict_argv = argv.clone()
+        strict_argv.push("--sessions")
+        strict_argv.push("mcp-1")
+        let strict = std.sys.spawn_io(std.sys.argv_command(strict_argv), options)?
+        defer std.sys.IoChild.abort(move strict)
+        assert strict.wait_within(10_000_000_000)? is .Some(.Code { code: 1 })
+
+        let viewer = std.sys.spawn_io(std.sys.argv_command(argv), options)?
+        defer std.sys.IoChild.abort(move viewer)
+        let window = host_window(mut host, mut poller, "argos-attach")?
+        run_host(mut host, mut poller, 700)?
+        assert backdrop_pixels(capture_host(host, window)?) == 1280 * 800
+
+        let paths = SessionPaths.resolve("mcp-1", root)?
+        let one = session_process(program, root, "mcp-1", ["start"])?
+        defer std.sys.IoChild.abort(move one)
+        start_counting_foot(paths)?
+        run_host(mut host, mut poller, 1500)?
+        let calm = capture_host(host, window)?
+        std.sys.Fs.write(proof_path("argos-discovery-attach.png", dir.path), encode_shot_bytes(calm, "png")?)?
+        assert backdrop_pixels(calm) < 1280 * 800 / 2 && coral_pixels(calm) == 0
+        request_handoff(paths)?
+        run_host(mut host, mut poller, 1000)?
+        assert coral_pixels(capture_host(host, window)?) > 2_000
+        session_call(paths.admin_socket, "resume", std.json.encode(ResumeParams { win_id: 1 }))?
+        run_host(mut host, mut poller, 1000)?
+        assert coral_pixels(capture_host(host, window)?) == 0
+
+        std.sys.Process.kill(viewer.pid().to_u64(), std.os.SIGTERM)?
+        assert viewer.wait_within(10_000_000_000)? is .Some(.Code { code: 0 })
+        end_session(paths, mut one)?
     }
 }

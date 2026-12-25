@@ -419,6 +419,48 @@ test "mcp attached: the human's socket is refused" {
     }
 }
 
+test "mcp session_start: a runtime directory too long for a socket is refused before anything starts" {
+    let longest = SessionPaths.resolve("s", "/${"d".repeat(107 - "//s/wayland/wayland-0".len())}")?
+    assert longest.wayland_socket.len() == 107
+    check_socket_paths(longest)?
+    let over = SessionPaths.resolve("s2", "/${"d".repeat(107 - "//s/wayland/wayland-0".len())}")?
+    assert (try check_socket_paths(over)) is .Err(.InvalidParams { .. })
+    // A session name that alone is too long for the control sockets counts as well.
+    assert (try check_socket_paths(SessionPaths { rpc_socket: "/${"r".repeat(107)}", ..longest.clone() })).is_err()
+
+    provide { std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Live } {
+        let refused = try {
+            let (session, _) = open_owned_session("/nonexistent/${"d".repeat(100)}")?
+            let all = Vec.new_linear<OwnedSession>()
+            all.push_linear(move session)
+            close_owned_sessions(move all)
+            ""
+        } catch {
+            ArgosError.InvalidParams { detail } => detail.clone()
+            other => error_message(other)
+        }
+        assert refused.contains("107-byte limit") && refused.contains("shorter --runtime-dir")
+    }
+}
+
+test "mcp session_start: a daemon that ends before it is ready is quoted" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let cases: [(str, str); 3] = [
+            ("echo 'argos: cannot listen' >&2; exit 1", "the session ended before it was ready: argos: cannot listen"),
+            ("exit 1", "the session ended before it was ready"),
+            // Its standard output ends while it still runs, until its standard input ends.
+            ("exec >&-; read -r _; echo late >&2", "the session ended before it was ready: late"),
+        ]
+        for (script, want) in cases {
+            let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }
+            let child = std.sys.spawn_io(std.sys.argv_command(["sh", "-c", script.clone()]), options)?
+            defer std.sys.IoChild.abort(move child)
+            let .Err(e) = (try read_banner(mut child)) else { fail std.NotFound {} }
+            assert error_message(explain_failed_start(mut child, e)) == error_message(.BackendError { detail: want.clone() })
+        }
+    }
+}
+
 /// Starts the built program as an MCP server. `foot` finds no configuration of the user and runs a plain `sh`.
 priv fn mcp_process(program: str, root: str, args: [str]) -> std.sys.IoChild
     needs { std.sys.Process }
@@ -472,6 +514,17 @@ test "mcp live: the program starts, drives and ends a session over its standard 
         let root = dir.path
         let program = std.path.join(root, "argos")
         build_argos(program, proof_path("argos-mcp-bin-db", root))?
+
+        // What keeps a daemon from starting reaches the client.
+        for (below, why) in [("/proc/argos", "ended before it was ready: argos: "), ("$root/${"d".repeat(100)}", "107-byte limit")] {
+            let hopeless = mcp_process(program, below, [])?
+            defer std.sys.IoChild.abort(move hopeless)
+            assert mcp_ask(mut hopeless, MCP_INITIALIZE)?.contains("\"name\":\"argos\"")
+            hopeless.write_all(std.bytes.of_str("$MCP_INITIALIZED\n"))?
+            let failed = mcp_ask(mut hopeless, tool_call_line("session_start", "{}"))?
+            std.sys.Stdio.eprintln("session_start: $failed")
+            assert is_tool_error(failed) && failed.contains(why) && failed.contains(below)
+        }
 
         for ending in [McpEnding.StopThenEof, McpEnding.Eof, McpEnding.Kill] {
             let server = mcp_process(program, root, [])?

@@ -96,6 +96,9 @@ pub enum SessionRowState {
 /// Configuration for `argos attach --all` (multi-session 2D infinite canvas aggregator).
 pub struct MultiSessionAttachConfig {
     pub sessions: Vec<AttachSessionTarget>
+    /// Optional runtime root to poll for newly created sessions while attached (`--all` mode).
+    /// When `.Some`, starting with zero live sessions waits on an empty canvas instead of failing.
+    pub watch_runtime_dir: Option<str> = .None
     pub host_display: Option<str> = .None
     pub fps: u32 = 30
     pub width: u32 = 1280

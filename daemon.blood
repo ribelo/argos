@@ -73,6 +73,9 @@ priv struct ManagedWindow {
     /// The pixels of the last full capture, popups included, and the damage it showed.
     last_pixel_hash: Option<str>
     last_pixel_seq: u64
+    /// The size of that capture, which shadows and popups make larger than the window.
+    last_shot_width: u32
+    last_shot_height: u32
     /// Why an agent waits for a human on this window. It stays locked until this is cleared.
     handoff_reason: Option<str>
     /// Whether `handoff_request` made the handoff, which then outlives every connection and wait.
@@ -476,6 +479,8 @@ priv fn ArgosDaemon.map_window(mut d: ArgosDaemon, surface: bwl.SurfaceId, now: 
         viewer_origin: .None,
         last_pixel_hash: .None,
         last_pixel_seq: 0,
+        last_shot_width: 0,
+        last_shot_height: 0,
         handoff_reason: .None,
         handoff_requested: false,
         handoff_cancelled: false,
@@ -1473,7 +1478,8 @@ priv fn is_full_shot(p: ShotParams) -> bool {
 /// Captures one window. Takeover never blocks it: agents may keep watching what the human does.
 ///
 /// Damage the caller has seen already costs neither a capture nor an encoding. The hash is then that of the
-/// last full capture if nothing changed since, and otherwise empty.
+/// last full capture if nothing changed since, and otherwise empty. The size is that of the image the caller would
+/// have got, as far as that is known without a capture, and otherwise the window's.
 priv fn ArgosDaemon.capture_shot(mut d: ArgosDaemon, p: ShotParams) -> ShotResult
     needs { std.sys.Fs, bwl.ScmSys, bwl.DmabufBackend }
     fails { ArgosError }
@@ -1483,9 +1489,14 @@ priv fn ArgosDaemon.capture_shot(mut d: ArgosDaemon, p: ShotParams) -> ShotResul
     if p.if_changed_since_seq is .Some(_) {
         let info = d.window_info(window)?
         if seen_already(p, info.damage_seq) {
-            let current = is_full_shot(p) && window.last_pixel_seq == info.damage_seq
-            let pixel_hash = if current { window.last_pixel_hash ?? "" } else { "" }
-            return unchanged_shot(p, info.width, info.height, info.damage_seq, pixel_hash)
+            if p.crop is .Some(crop) {
+                return unchanged_shot(p, crop.width, crop.height, info.damage_seq, "")
+            }
+            if is_full_shot(p) && window.last_pixel_seq == info.damage_seq && window.last_shot_width > 0 {
+                let (width, height) = (window.last_shot_width, window.last_shot_height)
+                return unchanged_shot(p, width, height, info.damage_seq, window.last_pixel_hash ?? "")
+            }
+            return unchanged_shot(p, info.width, info.height, info.damage_seq, "")
         }
     }
     let captured = d.compositor.capture_window(window.surface, p.include_popups) catch {
@@ -1501,6 +1512,8 @@ priv fn ArgosDaemon.capture_shot(mut d: ArgosDaemon, p: ShotParams) -> ShotResul
     if is_full_shot(p) && d.window_of_surface(window.surface) is .Some(at) {
         d.windows[at].last_pixel_hash = .Some(shot.pixel_hash.clone())
         d.windows[at].last_pixel_seq = shot.damage_seq
+        d.windows[at].last_shot_width = shot.width
+        d.windows[at].last_shot_height = shot.height
     }
     shot
 }
@@ -1582,8 +1595,46 @@ priv fn ArgosDaemon.input_window(d: ArgosDaemon, win_id: u64) -> ManagedWindow f
     window
 }
 
-/// Types through the client's text input, or pastes when it has none enabled. A paste leaves `text` on
-/// the session clipboard, because the client reads it only later. If it is `redacted`, it is soon cleared.
+/// The characters of the keys of `bwl.MINIMAL_XKB_KEYMAP` that print, and below each what it gives with Shift.
+priv const PLAIN_KEYS: str = r#"`1234567890-=[]\;',./abcdefghijklmnopqrstuvwxyz"#
+priv const SHIFTED_KEYS: str = r#"~!@#$%^&*()_+{}|:"<>?ABCDEFGHIJKLMNOPQRSTUVWXYZ"#
+
+/// The most text to type key by key. A client that does not read is disconnected once 1 MiB waits for it
+/// (`bwl.MAX_TX_BACKLOG`), and a character takes up to 152 bytes of events.
+priv const MAX_KEYED_TEXT: u64 = 4_096
+
+/// The name of the key that types the byte `c`, and whether Shift is held for it. `.None` when no key does.
+priv fn key_of_ascii(c: u8) -> Option<(str, bool)> {
+    match c {
+        ' ' => return .Some(("Space", false))
+        '\n' => return .Some(("Return", false))
+        '\t' => return .Some(("Tab", false))
+        _ => ()
+    }
+    for i in 0..PLAIN_KEYS.len() {
+        if PLAIN_KEYS.byte(i) == c || SHIFTED_KEYS.byte(i) == c {
+            return .Some((PLAIN_KEYS[i..i + 1].clone(), SHIFTED_KEYS.byte(i) == c))
+        }
+    }
+    .None
+}
+
+/// The keys that type `text`, or `.None` when it is too long or holds a character without a key.
+priv fn keys_of_text(text: str) -> Option<Vec<(str, bool)>> {
+    if text.len() > MAX_KEYED_TEXT {
+        return .None
+    }
+    let keys: Vec<(str, bool)> = []
+    for i in 0..text.len() {
+        let .Some(key) = key_of_ascii(text.byte(i)) else { return .None }
+        keys.push(key)
+    }
+    .Some(keys)
+}
+
+/// Types through the client's text input. When it has none enabled, text that the keyboard can type is sent as key
+/// presses, and any other is pasted. Only a paste touches the session clipboard: it leaves `text` there, because the
+/// client reads it only later. If it is `redacted`, it is soon cleared.
 priv fn ArgosDaemon.type_text(mut d: ArgosDaemon, w: ManagedWindow, text: str, redacted: bool)
     needs { std.sys.Clock, bwl.SocketIo }
     fails { ArgosError }
@@ -1591,6 +1642,13 @@ priv fn ArgosDaemon.type_text(mut d: ArgosDaemon, w: ManagedWindow, text: str, r
     let win_id = w.win_id.raw
     let typed = d.compositor.inject_text(w.surface, text) catch { e => fail compositor_error(win_id, e) }
     if typed || text.is_empty() {
+        return
+    }
+    if keys_of_text(text) is .Some(keys) {
+        for (key, shift) in keys {
+            let mods: Vec<str> = if shift { ["Shift"] } else { [] }
+            d.press_key(w, KeyParams { win_id, key: key.clone(), mods })?
+        }
         return
     }
     d.fill_clipboard(ClipboardGetParams {}.mime, text, redacted)
