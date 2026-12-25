@@ -290,7 +290,8 @@ priv fn session_window(paths: SessionPaths) -> WindowInfo
 test "live: a session that ends turns grey while the other one stays live and can be taken over" {
     provide {
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
-        std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live
+        std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live,
+        bwl.DmabufBackend.Disabled
     } {
         let dir = socket_dir("m")?
         defer close_socket_dir(move dir)
@@ -464,7 +465,8 @@ priv fn continue_later(pid: u64, ms: u64) -> std.sys.IoChild needs { std.sys.Pro
 test "live: a daemon that stalls holds up neither the camera nor the other session, and input keeps in step with its replies" {
     provide {
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
-        std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live
+        std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live,
+        bwl.DmabufBackend.Disabled
     } {
         let dir = socket_dir("p")?
         defer close_socket_dir(move dir)
@@ -588,7 +590,7 @@ test "live: record-canvas films two sessions through a storyboard as H.264" {
     provide {
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
         std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, std.sys.SystemStdio, std.sys.Signals.Live, bwl.ScmSys,
-        bwl.SocketIo.Live
+        bwl.SocketIo.Live, bwl.DmabufBackend.Disabled
     } {
         let dir = socket_dir("r")?
         defer close_socket_dir(move dir)
@@ -650,7 +652,10 @@ test "live: record-canvas films two sessions through a storyboard as H.264" {
 }
 
 /// What the host compositor shows of `window`.
-priv fn capture_host(host: bwl.Compositor, window: bwl.SurfaceId) -> CapturedFrame needs { bwl.ScmSys } fails { bwl.CompositorError } {
+priv fn capture_host(host: bwl.Compositor, window: bwl.SurfaceId) -> CapturedFrame
+    needs { bwl.ScmSys, bwl.DmabufBackend }
+    fails { bwl.CompositorError }
+{
     let shown = host.capture_window(window, true)?.canvas
     CapturedFrame { width: shown.width, height: shown.height, damage_seq: 0, rgba: shown.rgba.clone() }
 }
@@ -669,7 +674,8 @@ priv fn coral_pixels(frame: CapturedFrame) -> u64 {
 test "live: attach --all shows both sessions in one host window, routes input to one, and lets go when killed" {
     provide {
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
-        std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live
+        std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live,
+        bwl.DmabufBackend.Disabled
     } {
         let dir = socket_dir("a")?
         defer close_socket_dir(move dir)

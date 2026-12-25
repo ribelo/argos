@@ -17,16 +17,30 @@ priv fn request_of(cmd: CliCommand) -> (str, str) fails { ArgosError } {
 }
 
 test "session commands parse with default and explicit addressing" {
-    assert parse_words("start")? == .Start { session: "default", runtime_dir: .None, exit_on_stdin_eof: false }
+    assert parse_words("start")?
+        == .Start { session: "default", runtime_dir: .None, exit_on_stdin_eof: false, dmabuf_node: .None }
     assert parse_words("start --session s1 --runtime-dir /run/x")?
-        == .Start { session: "s1", runtime_dir: .Some("/run/x"), exit_on_stdin_eof: false }
+        == .Start { session: "s1", runtime_dir: .Some("/run/x"), exit_on_stdin_eof: false, dmabuf_node: .None }
     assert parse_words("start --exit-on-stdin-eof")?
-        == .Start { session: "default", runtime_dir: .None, exit_on_stdin_eof: true }
+        == .Start { session: "default", runtime_dir: .None, exit_on_stdin_eof: true, dmabuf_node: .None }
     assert parse_words("stop")? == .Stop { session: "default", socket: .None }
     assert parse_words("--session s1 session-info")? == .SessionInfo { session: "s1", socket: .None }
     assert parse_words("--socket=/a=b.sock windows --session s1")?
         == .Windows { session: "s1", socket: .Some("/a=b.sock") }
     assert parse_words("export-script /tmp/events.jsonl")? == .ExportScript { journal_path: "/tmp/events.jsonl" }
+}
+
+test "start takes the render node for dmabufs, and refuses an empty one" {
+    let node = "/dev/dri/renderD128"
+    for line in ["start --dmabuf-node $node", "--dmabuf-node=$node start"] {
+        assert parse_words(line)?
+            == .Start { session: "default", runtime_dir: .None, exit_on_stdin_eof: false, dmabuf_node: .Some(node.clone()) }
+    }
+    assert parse_error(["start", "--dmabuf-node", ""]) == "option '--dmabuf-node' has an empty value"
+    assert parse_error(["start", "--dmabuf-node="]) == "option '--dmabuf-node' has an empty value"
+    assert parse_error(["start", "--dmabuf-node"]) == "option '--dmabuf-node' needs a value"
+    assert parse_error(["stop", "--dmabuf-node", node]) == "option '--dmabuf-node' does not apply to 'stop'"
+    assert cli_usage().contains("--dmabuf-node PATH")
 }
 
 test "window commands parse with protocol defaults and overrides" {

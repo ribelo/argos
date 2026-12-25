@@ -181,7 +181,10 @@ pub linear struct ArgosDaemon {
 /// Starts the session `config` describes. Fails `BackendError` when a live daemon already serves one of
 /// its sockets; sockets nobody serves are replaced, and so is the journal of an earlier run.
 pub fn ArgosDaemon.start(config: DaemonConfig) -> ArgosDaemon
-    needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, bwl.ScmSys, bwl.SocketIo }
+    needs {
+        std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, bwl.ScmSys, bwl.SocketIo,
+        bwl.DmabufBackend
+    }
     fails { ArgosError }
 {
     let paths = config.paths.clone()
@@ -272,7 +275,7 @@ priv fn listen_control(path: str, token: u64, mut poller: std.sys.Poller) -> std
 pub fn ArgosDaemon.step(mut d: ArgosDaemon, timeout_ns: Option<u64>) -> bool
     needs {
         std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env,
-        bwl.ScmSys, bwl.SocketIo
+        bwl.ScmSys, bwl.SocketIo, bwl.DmabufBackend
     }
     fails { ArgosError }
 {
@@ -310,7 +313,7 @@ pub fn ArgosDaemon.step(mut d: ArgosDaemon, timeout_ns: Option<u64>) -> bool
 pub fn ArgosDaemon.run_until_shutdown(mut d: ArgosDaemon, signals: std.sys.SignalWatcher)
     needs {
         std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env,
-        std.sys.Signals, bwl.ScmSys, bwl.SocketIo
+        std.sys.Signals, bwl.ScmSys, bwl.SocketIo, bwl.DmabufBackend
     }
     fails { ArgosError }
 {
@@ -325,7 +328,7 @@ pub fn ArgosDaemon.run_until_shutdown(mut d: ArgosDaemon, signals: std.sys.Signa
 /// Kills every process the session started, disconnects every client and removes the sockets, and the
 /// browser profiles if the configuration says so. The journal stays, with every record written.
 pub fn ArgosDaemon.close(move d: ArgosDaemon)
-    needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, bwl.SocketIo }
+    needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, bwl.SocketIo, bwl.DmabufBackend }
 {
     d.record_damage(true)
     let _ = d.flush_journal()
@@ -422,7 +425,7 @@ priv fn capped_at(timeout_ns: Option<u64>, ms: u64) -> Option<u64> {
 priv fn ArgosDaemon.on_event(mut d: ArgosDaemon, event: bwl.CompositorEvent, now: u64)
     needs {
         std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env,
-        bwl.ScmSys, bwl.SocketIo
+        bwl.ScmSys, bwl.SocketIo, bwl.DmabufBackend
     }
     fails { ArgosError }
 {
@@ -625,7 +628,7 @@ priv fn ArgosDaemon.record_request(mut d: ArgosDaemon, actor: ActorKind, req: js
 priv fn ArgosDaemon.on_rpc_ready(mut d: ArgosDaemon, ready: std.sys.PollEvent)
     needs {
         std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env,
-        bwl.ScmSys, bwl.SocketIo
+        bwl.ScmSys, bwl.SocketIo, bwl.DmabufBackend
     }
 {
     if ready.token.raw == STDIN_LIFELINE_TOKEN {
@@ -807,7 +810,8 @@ priv fn take_line(mut c: RpcClient) -> Option<std.bytes.Bytes> {
 /// until the socket took the reply to the last, which bounds what a client that never reads can queue.
 priv fn ArgosDaemon.serve_client(mut d: ArgosDaemon, fd: i32)
     needs {
-        std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, bwl.ScmSys, bwl.SocketIo
+        std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, bwl.ScmSys, bwl.SocketIo,
+        bwl.DmabufBackend
     }
 {
     let .Some(at) = d.clients.find_index({ c => c.fd == fd }) else { return }
@@ -1027,7 +1031,8 @@ priv fn ArgosDaemon.control_state(d: ArgosDaemon) -> HumanControlResult {
 /// notifications, and for a wait, which is answered when it ends.
 priv fn ArgosDaemon.handle_payload(mut d: ArgosDaemon, fd: i32, payload: std.bytes.Bytes) -> std.bytes.Bytes
     needs {
-        std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, bwl.ScmSys, bwl.SocketIo
+        std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, bwl.ScmSys, bwl.SocketIo,
+        bwl.DmabufBackend
     }
 {
     let out = std.bytes.Bytes.new()
@@ -1072,7 +1077,8 @@ priv fn ArgosDaemon.handle_live_item(
     mut out: std.bytes.Bytes,
 )
     needs {
-        std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, bwl.ScmSys, bwl.SocketIo
+        std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, bwl.ScmSys, bwl.SocketIo,
+        bwl.DmabufBackend
     }
 {
     match move item {
@@ -1094,7 +1100,8 @@ priv fn ArgosDaemon.run_request(
     mut out: std.bytes.Bytes,
 )
     needs {
-        std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, bwl.ScmSys, bwl.SocketIo
+        std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, bwl.ScmSys, bwl.SocketIo,
+        bwl.DmabufBackend
     }
 {
     let reply = std.bytes.Bytes.new()
@@ -1137,7 +1144,8 @@ priv fn encode_argos_error(id: jsonrpc.Id, e: ArgosError, mut out: std.bytes.Byt
 /// Runs `req` of the client on `fd`, writing the response into `out` when it returns `Replied`.
 priv fn ArgosDaemon.dispatch(mut d: ArgosDaemon, fd: i32, req: jsonrpc.Request, mut out: std.bytes.Bytes) -> Handled
     needs {
-        std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, bwl.ScmSys, bwl.SocketIo
+        std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, bwl.ScmSys, bwl.SocketIo,
+        bwl.DmabufBackend
     }
     fails { ArgosError }
 {
@@ -1350,7 +1358,8 @@ priv struct ShutdownResult {
 /// Answers every wait whose condition holds, whose window is gone or whose time is up.
 priv fn ArgosDaemon.resolve_waits(mut d: ArgosDaemon)
     needs {
-        std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, bwl.ScmSys, bwl.SocketIo
+        std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, bwl.ScmSys, bwl.SocketIo,
+        bwl.DmabufBackend
     }
 {
     if d.waits.is_empty() {
@@ -1466,7 +1475,7 @@ priv fn is_full_shot(p: ShotParams) -> bool {
 /// Damage the caller has seen already costs neither a capture nor an encoding. The hash is then that of the
 /// last full capture if nothing changed since, and otherwise empty.
 priv fn ArgosDaemon.capture_shot(mut d: ArgosDaemon, p: ShotParams) -> ShotResult
-    needs { std.sys.Fs, bwl.ScmSys }
+    needs { std.sys.Fs, bwl.ScmSys, bwl.DmabufBackend }
     fails { ArgosError }
 {
     check_shot(p)?
@@ -1499,7 +1508,7 @@ priv fn ArgosDaemon.capture_shot(mut d: ArgosDaemon, p: ShotParams) -> ShotResul
 /// Writes the raw pixels of one window to the start of the file that the viewer on `fd` holds as well. The viewer
 /// reads them before it asks for the next frame, so it never sees half a one.
 priv fn ArgosDaemon.write_viewer_frame(mut d: ArgosDaemon, fd: i32, p: ViewerFrameParams) -> ViewerFrameResult
-    needs { bwl.ScmSys }
+    needs { bwl.ScmSys, bwl.DmabufBackend }
     fails { ArgosError }
 {
     let attached = d.clients.find_index({ c => c.fd == fd && c.frame_fd.is_some() })
@@ -1547,7 +1556,7 @@ priv fn ArgosDaemon.clear_redacted_paste(mut d: ArgosDaemon) needs { bwl.SocketI
 
 /// The session clipboard, whether `clipboard_set` or an application filled it. Redacted text reads as "".
 priv fn ArgosDaemon.read_clipboard(mut d: ArgosDaemon, mime: str) -> ClipboardResult
-    needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, bwl.ScmSys, bwl.SocketIo }
+    needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, bwl.ScmSys, bwl.SocketIo, bwl.DmabufBackend }
     fails { ArgosError }
 {
     let available_mimes = d.compositor.clipboard_mimes()

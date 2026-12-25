@@ -99,7 +99,7 @@ pub struct PendingWait {
 /// Parsed CLI subcommand for `argos`.
 @derive(std.Eq, std.Show)
 pub enum CliCommand {
-    Start { session: str, runtime_dir: Option<str>, exit_on_stdin_eof: bool }
+    Start { session: str, runtime_dir: Option<str>, exit_on_stdin_eof: bool, dmabuf_node: Option<str> }
     Stop { session: str, socket: Option<str> }
     SessionInfo { session: str, socket: Option<str> }
     Windows { session: str, socket: Option<str> }

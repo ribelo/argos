@@ -37,7 +37,7 @@ priv fn close_socket_dir(move dir: SocketDir) needs { std.sys.Fs } {
 priv fn daemon_exchange(mut d: ArgosDaemon, payload: str, half_close: bool) -> str
     needs {
         std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env,
-        bwl.ScmSys, bwl.SocketIo
+        bwl.ScmSys, bwl.SocketIo, bwl.DmabufBackend
     }
     fails { ArgosError, std.sys.IoError, std.Malformed }
 {
@@ -47,7 +47,7 @@ priv fn daemon_exchange(mut d: ArgosDaemon, payload: str, half_close: bool) -> s
 priv fn exchange_on(mut d: ArgosDaemon, socket: str, payload: str, half_close: bool) -> str
     needs {
         std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env,
-        bwl.ScmSys, bwl.SocketIo
+        bwl.ScmSys, bwl.SocketIo, bwl.DmabufBackend
     }
     fails { ArgosError, std.sys.IoError, std.Malformed }
 {
@@ -65,7 +65,7 @@ priv fn exchange_on(mut d: ArgosDaemon, socket: str, payload: str, half_close: b
 priv fn await_reply(mut d: ArgosDaemon, fd: std.os.Fd, payload: str) -> str
     needs {
         std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env,
-        bwl.ScmSys, bwl.SocketIo
+        bwl.ScmSys, bwl.SocketIo, bwl.DmabufBackend
     }
     fails { ArgosError, std.Malformed }
 {
@@ -87,7 +87,7 @@ priv fn await_reply(mut d: ArgosDaemon, fd: std.os.Fd, payload: str) -> str
 priv fn daemon_call(mut d: ArgosDaemon, method: str, params_json: str) -> jsonrpc.Response
     needs {
         std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env,
-        bwl.ScmSys, bwl.SocketIo
+        bwl.ScmSys, bwl.SocketIo, bwl.DmabufBackend
     }
     fails { ArgosError, std.sys.IoError, std.Malformed, jsonrpc.Error }
 {
@@ -99,7 +99,7 @@ priv fn daemon_call(mut d: ArgosDaemon, method: str, params_json: str) -> jsonrp
 priv fn admin_call(mut d: ArgosDaemon, method: str, params_json: str) -> jsonrpc.Response
     needs {
         std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env,
-        bwl.ScmSys, bwl.SocketIo
+        bwl.ScmSys, bwl.SocketIo, bwl.DmabufBackend
     }
     fails { ArgosError, std.sys.IoError, std.Malformed, jsonrpc.Error }
 {
@@ -112,7 +112,7 @@ priv fn admin_call(mut d: ArgosDaemon, method: str, params_json: str) -> jsonrpc
 priv fn viewer_call(mut d: ArgosDaemon, fd: std.os.Fd, method: str, params_json: str) -> jsonrpc.Response
     needs {
         std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env,
-        bwl.ScmSys, bwl.SocketIo
+        bwl.ScmSys, bwl.SocketIo, bwl.DmabufBackend
     }
     fails { ArgosError, std.sys.IoError, std.Malformed, jsonrpc.Error }
 {
@@ -126,7 +126,7 @@ priv fn viewer_call(mut d: ArgosDaemon, fd: std.os.Fd, method: str, params_json:
 priv fn viewer_file(mut d: ArgosDaemon, fd: std.os.Fd) -> std.os.Fd
     needs {
         std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env,
-        bwl.ScmSys, bwl.SocketIo
+        bwl.ScmSys, bwl.SocketIo, bwl.DmabufBackend
     }
     fails { ArgosError, std.sys.IoError, std.Malformed, jsonrpc.Error }
 {
@@ -183,7 +183,7 @@ priv fn stray_files(runtime_dir: str) -> Vec<str> needs { std.sys.Fs } fails { s
 priv fn daemon_error(mut d: ArgosDaemon, method: str, params_json: str) -> i32
     needs {
         std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env,
-        bwl.ScmSys, bwl.SocketIo
+        bwl.ScmSys, bwl.SocketIo, bwl.DmabufBackend
     }
     fails { ArgosError, std.sys.IoError, std.Malformed, jsonrpc.Error }
 {
@@ -198,7 +198,10 @@ priv fn error_code(response: jsonrpc.Response) -> i32 {
 }
 
 priv fn test_daemon(root: str) -> ArgosDaemon
-    needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, bwl.ScmSys, bwl.SocketIo }
+    needs {
+        std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, bwl.ScmSys, bwl.SocketIo,
+        bwl.DmabufBackend
+    }
     fails { ArgosError }
 {
     ArgosDaemon.start(DaemonConfig { paths: SessionPaths.resolve("live", root)? })?
@@ -252,7 +255,8 @@ priv fn processes_naming(needle: str) -> u64 needs { std.sys.Fs } fails { std.sy
 test "daemon live: foot is spawned, seen, captured and typed into, and its journal exports" {
     provide {
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
-        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live,
+        bwl.DmabufBackend.Disabled
     } {
         let dir = socket_dir("d")?
         defer close_socket_dir(move dir)
@@ -368,7 +372,8 @@ test "daemon live: foot is spawned, seen, captured and typed into, and its journ
 test "daemon live: an isolated Chrome renders, takes clicks and text, obeys takeover, and leaves no process" {
     provide {
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
-        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live,
+        bwl.DmabufBackend.Disabled
     } {
         let dir = socket_dir("c")?
         defer close_socket_dir(move dir)
@@ -448,7 +453,8 @@ test "daemon live: an isolated Chrome renders, takes clicks and text, obeys take
 test "daemon live: a viewer controls a locked window, and its lock ends with its connection" {
     provide {
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
-        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live,
+        bwl.DmabufBackend.Disabled
     } {
         let dir = socket_dir("v")?
         defer close_socket_dir(move dir)
@@ -718,7 +724,7 @@ priv fn find_field(img: image.Image) -> Option<(f64, f64)> {
 test "daemon: only the user may connect to its control sockets" {
     provide {
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
-        std.sys.SystemProcess, std.sys.Clock.Live, bwl.ScmSys, bwl.SocketIo.Live
+        std.sys.SystemProcess, std.sys.Clock.Live, bwl.ScmSys, bwl.SocketIo.Live, bwl.DmabufBackend.Disabled
     } {
         let dir = socket_dir("o")?
         defer close_socket_dir(move dir)
@@ -734,7 +740,7 @@ test "daemon: only the user may connect to its control sockets" {
 test "daemon: replies, waits, batches and errors reach clients as JSON-RPC orders them" {
     provide {
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
-        std.sys.SystemProcess, std.sys.Clock.Live, bwl.ScmSys, bwl.SocketIo.Live
+        std.sys.SystemProcess, std.sys.Clock.Live, bwl.ScmSys, bwl.SocketIo.Live, bwl.DmabufBackend.Disabled
     } {
         let dir = socket_dir("r")?
         defer close_socket_dir(move dir)
@@ -799,7 +805,7 @@ priv fn send_request(fd: std.os.Fd, id: i64, method: str, params_json: str)
 priv fn begin_handoff(mut d: ArgosDaemon, fd: std.os.Fd, params: HandoffParams)
     needs {
         std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env,
-        bwl.ScmSys, bwl.SocketIo
+        bwl.ScmSys, bwl.SocketIo, bwl.DmabufBackend
     }
     fails { ArgosError, std.sys.IoError, jsonrpc.Error }
 {
@@ -817,7 +823,7 @@ priv fn begin_handoff(mut d: ArgosDaemon, fd: std.os.Fd, params: HandoffParams)
 priv fn only_window(mut d: ArgosDaemon) -> WindowInfo
     needs {
         std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env,
-        bwl.ScmSys, bwl.SocketIo
+        bwl.ScmSys, bwl.SocketIo, bwl.DmabufBackend
     }
     fails { ArgosError, std.sys.IoError, std.Malformed, jsonrpc.Error }
 {
@@ -830,7 +836,7 @@ priv fn only_window(mut d: ArgosDaemon) -> WindowInfo
 priv fn await_text(mut d: ArgosDaemon, path: str, text: str) -> str
     needs {
         std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env,
-        bwl.ScmSys, bwl.SocketIo
+        bwl.ScmSys, bwl.SocketIo, bwl.DmabufBackend
     }
     fails { ArgosError }
 {
@@ -847,7 +853,8 @@ priv fn await_text(mut d: ArgosDaemon, path: str, text: str) -> str
 test "daemon: agents cannot act as the human, and human input needs an attached viewer" {
     provide {
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
-        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live,
+        bwl.DmabufBackend.Disabled
     } {
         let dir = socket_dir("a")?
         defer close_socket_dir(move dir)
@@ -933,7 +940,8 @@ test "daemon: agents cannot act as the human, and human input needs an attached 
 test "daemon live: a handoff locks its window until the human is done, and redacted text stays out of the journal" {
     provide {
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
-        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live,
+        bwl.DmabufBackend.Disabled
     } {
         let dir = socket_dir("h")?
         defer close_socket_dir(move dir)
@@ -1060,7 +1068,8 @@ read line; printf '\033]52;c;%s\a' "$(printf 'copied by foot: żółw' | base64 
 test "daemon live: a requested handoff outlasts waits and connections until the human or the agent ends it" {
     provide {
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
-        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live,
+        bwl.DmabufBackend.Disabled
     } {
         let dir = socket_dir("q")?
         defer close_socket_dir(move dir)
@@ -1168,7 +1177,8 @@ test "daemon live: a requested handoff outlasts waits and connections until the 
 test "daemon live: a shot of an unchanged window costs no image, by damage and by hash" {
     provide {
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
-        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live,
+        bwl.DmabufBackend.Disabled
     } {
         let dir = socket_dir("p")?
         defer close_socket_dir(move dir)
@@ -1218,7 +1228,8 @@ test "daemon live: a shot of an unchanged window costs no image, by damage and b
 test "daemon live: Chrome counts the clicks of one request and sees its modifiers, which do not stay down" {
     provide {
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
-        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live,
+        bwl.DmabufBackend.Disabled
     } {
         let dir = socket_dir("t")?
         defer close_socket_dir(move dir)
@@ -1256,7 +1267,7 @@ test "daemon live: Chrome counts the clicks of one request and sees its modifier
 priv fn foot_running(mut d: ArgosDaemon, script: str, path: str) -> u64
     needs {
         std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env,
-        bwl.ScmSys, bwl.SocketIo
+        bwl.ScmSys, bwl.SocketIo, bwl.DmabufBackend
     }
     fails { ArgosError, std.sys.IoError, std.Malformed, jsonrpc.Error }
 {
@@ -1273,7 +1284,7 @@ priv fn foot_running(mut d: ArgosDaemon, script: str, path: str) -> u64
 priv fn clipboard_text(mut d: ArgosDaemon) -> str
     needs {
         std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env,
-        bwl.ScmSys, bwl.SocketIo
+        bwl.ScmSys, bwl.SocketIo, bwl.DmabufBackend
     }
     fails { ArgosError, std.sys.IoError, std.Malformed, jsonrpc.Error }
 {
@@ -1285,7 +1296,7 @@ priv fn clipboard_text(mut d: ArgosDaemon) -> str
 priv fn step_for(mut d: ArgosDaemon, ms: u64)
     needs {
         std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env,
-        bwl.ScmSys, bwl.SocketIo
+        bwl.ScmSys, bwl.SocketIo, bwl.DmabufBackend
     }
     fails { ArgosError }
 {
@@ -1299,7 +1310,8 @@ priv fn step_for(mut d: ArgosDaemon, ms: u64)
 test "daemon live: a handoff lasts while the human uses its window, and ends when they stop" {
     provide {
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
-        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live,
+        bwl.DmabufBackend.Disabled
     } {
         let dir = socket_dir("u")?
         defer close_socket_dir(move dir)
@@ -1373,7 +1385,8 @@ test "daemon live: a handoff lasts while the human uses its window, and ends whe
 test "daemon live: redacted text that is pasted reaches the application alone, and leaves the clipboard" {
     provide {
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
-        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live,
+        bwl.DmabufBackend.Disabled
     } {
         let dir = socket_dir("r")?
         defer close_socket_dir(move dir)
@@ -1458,7 +1471,8 @@ if [ "$line" = copy ]; then sleep 0.1; printf '\033]52;c;%s\a' "$(printf 'copied
 test "daemon: a journal that cannot be written costs records, not the session" {
     provide {
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
-        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live,
+        bwl.DmabufBackend.Disabled
     } {
         let dir = socket_dir("j")?
         defer close_socket_dir(move dir)
@@ -1494,7 +1508,8 @@ test "daemon: a journal that cannot be written costs records, not the session" {
 test "daemon: closing removes the browser profiles only when configured to" {
     provide {
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
-        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live,
+        bwl.DmabufBackend.Disabled
     } {
         let dir = socket_dir("p")?
         defer close_socket_dir(move dir)
@@ -1516,11 +1531,60 @@ test "daemon: closing removes the browser profiles only when configured to" {
     }
 }
 
+/// What `wayland-info` lists of a session under `root`.
+priv fn session_globals(root: str) -> str
+    needs {
+        std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Env,
+        bwl.ScmSys, bwl.SocketIo, bwl.DmabufBackend
+    }
+    fails { ArgosError, std.sys.IoError, std.Malformed }
+{
+    let d = test_daemon(root)?
+    defer ArgosDaemon.close(move d)
+    let paths = d.config.paths.clone()
+    let child = std.sys.spawn_io(
+        std.sys.argv_command([
+            "env", "-u", "WAYLAND_SOCKET", "XDG_RUNTIME_DIR=${paths.wayland_runtime_dir}",
+            "WAYLAND_DISPLAY=${paths.wayland_display}", "wayland-info",
+        ]),
+        std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true },
+    )?
+    defer std.sys.IoChild.abort(move child)
+    let start = std.sys.Clock.now()
+    let status: Option<std.sys.Exit> = .None
+    while status is .None && std.sys.Clock.now() - start < 10_000_000_000 {
+        assert d.step(.Some(20_000_000))?
+        status = child.try_wait()?
+    }
+    assert status is .Some(.Code { code: 0 })
+    let text = std.bytes.Bytes.new()
+    while child.read_stdout_within(mut text, 1_000_000_000)? > 0 {}
+    text.to_str()?
+}
+
+@timeout(ms: 30000)
+test "daemon live: a session offers dmabufs with the linear backend, and none without it" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live
+    } {
+        let dir = socket_dir("g")?
+        defer close_socket_dir(move dir)
+        let path = "/dev/dri/renderD128"
+        let node: Option<str> = if std.sys.Fs.exists(path)? { .Some(path) } else { .None }
+        let linear = provide { bwl.DmabufBackend.Linear(node) } { session_globals(dir.path)? }
+        std.sys.Stdio.eprintln("node $node:\n$linear")
+        assert linear.contains("interface: 'wl_compositor',") && linear.contains("interface: 'zwp_linux_dmabuf_v1',")
+        let disabled = provide { bwl.DmabufBackend.Disabled } { session_globals(dir.path)? }
+        assert disabled.contains("interface: 'wl_compositor',") && !disabled.contains("zwp_linux_dmabuf_v1")
+    }
+}
+
 /// Starts a daemon that is expected not to start.
 priv fn refused_start(root: str)
     needs {
         std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process,
-        bwl.ScmSys, bwl.SocketIo
+        bwl.ScmSys, bwl.SocketIo, bwl.DmabufBackend
     }
     fails { ArgosError }
 {
@@ -1574,7 +1638,8 @@ test "daemon: a file waits with its reply for a client that does not read, and c
 test "daemon live: a window takes a new size and closes when asked, but not while a human controls it" {
     provide {
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
-        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live,
+        bwl.DmabufBackend.Disabled
     } {
         let dir = socket_dir("z")?
         defer close_socket_dir(move dir)

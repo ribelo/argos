@@ -36,8 +36,13 @@ pub fn main() -> u8
         }
     }
     match command {
-        .Start { session, runtime_dir, exit_on_stdin_eof } => provide { bwl.ScmSys, bwl.SocketIo.Live } {
-            finish(try serve_session(session, runtime_dir, exit_on_stdin_eof))
+        .Start { session, runtime_dir, exit_on_stdin_eof, dmabuf_node } => match dmabuf_node {
+            .Some(node) => provide { bwl.ScmSys, bwl.SocketIo.Live, bwl.DmabufBackend.Linear(.Some(node.clone())) } {
+                finish(try serve_session(session, runtime_dir, exit_on_stdin_eof))
+            }
+            .None => provide { bwl.ScmSys, bwl.SocketIo.Live, bwl.DmabufBackend.Disabled } {
+                finish(try serve_session(session, runtime_dir, exit_on_stdin_eof))
+            }
         }
         .Mcp { session, socket, runtime_dir, allow_raw_spawn } => finish(try {
             run_mcp_stdio(McpServerConfig {
@@ -147,7 +152,7 @@ priv fn runtime_root(runtime_dir: Option<str>) -> str needs { std.sys.Env } fail
 priv fn serve_session(session: str, runtime_dir: Option<str>, exit_on_stdin_eof: bool)
     needs {
         std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Poll,
-        std.sys.Unix, std.sys.Net, std.sys.Signals, bwl.ScmSys, bwl.SocketIo
+        std.sys.Unix, std.sys.Net, std.sys.Signals, bwl.ScmSys, bwl.SocketIo, bwl.DmabufBackend
     }
     fails { ArgosError }
 {

@@ -13,7 +13,7 @@ pub fn cli_usage() -> str {
     """
     usage: argos [--session NAME] [--socket PATH] COMMAND
 
-      start [--runtime-dir DIR] [--exit-on-stdin-eof]
+      start [--runtime-dir DIR] [--exit-on-stdin-eof] [--dmabuf-node PATH]
       stop
       session-info
       windows
@@ -46,6 +46,8 @@ pub fn cli_usage() -> str {
     uses that session through its agent.sock, and without it starts sessions of its own and ends them with itself.
     --allow-raw-spawn lets its clients start any program. --exit-on-stdin-eof ends the session when the process that
     holds the other end of standard input is gone. --camera-track plays the keyframes in PATH each time that file appears or changes.
+    --dmabuf-node offers applications linear dmabufs, to allocate on the DRM render node PATH, such as
+    /dev/dri/renderD128. Without it a session takes shared memory only.
     """
 }
 
@@ -84,7 +86,12 @@ priv fn parse_command(mut scan: CliScan, name: str) -> CliCommand fails { ArgosE
     if name == "start" {
         check_operands(scan, [])?
         let exit_on_stdin_eof = scan.options.remove("--exit-on-stdin-eof") is .Some(_)
-        return .Start { session, runtime_dir: scan.options.remove("--runtime-dir"), exit_on_stdin_eof }
+        return .Start {
+            session,
+            runtime_dir: scan.options.remove("--runtime-dir"),
+            exit_on_stdin_eof,
+            dmabuf_node: scan.options.remove("--dmabuf-node"),
+        }
     }
     let socket = scan.options.remove("--socket")
     match name {
@@ -344,7 +351,7 @@ priv fn takes_value(name: str) -> bool {
         "--session" | "--socket" | "--runtime-dir" | "--out" | "--format" | "--mods" | "--action" => true
         "--button" | "--since-seq" | "--quiet-ms" | "--timeout-ms" | "--app-id" | "--title" | "--mime" => true
         "--win-id" | "--fps" | "--width" | "--height" | "--display" | "--reason" => true
-        "--sessions" | "--storyboard" | "--duration-ms" | "--camera-track" => true
+        "--sessions" | "--storyboard" | "--duration-ms" | "--camera-track" | "--dmabuf-node" => true
         _ => false
     }
 }

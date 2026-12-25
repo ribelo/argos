@@ -94,7 +94,7 @@ Stop the session cleanly (reaps all spawned child process groups and removes soc
 
 ## Known limitations
 
-- **Software `wl_shm` compositing by default:** Chrome/Chromium runs with `--disable-gpu`. GPU `zwp_linux_dmabuf_v1` / Vulkan client acceleration is in progress via `bwl.DmabufBackend`.
+- **Software `wl_shm` by default; opt-in linear `zwp_linux_dmabuf_v1`:** `spawn` passes `--disable-gpu` to Chromium/Electron by default. Pass `--dmabuf-node /dev/dri/renderD128` to `argos start` to advertise `zwp_linux_dmabuf_v1` v4 with `bwl.DmabufBackend.Linear` (tested on Mesa/AMD `renderD128` with zero extra shared libraries); tiled/NVIDIA modifiers require an external EGL/GLES backend + `wp_linux_drm_syncobj_v1`.
 - **Script export only:** `export-script` emits JavaScript/PsychoScript automation scripts from `events.jsonl`, but an embedded PsychoScript runtime is not bundled yet.
 - **Linux x86_64 only.**
 
