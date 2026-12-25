@@ -55,6 +55,26 @@ test "window commands parse with protocol defaults and overrides" {
         == .Scroll { session: "default", socket: .None, win_id: 7, x: 10.0, y: 20.0, dx: -3.0, dy: -120.5 }
 }
 
+test "close and resize parse and map to requests that decode as protocol params" {
+    let close = parse_words("--session s1 close 7")?
+    assert close == .CloseWindow { session: "s1", socket: .None, win_id: 7 }
+    let (close_method, close_params) = request_of(close)?
+    assert close_method == "close_window"
+    assert std.json.decode<CloseWindowParams>(close_params)? == CloseWindowParams { win_id: 7 }
+
+    let resize = parse_words("resize 7 640 480 --socket /a.sock")?
+    assert resize == .Resize { session: "default", socket: .Some("/a.sock"), win_id: 7, width: 640, height: 480 }
+    let (resize_method, resize_params) = request_of(resize)?
+    assert resize_method == "resize"
+    assert std.json.decode<ResizeParams>(resize_params)? == ResizeParams { win_id: 7, width: 640, height: 480 }
+
+    provide { std.sys.Env.Fixed((move std.sys.EnvMap.empty()).set("XDG_RUNTIME_DIR", "/r")?) } {
+        for line in ["close 7", "resize 7 640 480"] {
+            assert command_socket(parse_words(line)?)? == "/r/argos/default/agent.sock"
+        }
+    }
+}
+
 test "wait commands parse with protocol defaults and overrides" {
     assert parse_words("wait-damage 7")?
         == .WaitDamage { session: "default", socket: .None, win_id: 7, since_seq: 0, timeout_ms: 5000 }
@@ -206,7 +226,7 @@ test "mcp parses attached and self-managed, and is no single request" {
 }
 
 test "invalid arguments fail with a message that names them" {
-    let cases: [(str, str); 62] = [
+    let cases: [(str, str); 68] = [
         ("mcp --socket /a", "'mcp' needs --session with --socket"),
         ("mcp --session s1 --socket /a --runtime-dir /b", "'mcp' takes --socket or --runtime-dir, not both"),
         ("mcp foot", "unexpected operand 'foot'"),
@@ -245,6 +265,12 @@ test "invalid arguments fail with a message that names them" {
         ("click 1 nan 2", "X must be finite"),
         ("click 1 2 3 --button side", "--button does not accept 'side'"),
         ("scroll 1 2 3 4", "'scroll' needs DY"),
+        ("close", "'close' needs WIN_ID"),
+        ("close 1 2", "unexpected operand '2'"),
+        ("resize 1 640", "'resize' needs HEIGHT"),
+        ("resize 1 0 480", "WIDTH must be from 1 to 2147483647, got '0'"),
+        ("resize 1 640 2147483648", "HEIGHT must be from 1 to 2147483647, got '2147483648'"),
+        ("resize 1 640 tall", "HEIGHT must be an unsigned integer, got 'tall'"),
         ("wait-idle 1 --quiet-ms soon", "--quiet-ms must be an unsigned integer, got 'soon'"),
         ("clipboard-set", "'clipboard-set' needs TEXT"),
         ("spawn --no-isolate", "'spawn' needs PROGRAM"),
@@ -286,7 +312,7 @@ test "usage lists every command once" {
     let usage = cli_usage()
     let wrong: Vec<str> = []
     for name in [
-        "start", "stop", "session-info", "windows", "shot", "type", "key", "click", "scroll", "wait-damage",
+        "start", "stop", "session-info", "windows", "shot", "type", "key", "click", "scroll", "close", "resize", "wait-damage",
         "wait-idle", "wait-window", "clipboard-get", "clipboard-set", "handoff", "resume", "spawn", "record-canvas", "export-script",
         "mcp",
     ] {

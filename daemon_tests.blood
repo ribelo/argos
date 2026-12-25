@@ -122,6 +122,63 @@ priv fn viewer_call(mut d: ArgosDaemon, fd: std.os.Fd, method: str, params_json:
     jsonrpc.parse_response(await_reply(mut d, fd, line)?)?
 }
 
+/// Attaches the connection `fd` as a viewer. Returns the memory file for its frames.
+priv fn viewer_file(mut d: ArgosDaemon, fd: std.os.Fd) -> std.os.Fd
+    needs {
+        std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env,
+        bwl.ScmSys, bwl.SocketIo
+    }
+    fails { ArgosError, std.sys.IoError, std.Malformed, jsonrpc.Error }
+{
+    send_request(fd, 4, "viewer_attach", "{}")?
+    let (rx, files) = (std.bytes.Bytes.new(), Vec.new<i32>())
+    let start = std.sys.Clock.now()
+    while !receive_with_files(fd, mut rx, mut files)? {
+        assert std.sys.Clock.now() - start < REPLY_LIMIT_NS
+        d.step(.Some(20_000_000))?
+    }
+    let state: HumanControlResult = jsonrpc.parse_response(rx.to_str()?)?.decode_result()?
+    assert state.human_attached && files.len() == 1
+    std.os.from_raw(files[0])
+}
+
+/// The pixels that a `viewer_frame` left in `file`.
+priv fn pixels_in(file: std.os.Fd, frame: ViewerFrameResult) -> Vec<u8> needs { bwl.ScmSys } fails { std.os.Errno } {
+    let pixels: Vec<u8> = []
+    pixels.resize_u8(frame.width.to_u64() * frame.height.to_u64() * 4, 0)
+    bwl.scm_pread_exact(file.borrow().raw_fd(), mut pixels, 0)?
+    pixels
+}
+
+/// How many descriptors of this process lead to the same file as `file`, itself included.
+priv fn open_copies(file: std.os.Fd) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let own = std.sys.Fs.stat_fd(file)?.file_id()
+    let found: u64 = 0
+    for entry in std.sys.Fs.list("/proc/self/fd")? {
+        let raw = std.num.parse_u64(entry.name) ?? 0
+        let fd = std.os.from_raw(raw.to_i32())
+        // The one that read the list is closed by now.
+        let stat = try std.sys.Fs.stat_fd(fd)
+        let _ = std.os.into_raw(move fd)
+        if stat is .Ok(seen) && seen.file_id() == own {
+            found += 1
+        }
+    }
+    found
+}
+
+/// What lies in the directory of a session that does not belong there, such as a file with a frame. Applications put
+/// what they like into `wayland`, their own directory.
+priv fn stray_files(runtime_dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stray: Vec<str> = []
+    for entry in std.sys.Fs.list(runtime_dir)? {
+        if !(entry.name is "agent.sock" | "admin.sock" | "events.jsonl" | "profiles" | "wayland") {
+            stray.push(entry.name.clone())
+        }
+    }
+    stray
+}
+
 /// The error code of a call that must fail, or `0` when it succeeded.
 priv fn daemon_error(mut d: ArgosDaemon, method: str, params_json: str) -> i32
     needs {
@@ -410,14 +467,16 @@ test "daemon live: a viewer controls a locked window, and its lock ends with its
             ("pointer", std.json.encode(PointerParams { win_id, kind: "move", x: 40.0, y: 60.0 })),
         ]
         let lock = std.json.encode(HumanControlParams { win_id: .Some(win_id), active: true })
-        let raw_path = std.path.join(dir.path, "frame.rgba")
-        let frame_params = std.json.encode(ViewerFrameParams { win_id, out_path: raw_path.clone() })
+        let frame_params = std.json.encode(ViewerFrameParams { win_id })
         {
             let viewer = std.sys.Unix.connect(d.config.paths.admin_socket)?
             defer std.sys.Net.close_quiet(move viewer)
             std.sys.Net.set_nonblocking(viewer, true)?
-            let state: HumanControlResult = viewer_call(mut d, viewer, "viewer_attach", "{}")?.decode_result()?
-            assert state.human_attached && !state.session_locked
+            assert error_code(viewer_call(mut d, viewer, "viewer_frame", frame_params)?) == -32006
+            let file = viewer_file(mut d, viewer)?
+            defer std.sys.Net.close_quiet(move file)
+            assert std.sys.Fs.stat_fd(file)?.len == bwl.MAX_CANVAS_BYTES && open_copies(file)? == 2
+            assert !d.takeover.session_locked
             let info: SessionInfoResult = daemon_call(mut d, "session_info", "{}")?.decode_result()?
             assert info.human_attached
             let _: HumanControlResult = viewer_call(mut d, viewer, "human_control", lock)?.decode_result()?
@@ -427,12 +486,20 @@ test "daemon live: a viewer controls a locked window, and its lock ends with its
 
             let settled: WindowInfo = viewer_call(mut d, viewer, "wait_idle", idle)?.decode_result()?
             let frame: ViewerFrameResult = viewer_call(mut d, viewer, "viewer_frame", frame_params)?.decode_result()?
-            let pixels = std.sys.Fs.read(raw_path)?
+            let pixels = pixels_in(file, frame)?
             std.sys.Stdio.eprintln("viewer frame: $frame, ${pixels.len()} bytes")
             assert frame.width > 0 && frame.height > 0 && frame.damage_seq == settled.damage_seq
-            assert pixels.len() == frame.width.to_u64() * frame.height.to_u64() * 4
             let shot: ShotResult = daemon_call(mut d, "shot", "{\"win_id\":$win_id}")?.decode_result()?
-            assert hash_rgba_hex(pixels) == shot.pixel_hash
+            assert hash_rgba_hex(pixels) == shot.pixel_hash && stray_files(d.config.paths.runtime_dir)? == []
+
+            // Attaching again brings the same file, which both descriptors show.
+            {
+                let again = viewer_file(mut d, viewer)?
+                defer std.sys.Net.close_quiet(move again)
+                assert open_copies(file)? == 3
+                let _: ViewerFrameResult = viewer_call(mut d, viewer, "viewer_frame", frame_params)?.decode_result()?
+                assert pixels_in(again, frame)? == pixels && pixels_in(file, frame)? == pixels
+            }
 
             // The first press types "a", the second one, under Shift, "A".
             let hashes: Vec<str> = [shot.pixel_hash.clone()]
@@ -448,7 +515,7 @@ test "daemon live: a viewer controls a locked window, and its lock ends with its
                 let _: WindowInfo = viewer_call(mut d, viewer, "wait_damage", damage)?.decode_result()?
                 let _: WindowInfo = viewer_call(mut d, viewer, "wait_idle", idle)?.decode_result()?
                 let next: ViewerFrameResult = viewer_call(mut d, viewer, "viewer_frame", frame_params)?.decode_result()?
-                let hash = hash_rgba_hex(std.sys.Fs.read(raw_path)?)
+                let hash = hash_rgba_hex(pixels_in(file, next)?)
                 std.sys.Stdio.eprintln("viewer key, modifiers $shift: seq $seq -> ${next.damage_seq}")
                 assert next.damage_seq > seq && !hashes.contains(hash)
                 seq = next.damage_seq
@@ -457,8 +524,8 @@ test "daemon live: a viewer controls a locked window, and its lock ends with its
             let no_mods = ViewerModifiersParams { win_id, depressed: 0, latched: 0, locked: 0, group: 0 }
             assert viewer_call(mut d, viewer, "viewer_modifiers", std.json.encode(no_mods))?.is_ok()
 
-            let no_path = std.json.encode(ViewerFrameParams { win_id, out_path: "" })
-            assert error_code(viewer_call(mut d, viewer, "viewer_frame", no_path)?) == -32602
+            let nowhere = std.json.encode(ViewerFrameParams { win_id: 99 })
+            assert error_code(viewer_call(mut d, viewer, "viewer_frame", nowhere)?) == -32001
             let bad_kind = ViewerPointerParams { win_id, kind: "click", local_x: 1.0, local_y: 1.0 }
             assert error_code(viewer_call(mut d, viewer, "viewer_pointer", std.json.encode(bad_kind))?) == -32602
             for kind in ["move", "scroll"] {
@@ -500,9 +567,11 @@ test "daemon live: a viewer controls a locked window, and its lock ends with its
 
             // With SSD negotiated, foot draws borderless at origin (0, 0). Forward a viewer click plus
             // Ctrl+D (evdev 32 with Ctrl modifier 4) twice so `cat` exits and foot unmaps cleanly.
+            assert error_code(viewer_call(mut d, second, "viewer_frame", frame_params)?) == -32006
+            let file = viewer_file(mut d, second)?
+            defer std.sys.Net.close_quiet(move file)
             let frame: ViewerFrameResult = viewer_call(mut d, second, "viewer_frame", frame_params)?.decode_result()?
             assert frame.origin_x == 0 && frame.origin_y == 0
-            assert viewer_call(mut d, second, "viewer_attach", "{}")?.is_ok()
             let button = ViewerPointerParams { win_id, kind: "button", local_x: 40.0, local_y: 40.0 }
             for pressed in [true, false] {
                 let p = std.json.encode(ViewerPointerParams { pressed, ..button.clone() })
@@ -789,11 +858,11 @@ test "daemon: agents cannot act as the human, and human input needs an attached 
             ("viewer_key", std.json.encode(ViewerKeyParams { win_id: 1, key: 30, pressed: true })),
             ("viewer_modifiers", std.json.encode(ViewerModifiersParams { win_id: 1, depressed: 0, latched: 0, locked: 0, group: 0 })),
             ("viewer_pointer", std.json.encode(ViewerPointerParams { win_id: 1, kind: "move", local_x: 1.0, local_y: 1.0 })),
+            ("viewer_frame", std.json.encode(ViewerFrameParams { win_id: 1 })),
         ]
         let admin_only: Vec<(str, str)> = [
             ("viewer_attach", "{}"),
             ("viewer_detach", "{}"),
-            ("viewer_frame", std.json.encode(ViewerFrameParams { win_id: 1, out_path: "/nonexistent/x" })),
             ("human_control", std.json.encode(HumanControlParams { active: true })),
             ("resume", std.json.encode(ResumeParams { win_id: 1 })),
             ("shutdown", "{}"),
@@ -823,6 +892,32 @@ test "daemon: agents cannot act as the human, and human input needs an attached 
                 assert error_code(viewer_call(mut d, viewer, method, params)?) == code
                 assert error_code(admin_call(mut d, method, params)?) == -32006
             }
+        }
+        // The file for frames needs a reply of its own, so nobody attaches in a batch or without wanting a reply.
+        let attach = r#"{"jsonrpc":"2.0","id":1,"method":"viewer_attach"}"#
+        assert exchange_on(mut d, d.config.paths.admin_socket.clone(), "[$attach]", false)?.contains("-32602")
+        let note = r#"{"jsonrpc":"2.0","method":"viewer_attach"}"#
+        assert viewer_call(mut d, viewer, "session_info", "{}")?.is_ok()
+        std.sys.Net.send(viewer, "$note\n")?
+        assert viewer_call(mut d, viewer, "session_info", "{}")?.is_ok()
+        assert !d.takeover.human_attached && d.clients.all({ c => c.frame_fd.is_none() && c.pending_tx_fds.is_empty() })
+
+        // Detaching closes the daemon's end of the file, and so does the end of the connection.
+        {
+            let file = viewer_file(mut d, viewer)?
+            defer std.sys.Net.close_quiet(move file)
+            assert open_copies(file)? == 2 && viewer_call(mut d, viewer, "viewer_detach", "{}")?.is_ok()
+            assert open_copies(file)? == 1
+            let other = {
+                let brief = std.sys.Unix.connect(d.config.paths.admin_socket)?
+                defer std.sys.Net.close_quiet(move brief)
+                std.sys.Net.set_nonblocking(brief, true)?
+                viewer_file(mut d, brief)?
+            }
+            defer std.sys.Net.close_quiet(move other)
+            assert open_copies(other)? == 2 && open_copies(file)? == 1
+            for _ in 0..5 { d.step(.Some(20_000_000))? }
+            assert open_copies(other)? == 1
         }
         // The admin socket serves what agents may ask for as well.
         assert admin_call(mut d, "windows", "{}")?.is_ok() && admin_call(mut d, "session_info", "{}")?.is_ok()
@@ -1430,6 +1525,104 @@ priv fn refused_start(root: str)
     fails { ArgosError }
 {
     ArgosDaemon.close(move test_daemon(root)?)
+}
+
+test "daemon: a file waits with its reply for a client that does not read, and closes with the connection" {
+    provide { std.sys.Unix.Live, std.sys.SystemFs, std.sys.Net.Live, bwl.ScmSys } {
+        for drains in [true, false] {
+            let (near, far) = std.sys.Unix.pair_nonblocking()?
+            defer std.sys.Net.close_quiet(move far)
+            let c = RpcClient {
+                token: 9, fd: std.os.into_raw(move near), rx: std.bytes.Bytes.new(), scanned: 0, tx: std.bytes.Bytes.new(),
+                sent: 0, eof: false, watch: .Requests, is_admin: true, viewer: true, frame_fd: .None, pending_tx_fds: [],
+            }
+            let filler: Vec<u8> = []
+            filler.resize_u8(65_536, 46)
+            while unsent(c) == 0 {
+                c.tx.push_bytes(filler)
+                assert flush(mut c)
+            }
+            // The socket is full. The rest of the filler goes, so that the reply is all that waits.
+            c.tx.clear()
+            c.sent = 0
+            send_frame_file(mut c)?
+            queue_reply(mut c, std.bytes.Bytes.from_vec(move std.bytes.of_str("reply")))
+            assert flush(mut c) && unsent(c) == 6 && c.pending_tx_fds.len() == 1
+            let probe = bwl.scm_dup_cloexec(c.pending_tx_fds[0])?
+            defer std.sys.Net.close_quiet(move probe)
+            assert open_copies(probe)? == 3
+            if drains {
+                let (rx, files) = (std.bytes.Bytes.new(), Vec.new<i32>())
+                for _ in 0..10_000 {
+                    if std.bytes.find_byte(rx, 0, rx.len(), '\n') < rx.len() { break }
+                    let _ = receive_with_files(far, mut rx, mut files)?
+                    assert flush(mut c)
+                }
+                assert unsent(c) == 0 && c.pending_tx_fds.is_empty() && files.len() == 1
+                // The daemon's own, the probe, and the one that arrived.
+                assert open_copies(probe)? == 3
+                close_all(mut files)
+            }
+            close_files(mut c)
+            std.sys.Net.close_quiet(move std.os.from_raw(c.fd))
+            assert open_copies(probe)? == 1
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "daemon live: a window takes a new size and closes when asked, but not while a human controls it" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live
+    } {
+        let dir = socket_dir("z")?
+        defer close_socket_dir(move dir)
+        let d = test_daemon(dir.path)?
+        defer ArgosDaemon.close(move d)
+        let win_id = foot_running(mut d, "exec cat", "sh")?
+        let before = only_window(mut d)?
+        assert before.width == 1280 && before.height == 800
+        let close = std.json.encode(CloseWindowParams { win_id })
+        let resize = std.json.encode(ResizeParams { win_id, width: 640, height: 480 })
+        for (width, height) in [(0u32, 480u32), (640, 0), (4_294_967_295, 480)] {
+            assert daemon_error(mut d, "resize", std.json.encode(ResizeParams { win_id, width, height }))? == -32602
+        }
+        assert daemon_error(mut d, "resize", std.json.encode(ResizeParams { win_id: 99, width: 640, height: 480 }))? == -32001
+        assert daemon_error(mut d, "close_window", std.json.encode(CloseWindowParams { win_id: 99 }))? == -32001
+
+        let lock = std.json.encode(HumanControlParams { win_id: .Some(win_id), active: true })
+        assert admin_call(mut d, "human_control", lock)?.is_ok()
+        assert daemon_error(mut d, "resize", resize)? == -32002
+        assert daemon_error(mut d, "close_window", close)? == -32002
+        step_for(mut d, 500)?
+        let held = only_window(mut d)?
+        assert held.width == 1280 && held.height == 800 && held.damage_seq == before.damage_seq
+        assert admin_call(mut d, "human_control", r#"{"active":false}"#)?.is_ok()
+
+        assert daemon_error(mut d, "resize", resize)? == 0
+        let seq = before.damage_seq
+        while only_window(mut d)?.width != 640 {
+            let damage = std.json.encode(WaitDamageParams { win_id, since_seq: seq })
+            let drawn: WindowInfo = daemon_call(mut d, "wait_damage", damage)?.decode_result()?
+            seq = drawn.damage_seq
+        }
+        let shot: ShotResult = daemon_call(mut d, "shot", std.json.encode(ShotParams { win_id }))?.decode_result()?
+        let img = image.decode(std.enc.base64_decode_vec(shot.base64 ?? "", .Standard)?, image.Caps {})?
+        std.sys.Stdio.eprintln("resized: ${shot.width}x${shot.height}, seq ${before.damage_seq} -> ${shot.damage_seq}")
+        assert shot.width == 640 && shot.height == 480 && img.w == 640 && img.h == 480
+
+        assert daemon_error(mut d, "close_window", close)? == 0
+        let gone = std.json.encode(WaitIdleParams { win_id, quiet_ms: 5000, timeout_ms: 9000 })
+        assert daemon_error(mut d, "wait_idle", gone)? == -32001
+        assert daemon_error(mut d, "close_window", close)? == -32001
+        assert daemon_call(mut d, "windows", "{}")?.decode_result<Vec<WindowInfo>>()? == []
+
+        assert d.flush_journal() == 0
+        let script = export_psychoscript(parse_journal_jsonl(std.sys.Fs.read_text(d.config.paths.journal_path)?)?)
+        assert script.contains("await argos.resize($resize);") && script.contains("await argos.close_window($close);")
+        assert !script.contains("4294967295")
+    }
 }
 
 test "argos links bwl scm_rights FFI cleanly" {

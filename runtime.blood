@@ -116,6 +116,8 @@ pub enum CliCommand {
     Spawn { session: str, socket: Option<str>, isolate_browser: bool, argv: Vec<str> }
     Handoff { session: str, socket: Option<str>, win_id: u64, reason: str, timeout_ms: u64 }
     Resume { session: str, socket: Option<str>, win_id: u64 }
+    CloseWindow { session: str, socket: Option<str>, win_id: u64 }
+    Resize { session: str, socket: Option<str>, win_id: u64, width: u32, height: u32 }
     Attach {
         session: str
         socket: Option<str>

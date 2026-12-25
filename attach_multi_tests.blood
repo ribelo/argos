@@ -49,7 +49,7 @@ test "a dimmed frame is grey, darker than its lights and still opaque" {
 test "a film of an impossible shape, or of nothing, is refused" {
     provide {
         std.sys.Poll.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
-        std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, std.sys.Signals.Live
+        std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, std.sys.Signals.Live, bwl.ScmSys
     } {
         for (width, height, fps) in [(1919u32, 1080u32, 30u32), (1920, 0, 30), (1920, 1080, 0)] {
             let config = RecordCanvasConfig { sessions: [], out_mp4: "/nonexistent/a.mp4", width, height, fps }
@@ -309,6 +309,10 @@ test "live: a session that ends turns grey while the other one stays live and ca
         m.refresh(.None)
 
         assert m.rows.len() == 2 && m.tiles.len() == 2 && m.tiles[0].win_id != m.tiles[1].win_id
+        // The frames came without a file in the sessions' directories.
+        for paths in [s1.clone(), s2.clone()] {
+            assert stray_files(paths.runtime_dir)? == []
+        }
         for at in 0..2 { assert m.rows[at].links.len() == 1 }
         // Row 2 starts below the window of row 1 and the gap.
         assert m.rows[0].y == 0.0 && m.rows[1].y == foot_1.canvas_y + foot_1.height.to_f64() + 64.0
@@ -403,7 +407,7 @@ test "live: a session that ends turns grey while the other one stays live and ca
 }
 
 /// Pumps `m` until the frames of all windows from row `first` on are newer than now.
-priv fn pump_until_news(mut m: MultiSessionScene, first: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net } {
+priv fn pump_until_news(mut m: MultiSessionScene, first: u64) needs { std.sys.Clock, std.sys.Poll, std.sys.Net, bwl.ScmSys } {
     let old = m.tiles.filter({ t => split_scene_id(t.win_id).0 >= first }).map({ t => (t.win_id, t.frame.damage_seq) })
     let end = monotonic_ms() + 10_000
     while m.tiles.any({ t => old.contains((t.win_id, t.frame.damage_seq)) }) {
@@ -422,7 +426,7 @@ priv fn rest_of_frame(began_ns: u64) needs { std.sys.Clock } {
 /// Has the session `paths` of row 0 asked for its windows once its picture is newer than the one `m` shows, and
 /// waits until its reply is there, which `m` does not read yet.
 priv fn await_word_of_news(mut m: MultiSessionScene, paths: SessionPaths)
-    needs { std.sys.Unix, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net }
+    needs { std.sys.Unix, std.sys.Clock, std.sys.Poll, std.sys.Net, bwl.ScmSys }
     fails { ArgosError, std.sys.IoError, jsonrpc.Error }
 {
     let since_seq = m.tiles.filter({ t => t.win_id == scene_id(0, 1) })[0].frame.damage_seq
@@ -571,8 +575,8 @@ test "live: a daemon that stalls holds up neither the camera nor the other sessi
             let info: SessionInfoResult = session_call(paths.rpc_socket, "session_info", "{}")?.decode_result()?
             assert !info.human_attached
         }
-        for entry in std.sys.Fs.list(s2.runtime_dir)? {
-            assert !entry.name.starts_with("frame-")
+        for paths in [s1.clone(), s2.clone()] {
+            assert stray_files(paths.runtime_dir)? == []
         }
         end_session(s1, mut one)?
         end_session(s2, mut two)?
@@ -621,9 +625,7 @@ test "live: record-canvas films two sessions through a storyboard as H.264" {
         for paths in [s1.clone(), s2.clone()] {
             let info: SessionInfoResult = session_call(paths.rpc_socket, "session_info", "{}")?.decode_result()?
             assert !info.human_attached && !session_window(paths)?.human_control
-            for entry in std.sys.Fs.list(paths.runtime_dir)? {
-                assert !entry.name.starts_with("frame-")
-            }
+            assert stray_files(paths.runtime_dir)? == []
         }
 
         // What ffmpeg says about a file it cannot write reaches the caller.

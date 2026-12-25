@@ -88,7 +88,7 @@ priv layer McpBackend.Mock: McpBackend needs { McpCalls, MockSessions } {
                 let status = HandoffStatusResult { win_id: 1, status: "cancelled", human_control: false }
                 jsonrpc.encode_result_into(id, status, mut out)
             }
-            "key" => {
+            "key" | "close_window" | "resize" => {
                 if params_json.contains("\"win_id\":2") {
                     encode_argos_error(id, .HumanControlLocked { win_id: 2 }, mut out)
                 } else {
@@ -142,9 +142,9 @@ priv fn is_tool_error(reply: str) -> bool {
     reply.contains("\"isError\":true")
 }
 
-priv const SESSION_TOOLS: [str; 17] = [
+priv const SESSION_TOOLS: [str; 19] = [
     "spawn", "windows", "shot", "click", "move", "drag", "scroll", "key", "type", "wait_window", "wait_damage", "wait_idle",
-    "clipboard_get", "clipboard_set", "handoff_request", "handoff_wait", "handoff_cancel",
+    "clipboard_get", "clipboard_set", "handoff_request", "handoff_wait", "handoff_cancel", "close_window", "resize",
 ]
 
 test "mcp attached: the catalog neither starts nor stops sessions, and no tool takes one" {
@@ -287,6 +287,38 @@ test "mcp key: a chord splits into its key and modifiers" {
     }
     for chord in ["", "ctrl+", "hyper+a", "a+b", "+a", "ctrl++a"] {
         assert (try parse_chord(chord)).is_err()
+    }
+}
+
+test "mcp close_window and resize reach the agent socket, and what a human controls is a tool error" {
+    provide { McpCalls.Memory, MockSessions.Memory, McpBackend.Mock } {
+        let config = attached_config()
+        let session = ready_session(config)?
+        for (tool, args, call) in [
+            ("close_window", r#"{"win_id":1}"#, r#"s1 close_window {"win_id":1}"#),
+            ("resize", r#"{"win_id":1,"width":640,"height":480}"#, r#"s1 resize {"win_id":1,"width":640,"height":480}"#),
+        ] {
+            assert mcp_tool(config, mut session, tool, args).contains("\"ok\":true")
+            assert McpCalls.take() == [call.clone()]
+            let locked = mcp_tool(config, mut session, tool, args.replace("\"win_id\":1", "\"win_id\":2"))
+            assert is_tool_error(locked) && locked.contains("window 2 is under human control")
+            McpCalls.take()
+        }
+        for (tool, args) in [
+            ("close_window", "{}"), ("close_window", r#"{"win_id":1,"force":true}"#), ("resize", r#"{"win_id":1,"width":640}"#),
+            ("resize", r#"{"win_id":1,"width":-1,"height":2}"#),
+        ] {
+            assert is_tool_error(mcp_tool(config, mut session, tool, args))
+        }
+        assert McpCalls.take().is_empty()
+
+        let own = McpServerConfig {}
+        let own_session = ready_session(own)?
+        mcp_tool(own, mut own_session, "session_start", "{}")
+        mcp_tool(own, mut own_session, "session_start", "{}")
+        assert is_tool_error(mcp_tool(own, mut own_session, "close_window", r#"{"win_id":1}"#))
+        assert !is_tool_error(mcp_tool(own, mut own_session, "close_window", r#"{"session":"mcp-2","win_id":1}"#))
+        assert McpCalls.take() == [r#"mcp-2 close_window {"win_id":1}"#]
     }
 }
 

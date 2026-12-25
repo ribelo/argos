@@ -252,12 +252,25 @@ pub struct SessionInfoResult {
     pub human_attached: bool
 }
 
-/// Parameters for `viewer_frame`: fast raw RGBA8 capture for `argos attach` (no PNG/base64 overhead).
-@derive(std.Json, std.Eq, std.Show)
+/// Parameters for `close_window`: politely asks the client to close `win_id` (`xdg_toplevel.close`).
+@derive(Copy, std.Json, std.Eq, std.Show)
+pub struct CloseWindowParams {
+    pub win_id: u64
+}
+
+/// Parameters for `resize`: configures `win_id` to a new logical width and height (`xdg_toplevel.configure`).
+@derive(Copy, std.Json, std.Eq, std.Show)
+pub struct ResizeParams {
+    pub win_id: u64
+    pub width: u32
+    pub height: u32
+}
+
+/// Parameters for `viewer_frame`: raw RGBA8 capture written at offset 0 of the viewer connection's
+/// sparse memfd (received once via `SCM_RIGHTS` on `viewer_attach`).
+@derive(Copy, std.Json, std.Eq, std.Show)
 pub struct ViewerFrameParams {
     pub win_id: u64
-    /// Destination path for tightly packed straight RGBA8 pixels (`width * height * 4` bytes).
-    pub out_path: str
     /// Include active `xdg_popup`s and subsurfaces in the captured frame.
     pub include_popups: bool = true
 }

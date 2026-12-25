@@ -50,6 +50,8 @@ pub service WindowBackend {
     fn inject_pointer(params: PointerParams) fails { ArgosError }
     fn clipboard_get(mime: str) -> ClipboardResult fails { ArgosError }
     fn clipboard_set(mime: str, text: str) fails { ArgosError }
+    fn close_window(win_id: WinId) fails { ArgosError }
+    fn resize_window(win_id: WinId, width: u32, height: u32) fails { ArgosError }
 }
 
 /// Isolated process spawning and teardown boundary for `argos spawn` and session cleanup.

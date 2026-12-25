@@ -257,7 +257,7 @@ priv fn replay_journal(records: [JournalRecord], mut dispatcher: ArgosDispatcher
 /// Whether `method` is an `argos.*` host tool a script may call.
 priv fn is_script_method(method: str) -> bool {
     match method {
-        "windows" | "shot" | "type" | "key" | "pointer" => true
+        "windows" | "shot" | "type" | "key" | "pointer" | "close_window" | "resize" => true
         "wait_damage" | "wait_idle" | "wait_window" => true
         "clipboard_get" | "clipboard_set" | "spawn" | "human_control" | "session_info" => true
         "handoff" | "handoff_request" | "handoff_wait" | "handoff_cancel" => true

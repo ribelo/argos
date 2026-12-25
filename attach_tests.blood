@@ -304,6 +304,8 @@ test "attach live: argos in argos shows foot and Chrome, takes a window over, an
             assert count_color(overview, 0xe6, 0x98, 0x75) == 0
             let during: SessionInfoResult = n.respond(.Inner, "session_info", "{}")?.decode_result()?
             assert during.human_attached
+            // The viewer got its pixels without a file in the session's directory.
+            assert stray_files(n.inner.config.paths.runtime_dir)? == []
 
             // Where the viewer's fitted overview shows the middle of foot.
             let windows: Vec<WindowInfo> = n.respond(.Inner, "windows", "{}")?.decode_result()?
@@ -389,9 +391,7 @@ test "attach live: argos in argos shows foot and Chrome, takes a window over, an
             std.sys.Stdio.eprintln("missing window: status $status, $message")
             assert status == "1" && message.contains("999")
 
-            for entry in std.sys.Fs.list(n.inner.config.paths.runtime_dir)? {
-                assert !entry.name.starts_with("frame-")
-            }
+            assert stray_files(n.inner.config.paths.runtime_dir)? == []
             let journal = std.sys.Fs.read_text(n.inner.config.paths.journal_path)?
             let polls: u64 = 0
             for line in journal.lines() {
@@ -403,6 +403,72 @@ test "attach live: argos in argos shows foot and Chrome, takes a window over, an
             assert !std.sys.Fs.exists(socket)?
         }
         assert await_true(5_000) { processes_naming(dir.path)? == 0 }?
+    }
+}
+
+/// Attaches to a daemon that answers with `line` and `files` copies of one file. Returns the outcome and how many copies
+/// of the file are open then, the one that was returned included.
+priv fn attach_to(line: str, files: u64) -> (Result<(), ArgosError>, u64)
+    needs { std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, bwl.ScmSys }
+    fails { std.sys.IoError, std.os.Errno }
+{
+    let (near, far) = std.sys.Unix.pair_nonblocking()?
+    defer std.sys.Net.close_quiet(move near)
+    defer std.sys.Net.close_quiet(move far)
+    let file = bwl.memfd_alloc_bytes(c"argos-test-frame", 4096)?
+    defer std.sys.Net.close_quiet(move file)
+    let fds: Vec<i32> = []
+    for _ in 0..files { fds.push(file.borrow().raw_fd()) }
+    bwl.scm_send_raw(far.borrow().raw_fd(), std.bytes.of_str(line), fds)?
+    std.sys.Net.shutdown_write(far)?
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    std.sys.Poll.register_fd(mut poller, near.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    match move (try attach_viewer(near, mut poller, 1)) {
+        .Ok(got) => {
+            defer std.sys.Net.close_quiet(move got)
+            (.Ok(()), open_copies(got)?)
+        }
+        .Err(e) => (.Err(e), open_copies(file)?)
+    }
+}
+
+test "attach: the reply must bring the file for frames, and no other file stays open" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.SystemFs, bwl.ScmSys } {
+        let good = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"human_attached\":true,\"session_locked\":false}}\n"
+        let refused = "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32006,\"message\":\"no\"}}\n"
+        assert attach_to(good, 1)? == (.Ok(()), 2)
+        // Up to four fit in one message, and more are a failure of their own.
+        assert attach_to(good, 3)? == (.Ok(()), 2)
+        for (line, files) in [(good.clone(), 0u64), (good, 5), (refused, 1), ("nonsense\n", 2), ("half a line", 1)] {
+            let (outcome, copies) = attach_to(line, files)?
+            assert outcome is .Err(.BackendError { .. }) && copies == 1
+        }
+    }
+}
+
+/// The reply to a `viewer_frame` of window 1.
+priv fn frame_reply(width: u32, height: u32) -> jsonrpc.Response fails { jsonrpc.Error } {
+    let result = ViewerFrameResult { win_id: 1, width, height, origin_x: -3, origin_y: 4, damage_seq: 7 }
+    jsonrpc.parse_response("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":${std.json.encode(result)}}")?
+}
+
+test "attach: a frame is read into the buffer of the last one, and one of an impossible size is refused" {
+    provide { std.sys.Net.Live, bwl.ScmSys } {
+        let file = bwl.memfd_alloc_bytes(c"argos-test-frame", 64)?
+        defer std.sys.Net.close_quiet(move file)
+        let fd = file.borrow().raw_fd()
+        bwl.scm_pwrite_exact(fd, [1, 2, 3, 4, 5, 6, 7, 8], 0)?
+        let frame = CapturedFrame { width: 1, height: 1, damage_seq: 1, rgba: [9, 9, 9, 9] }
+        assert read_frame(frame_reply(2, 1)?, 1, fd, mut frame)? == .Some((-3, 4))
+        assert (frame.width, frame.height, frame.damage_seq) == (2, 1, 7) && frame.rgba == [1, 2, 3, 4, 5, 6, 7, 8]
+        assert (try read_frame(frame_reply(4_294_967_295, 4_294_967_295)?, 1, fd, mut frame)) is .Err(.BackendError { .. })
+        assert (try read_frame(frame_reply(4096, 4097)?, 1, fd, mut frame)) is .Err(.BackendError { .. })
+        let gone = jsonrpc.parse_response(r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"window 1 not found"}}"#)?
+        assert read_frame(gone, 1, fd, mut frame)? is .None && frame.width == 2 && frame.rgba.len() == 8
+        // A file shorter than the frame fails the read, and leaves a frame that can still be drawn.
+        assert (try read_frame(frame_reply(8, 8)?, 1, fd, mut frame)) is .Err(.BackendError { .. })
+        assert frame.rgba.len() == 8 * 8 * 4 && frame.width == 8
     }
 }
 

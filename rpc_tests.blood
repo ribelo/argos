@@ -47,6 +47,14 @@ priv layer WindowBackend.Mock: WindowBackend needs { RpcCalls } {
         ClipboardResult { mime: mime.clone(), text: "zażółć", available_mimes: [mime.clone()] }
     }
     fn clipboard_set(mime: str, text: str) fails { ArgosError } { RpcCalls.add("clipboard $mime $text") }
+    fn close_window(win_id: WinId) fails { ArgosError } {
+        check_mock_window(win_id)?
+        RpcCalls.add("close ${win_id.raw}")
+    }
+    fn resize_window(win_id: WinId, width: u32, height: u32) fails { ArgosError } {
+        check_mock_window(win_id)?
+        RpcCalls.add("resize ${win_id.raw} ${width}x$height")
+    }
 }
 
 priv layer ProcessSpawner.Mock: ProcessSpawner needs { RpcCalls } {
@@ -303,6 +311,28 @@ test "takeover of a window blocks agent input there only, and release restores i
         assert call_code(mut d, "human_control", r#"{"win_id":1,"active":false}"#)? == 0
         assert window_1_input_codes(mut d)? == [0, 0, 0]
         assert RpcCalls.take() == ["text 1 hi", "key 1 ctrl l tap", "pointer 1 click left"]
+    }
+}
+
+test "close_window and resize reach the window, unless a human controls it" {
+    provide { RpcCalls.Memory, WindowBackend.Mock, ProcessSpawner.Mock, std.sys.MemFs } {
+        let d = test_dispatcher()
+        let (close, resize) = (r#"{"win_id":1}"#, r#"{"win_id":1,"width":640,"height":480}"#)
+        assert call_code(mut d, "resize", resize)? == 0 && call_code(mut d, "close_window", close)? == 0
+        assert RpcCalls.take() == ["resize 1 640x480", "close 1"]
+        for bad in [r#"{"win_id":1,"width":0,"height":480}"#, r#"{"win_id":1,"width":640,"height":0}"#, r#"{"win_id":1,"width":640}"#] {
+            assert call_code(mut d, "resize", bad)? == -32602
+        }
+        assert call_code(mut d, "close_window", "{}")? == -32602
+        assert call_code(mut d, "close_window", r#"{"win_id":9}"#)? == -32001
+        assert call_code(mut d, "resize", r#"{"win_id":9,"width":1,"height":1}"#)? == -32001
+
+        assert call_code(mut d, "human_control", r#"{"win_id":1,"active":true}"#)? == 0
+        assert call_code(mut d, "resize", resize)? == -32002 && call_code(mut d, "close_window", close)? == -32002
+        assert RpcCalls.take().is_empty()
+        assert call_code(mut d, "close_window", r#"{"win_id":2}"#)? == 0
+        assert call_code(mut d, "human_control", r#"{"win_id":1,"active":false}"#)? == 0
+        assert call_code(mut d, "close_window", close)? == 0 && RpcCalls.take() == ["close 2", "close 1"]
     }
 }
 

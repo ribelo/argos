@@ -110,6 +110,11 @@ priv struct RpcClient {
     is_admin: bool
     /// Whether a human watches through this connection, from `viewer_attach` on.
     viewer: bool
+    /// The memory file into which `viewer_frame` writes pixels, which the viewer got with the reply to
+    /// `viewer_attach`. Owned, and there exactly as long as `viewer` is set.
+    frame_fd: Option<i32>
+    /// Files that go out with the next byte of `tx`. Owned, and closed once they are sent.
+    pending_tx_fds: Vec<i32>
 }
 
 /// A wait and the time it was given, which human input grants a `handoff` anew.
@@ -326,7 +331,8 @@ pub fn ArgosDaemon.close(move d: ArgosDaemon)
     let _ = d.flush_journal()
     let ArgosDaemon { config, poller, compositor, spawner, agent_listener, admin_listener, clients, .. } = move d
     LiveSpawner.close(move spawner)
-    for client in clients {
+    for client in mut clients {
+        close_files(mut client)
         std.sys.Net.close_quiet(move std.os.from_raw(client.fd))
     }
     std.sys.Net.close_quiet(move agent_listener)
@@ -699,6 +705,8 @@ priv fn ArgosDaemon.accept_clients(mut d: ArgosDaemon, is_admin: bool) needs { s
             watch: .Requests,
             is_admin,
             viewer: false,
+            frame_fd: .None,
+            pending_tx_fds: [],
         })
     }
 }
@@ -720,9 +728,17 @@ priv fn receive(mut c: RpcClient) -> bool needs { std.sys.Net } {
 }
 
 /// Sends what the socket takes now. Returns `false` when the connection failed.
-priv fn flush(mut c: RpcClient) -> bool needs { std.sys.Net } {
+priv fn flush(mut c: RpcClient) -> bool needs { std.sys.Net, bwl.ScmSys } {
     let fd = std.os.from_raw(c.fd)
     defer { let _ = std.os.into_raw(move fd) }
+    if unsent(c) > 0 && !c.pending_tx_fds.is_empty() {
+        // The files travel with the first byte the socket takes; the rest goes out as usual.
+        let sent = bwl.scm_send_raw(c.fd, c.tx.view_range(c.sent, c.tx.len()), c.pending_tx_fds) catch {
+            e => return e.code == std.os.EAGAIN
+        }
+        c.sent += sent
+        close_all(mut c.pending_tx_fds)
+    }
     while unsent(c) > 0 {
         let sent = std.sys.Net.send_from(fd, c.tx, c.sent) catch { e => return e.kind is .WouldBlock }
         c.sent += sent
@@ -730,6 +746,46 @@ priv fn flush(mut c: RpcClient) -> bool needs { std.sys.Net } {
     c.tx.clear()
     c.sent = 0
     true
+}
+
+/// Closes and forgets the files `fds`.
+priv fn close_all(mut fds: Vec<i32>) needs { std.sys.Net } {
+    for fd in fds {
+        std.sys.Net.close_quiet(move std.os.from_raw(fd))
+    }
+    fds.clear()
+}
+
+/// Closes the file the viewer's frames go to, if there is one.
+priv fn close_frame_file(mut c: RpcClient) needs { std.sys.Net } {
+    if c.frame_fd.take() is .Some(fd) {
+        std.sys.Net.close_quiet(move std.os.from_raw(fd))
+    }
+}
+
+/// Closes every file the connection owns but its socket.
+priv fn close_files(mut c: RpcClient) needs { std.sys.Net } {
+    close_frame_file(mut c)
+    close_all(mut c.pending_tx_fds)
+}
+
+/// Has the reply to `viewer_attach` carry the file for the viewer's frames, which is made on the first attach. A
+/// viewer that attaches again gets the same file.
+priv fn send_frame_file(mut c: RpcClient) needs { bwl.ScmSys } fails { ArgosError } {
+    try {
+        let file = match c.frame_fd {
+            .Some(fd) => fd
+            .None => {
+                // Sparse, so it takes only as much memory as the largest frame.
+                let fd = std.os.into_raw(move bwl.memfd_alloc_bytes(c"argos-viewer-frame", bwl.MAX_CANVAS_BYTES)?)
+                c.frame_fd = .Some(fd)
+                fd
+            }
+        }
+        c.pending_tx_fds.push(std.os.into_raw(move bwl.scm_dup_cloexec(file)?))
+    } catch {
+        std.os.Errno { code } => fail io_error("make a file for frames", std.sys.io_of(code, ""))
+    }
 }
 
 /// Takes the next whole line out of `rx`, without its newline.
@@ -820,6 +876,9 @@ priv fn ArgosDaemon.drop_client(mut d: ArgosDaemon, fd: i32)
     needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock }
 {
     let was_viewer = d.clients.find_index({ c => c.fd == fd && c.viewer }).is_some()
+    if d.clients.find_index({ c => c.fd == fd }) is .Some(at) {
+        close_files(mut d.clients[at])
+    }
     // Closing ends the registration too.
     std.sys.Poll.deregister(mut d.poller, fd) ?? ()
     std.sys.Net.close_quiet(move std.os.from_raw(fd))
@@ -928,19 +987,19 @@ priv fn wait_deadline(timeout_ms: u64) -> u64 needs { std.sys.Clock } {
     monotonic_ms().saturating_add(timeout_ms).saturating_add(pad)
 }
 
-/// Refuses what the connection on `fd` may not ask for. Agents never act as the human, and input of the
-/// human needs a viewer, whose end releases its locks.
+/// Refuses what the connection on `fd` may not ask for. Agents never act as the human. Input of the human needs a
+/// viewer, whose end releases its locks, and so do frames, which go to the viewer's own file.
 priv fn ArgosDaemon.authorize(d: ArgosDaemon, fd: i32, method: str) fails { ArgosError } {
-    let viewer_input = method is "viewer_key" | "viewer_modifiers" | "viewer_pointer"
-    let admin_only = viewer_input
-        || method is "viewer_attach" | "viewer_detach" | "viewer_frame" | "human_control" | "resume" | "shutdown"
+    let viewer_only = method is "viewer_frame" | "viewer_key" | "viewer_modifiers" | "viewer_pointer"
+    let admin_only = viewer_only
+        || method is "viewer_attach" | "viewer_detach" | "human_control" | "resume" | "shutdown"
     if !admin_only {
         return
     }
     if !d.clients.any({ c => c.fd == fd && c.is_admin }) {
         fail .Unauthorized { detail: "'$method' is only served on the admin socket" }
     }
-    if viewer_input && !d.clients.any({ c => c.fd == fd && c.viewer }) {
+    if viewer_only && !d.clients.any({ c => c.fd == fd && c.viewer }) {
         fail .Unauthorized { detail: "'$method' needs 'viewer_attach' on the same connection" }
     }
 }
@@ -1004,7 +1063,7 @@ priv fn ArgosDaemon.handle_payload(mut d: ArgosDaemon, fd: i32, payload: std.byt
 }
 
 /// Appends the response of one payload item of the client on `fd` to `out`. `may_wait` allows an answer
-/// that comes later, which the one reply of a batch cannot hold.
+/// that comes later or with a file, which the one reply of a batch cannot hold.
 priv fn ArgosDaemon.handle_live_item(
     mut d: ArgosDaemon,
     fd: i32,
@@ -1042,7 +1101,10 @@ priv fn ArgosDaemon.run_request(
     let outcome: Result<Handled, ArgosError> = try {
         d.authorize(fd, req.method)?
         // Refused before it runs, because a handoff that nobody waits for would never end.
-        if !may_wait && req.method is "wait_damage" | "wait_idle" | "wait_window" | "handoff" | "handoff_wait" {
+        // The file that `viewer_attach` answers with needs a reply of its own to travel with.
+        let needs_own_reply = req.method is "wait_damage" | "wait_idle" | "wait_window" | "handoff" | "handoff_wait"
+            | "viewer_attach"
+        if !may_wait && needs_own_reply {
             fail ArgosError.InvalidParams { detail: "'${req.method}' cannot run in a batch or as a notification" }
         }
         let handled = d.dispatch(fd, req, mut reply)?
@@ -1111,6 +1173,19 @@ priv fn ArgosDaemon.dispatch(mut d: ArgosDaemon, fd: i32, req: jsonrpc.Request, 
             let window = d.input_window(p.win_id)?
             check_pointer(p)?
             d.send_pointer(window, p)?
+            jsonrpc.encode_result_null_into(req.id, mut out)
+        }
+        "close_window" => {
+            let p: CloseWindowParams = decode_params(req)?
+            let window = d.input_window(p.win_id)?
+            d.compositor.close_window(window.surface) catch { e => fail compositor_error(p.win_id, e) }
+            jsonrpc.encode_result_null_into(req.id, mut out)
+        }
+        "resize" => {
+            let p: ResizeParams = decode_params(req)?
+            check_resize(p)?
+            let window = d.input_window(p.win_id)?
+            d.compositor.resize_window(window.surface, p.width, p.height) catch { e => fail compositor_error(p.win_id, e) }
             jsonrpc.encode_result_null_into(req.id, mut out)
         }
         "clipboard_get" => {
@@ -1182,16 +1257,22 @@ priv fn ArgosDaemon.dispatch(mut d: ArgosDaemon, fd: i32, req: jsonrpc.Request, 
             jsonrpc.encode_result_into(req.id, d.window_info(d.window(p.win_id)?)?, mut out)
         }
         "viewer_attach" => {
+            if d.clients.find_index({ c => c.fd == fd }) is .Some(at) {
+                send_frame_file(mut d.clients[at])?
+            }
             d.set_viewer(fd, true)
             jsonrpc.encode_result_into(req.id, d.control_state(), mut out)
         }
         "viewer_detach" => {
+            if d.clients.find_index({ c => c.fd == fd }) is .Some(at) {
+                close_frame_file(mut d.clients[at])
+            }
             d.set_viewer(fd, false)
             jsonrpc.encode_result_into(req.id, d.control_state(), mut out)
         }
         "viewer_frame" => {
             let p: ViewerFrameParams = decode_params(req)?
-            jsonrpc.encode_result_into(req.id, d.write_viewer_frame(p)?, mut out)
+            jsonrpc.encode_result_into(req.id, d.write_viewer_frame(fd, p)?, mut out)
         }
         "viewer_key" => {
             let p: ViewerKeyParams = decode_params(req)?
@@ -1415,21 +1496,21 @@ priv fn ArgosDaemon.capture_shot(mut d: ArgosDaemon, p: ShotParams) -> ShotResul
     shot
 }
 
-/// Writes the raw pixels of one window to `p.out_path`, replacing the file whole so that a viewer never
-/// reads half a frame.
-priv fn ArgosDaemon.write_viewer_frame(mut d: ArgosDaemon, p: ViewerFrameParams) -> ViewerFrameResult
-    needs { std.sys.Fs, bwl.ScmSys }
+/// Writes the raw pixels of one window to the start of the file that the viewer on `fd` holds as well. The viewer
+/// reads them before it asks for the next frame, so it never sees half a one.
+priv fn ArgosDaemon.write_viewer_frame(mut d: ArgosDaemon, fd: i32, p: ViewerFrameParams) -> ViewerFrameResult
+    needs { bwl.ScmSys }
     fails { ArgosError }
 {
-    if p.out_path.is_empty() {
-        fail .InvalidParams { detail: "out_path is empty" }
-    }
+    let attached = d.clients.find_index({ c => c.fd == fd && c.frame_fd.is_some() })
+    let file: Option<i32> = if attached is .Some(at) { d.clients[at].frame_fd } else { .None }
+    let .Some(frame_fd) = file else { fail .Unauthorized { detail: "'viewer_frame' needs 'viewer_attach'" } }
     let window = d.window(p.win_id)?
     let captured = d.compositor.capture_window(window.surface, p.include_popups) catch {
         e => fail compositor_error(p.win_id, e)
     }
-    std.sys.Fs.write(p.out_path, captured.canvas.rgba) catch {
-        e => fail io_error("write frame to '${p.out_path}'", e)
+    bwl.scm_pwrite_exact(frame_fd, captured.canvas.rgba, 0) catch {
+        std.os.Errno { code } => fail io_error("hand over a frame", std.sys.io_of(code, ""))
     }
     let (origin_x, origin_y) = (captured.origin_x, captured.origin_y)
     if d.window_of_surface(window.surface) is .Some(at) {

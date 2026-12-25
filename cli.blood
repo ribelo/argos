@@ -22,6 +22,8 @@ pub fn cli_usage() -> str {
       key WIN_ID KEY [--mods MOD,MOD] [--action tap|down|up]
       click WIN_ID X Y [--button left|right|middle]
       scroll WIN_ID X Y DX DY
+      close WIN_ID
+      resize WIN_ID WIDTH HEIGHT
       wait-damage WIN_ID [--since-seq SEQ] [--timeout-ms MS]
       wait-idle WIN_ID [--quiet-ms MS] [--timeout-ms MS]
       wait-window [--app-id TEXT] [--title TEXT] [--timeout-ms MS]
@@ -139,6 +141,20 @@ priv fn parse_command(mut scan: CliScan, name: str) -> CliCommand fails { ArgosE
                 y: parse_number("Y", scan.operands[3])?,
                 dx: parse_number("DX", scan.operands[4])?,
                 dy: parse_number("DY", scan.operands[5])?,
+            }
+        }
+        "close" => {
+            check_operands(scan, ["WIN_ID"])?
+            .CloseWindow { session, socket, win_id: parse_count("WIN_ID", scan.operands[1])? }
+        }
+        "resize" => {
+            check_operands(scan, ["WIN_ID", "WIDTH", "HEIGHT"])?
+            .Resize {
+                session,
+                socket,
+                win_id: parse_count("WIN_ID", scan.operands[1])?,
+                width: parse_positive("WIDTH", scan.operands[2])?,
+                height: parse_positive("HEIGHT", scan.operands[3])?,
             }
         }
         "wait-damage" => {
@@ -364,6 +380,15 @@ priv fn parse_count(name: str, text: str) -> u64 fails { ArgosError } {
     }
 }
 
+/// Parses a size or a rate, which fits the 32-bit signed integers of Wayland and is not zero.
+priv fn parse_positive(name: str, text: str) -> u32 fails { ArgosError } {
+    let value = parse_count(name, text)?
+    if value == 0 || value > std.i32.MAX.to_u64() {
+        fail .InvalidParams { detail: "$name must be from 1 to ${std.i32.MAX}, got '$value'" }
+    }
+    value.to_u32()
+}
+
 priv fn parse_number(name: str, text: str) -> f64 fails { ArgosError } {
     let value = std.num.parse_f64(text) catch {
         _ => fail .InvalidParams { detail: "$name must be a number, got '$text'" }
@@ -416,11 +441,10 @@ priv fn take_count(mut scan: CliScan, option: str, fallback: u64) -> u64 fails {
 }
 
 priv fn take_positive(mut scan: CliScan, option: str, fallback: u32) -> u32 fails { ArgosError } {
-    let value = take_count(mut scan, option, fallback.to_u64())?
-    if value == 0 || value > std.i32.MAX.to_u64() {
-        fail .InvalidParams { detail: "$option must be from 1 to ${std.i32.MAX}, got '$value'" }
+    match scan.options.remove(option) {
+        .Some(text) => parse_positive(option, text)?
+        .None => fallback
     }
-    value.to_u32()
 }
 
 priv fn take_choice(mut scan: CliScan, option: str, fallback: str, choices: [str]) -> str fails { ArgosError } {
@@ -492,6 +516,8 @@ pub fn build_cli_rpc_request(cmd: CliCommand) -> Option<(str, str)> fails { Argo
         .Scroll { win_id, x, y, dx, dy, .. } => {
             encode_pointer(PointerParams { win_id, kind: "scroll", x, y, dx, dy })?
         }
+        .CloseWindow { win_id, .. } => .Some(("close_window", std.json.encode(CloseWindowParams { win_id })))
+        .Resize { win_id, width, height, .. } => .Some(("resize", std.json.encode(ResizeParams { win_id, width, height })))
         .WaitDamage { win_id, since_seq, timeout_ms, .. } => {
             .Some(("wait_damage", std.json.encode(WaitDamageParams { win_id, since_seq, timeout_ms })))
         }

@@ -237,6 +237,19 @@ priv fn dispatch(mut d: ArgosDispatcher, req: jsonrpc.Request, mut out: std.byte
             WindowBackend.inject_pointer(p)?
             jsonrpc.encode_result_null_into(req.id, mut out)
         }
+        "close_window" => {
+            let p: CloseWindowParams = decode_params(req)?
+            d.takeover.check_agent_input(p.win_id)?
+            WindowBackend.close_window(WinId { raw: p.win_id })?
+            jsonrpc.encode_result_null_into(req.id, mut out)
+        }
+        "resize" => {
+            let p: ResizeParams = decode_params(req)?
+            check_resize(p)?
+            d.takeover.check_agent_input(p.win_id)?
+            WindowBackend.resize_window(WinId { raw: p.win_id }, p.width, p.height)?
+            jsonrpc.encode_result_null_into(req.id, mut out)
+        }
         "clipboard_get" => {
             let p: ClipboardGetParams = if req.params is .None { ClipboardGetParams {} } else { decode_params(req)? }
             jsonrpc.encode_result_into(req.id, WindowBackend.clipboard_get(p.mime)?, mut out)
@@ -383,6 +396,12 @@ priv fn check_key(p: KeyParams) fails { ArgosError } {
     match p.action {
         "tap" | "down" | "up" => ()
         _ => fail .InvalidParams { detail: "unknown key action '${p.action}'" }
+    }
+}
+
+priv fn check_resize(p: ResizeParams) fails { ArgosError } {
+    if p.width == 0 || p.height == 0 {
+        fail .InvalidParams { detail: "a window cannot be ${p.width}x${p.height}" }
     }
 }
 

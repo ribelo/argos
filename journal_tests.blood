@@ -48,6 +48,14 @@ priv layer WindowBackend.JournalMock(tint: u8): WindowBackend needs { JournalInp
     }
     fn clipboard_get(mime: str) -> ClipboardResult fails { ArgosError } { fail .Timeout { op: "clipboard_get" } }
     fn clipboard_set(mime: str, text: str) fails { ArgosError } { JournalInputs.add("clipboard $text") }
+    fn close_window(win_id: WinId) fails { ArgosError } {
+        check_journal_window(win_id)?
+        JournalInputs.add("close")
+    }
+    fn resize_window(win_id: WinId, width: u32, height: u32) fails { ArgosError } {
+        check_journal_window(win_id)?
+        JournalInputs.add("resize ${width}x$height")
+    }
 }
 
 priv layer ProcessSpawner.JournalMock: ProcessSpawner needs { JournalInputs } {
@@ -184,11 +192,13 @@ test "the SessionJournal file layer reads empty, then what was appended" {
     }
 }
 
-priv const SESSION_ACTIONS: [(str, str); 4] = [
+priv const SESSION_ACTIONS: [(str, str); 6] = [
     ("spawn", r#"{"argv":["foot","-e","sh"]}"#),
     ("type", r#"{"win_id":7,"text":"cześć"}"#),
     ("pointer", r#"{"win_id":7,"kind":"click","x":12.5,"y":3.0}"#),
     ("clipboard_set", r#"{"text":"skopiowane"}"#),
+    ("resize", r#"{"win_id":7,"width":640,"height":480}"#),
+    ("close_window", r#"{"win_id":7}"#),
 ]
 
 /// Runs the session live, journalling each action and a final keyframe, and returns `events.jsonl`.
@@ -227,8 +237,8 @@ test "a recorded session replays deterministically and a mutated frame is a mism
     let jsonl = provide { std.sys.MemFs, JournalInputs.Memory, WindowBackend.JournalMock(0), ProcessSpawner.JournalMock } {
         record_live_session()?
     }
-    let clean = ReplayReport { actions_replayed: 4, sync_waits_matched: 0, keyframes_verified: 1, keyframe_mismatches: 0 }
-    let inputs = ["spawn foot -e sh", "text cześć", "pointer click 12.5 3.0", "clipboard skopiowane"]
+    let clean = ReplayReport { actions_replayed: 6, sync_waits_matched: 0, keyframes_verified: 1, keyframe_mismatches: 0 }
+    let inputs = ["spawn foot -e sh", "text cześć", "pointer click 12.5 3.0", "clipboard skopiowane", "resize 640x480", "close"]
     for _ in 0..2 {
         let (report, got) = replay_fresh(jsonl, 0, true)?
         assert report == clean
@@ -236,10 +246,10 @@ test "a recorded session replays deterministically and a mutated frame is a mism
     }
 
     let (mutated, _) = replay_fresh(jsonl, 1, true)?
-    assert mutated == ReplayReport { actions_replayed: 4, sync_waits_matched: 0, keyframes_verified: 0, keyframe_mismatches: 1 }
+    assert mutated == ReplayReport { actions_replayed: 6, sync_waits_matched: 0, keyframes_verified: 0, keyframe_mismatches: 1 }
 
     let (unverified, _) = replay_fresh(jsonl, 1, false)?
-    assert unverified == ReplayReport { actions_replayed: 4, sync_waits_matched: 0, keyframes_verified: 0, keyframe_mismatches: 0 }
+    assert unverified == ReplayReport { actions_replayed: 6, sync_waits_matched: 0, keyframes_verified: 0, keyframe_mismatches: 0 }
 }
 
 /// Replays one action followed by a good one; returns the failure code and the inputs that got through.
@@ -286,6 +296,8 @@ test "export turns a session into awaited argos calls and comments" {
         await argos.type({"win_id":7,"text":"cześć"});
         await argos.pointer({"win_id":7,"kind":"click","x":12.5,"y":3.0});
         await argos.clipboard_set({"text":"skopiowane"});
+        await argos.resize({"win_id":7,"width":640,"height":480});
+        await argos.close_window({"win_id":7});
         // event: window_mapped win_id=7 {"app_id":"foot"}
         // event: keyframe win_id=7 damage_seq=4 expected pixel_hash=00ff
         await argos.wait_idle({"win_id":7});

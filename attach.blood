@@ -26,6 +26,8 @@ priv linear struct ViewerLink {
     next_id: i64
     /// The keys the human holds down, each with the ID of its window.
     held_keys: Vec<(u64, u32)>
+    /// The memory file into which the daemon writes frames, from [[ViewerLink.attach]] on.
+    frame_fd: Option<std.os.Fd>
 }
 
 /// What the viewer shows.
@@ -39,8 +41,6 @@ priv struct ViewerScene {
     tiles: Vec<CanvasTileFrame>
     /// Where the corner of each window's frame lies on its root surface.
     origins: Map<u64, (i32, i32)>
-    /// Prefix of the files through which the daemon hands over pixels.
-    scratch: str
     /// Whether the tiles changed since the last drawing.
     dirty: bool
     /// The view last drawn.
@@ -54,7 +54,7 @@ priv struct ViewerScene {
 /// daemon or the host compositor breaks the connection off.
 pub fn run_attach(config: AttachConfig)
     needs {
-        std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Signals, bwl.ScmSys
+        std.sys.Env, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Signals, bwl.ScmSys
     }
     fails { ArgosError }
 {
@@ -63,14 +63,13 @@ pub fn run_attach(config: AttachConfig)
     defer { std.sys.Signals.close(move signals) ?? () }
     let link = ViewerLink.connect(config.rpc_socket)?
     defer ViewerLink.close(move link)
-    link.call("viewer_attach", "{}")?
+    link.attach()?
     let scene = ViewerScene {
         ctrl: AttachController.new(config.width, config.height, .None, CanvasLayout.new(CanvasConfig {})),
         anim: CameraAnimator.new(Camera.identity()),
         layout: CanvasLayout.new(CanvasConfig {}),
         tiles: [],
         origins: Map.new(),
-        scratch: scratch_prefix(config.rpc_socket)?,
         dirty: true,
         drawn: .None,
     }
@@ -104,7 +103,7 @@ priv fn show_canvas(
     mut window: bwl.WaylandWindow,
     mut poller: std.sys.Poller,
 )
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Signals, bwl.ScmSys }
+    needs { std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Signals, bwl.ScmSys }
     fails { ArgosError }
 {
     let interval_ms = 1_000 / std.num.clamp(config.fps, 1, 120).to_u64()
@@ -212,10 +211,132 @@ priv fn open_host_window(config: AttachConfig, mut poller: std.sys.Poller) -> bw
     }
 }
 
-/// Where the daemon writes frames for this process: beside its socket, in the session's private directory.
-priv fn scratch_prefix(rpc_socket: str) -> str needs { std.sys.Fs } fails { ArgosError } {
-    let pid = std.sys.Fs.read_link("/proc/self") catch { e => fail io_error("read '/proc/self'", e) }
-    std.path.join(std.path.parent(rpc_socket) ?? "/", "frame-$pid")
+/// Attaches the non-blocking connection `sock`, which `poller` watches, as a viewer. Returns the memory file into
+/// which the daemon writes the pixels of every `viewer_frame` of this connection.
+priv fn attach_viewer(sock: std.os.Fd, mut poller: std.sys.Poller, request_id: i64) -> std.os.Fd
+    needs { std.sys.Clock, std.sys.Poll, std.sys.Net, bwl.ScmSys }
+    fails { ArgosError }
+{
+    let fds: Vec<i32> = []
+    let attached = try exchange_attach(sock, mut poller, request_id, mut fds)
+    // The daemon sends one file. Whatever else arrived is ours to close.
+    let kept: u64 = if attached.is_ok() { 1 } else { 0 }
+    for i in 0..fds.len() {
+        if i >= kept {
+            std.sys.Net.close_quiet(move std.os.from_raw(fds[i]))
+        }
+    }
+    attached?
+    if fds.is_empty() {
+        fail .BackendError { detail: "the reply to 'viewer_attach' came without a file for frames" }
+    }
+    std.os.from_raw(fds[0])
+}
+
+/// Sends `viewer_attach` and waits for its successful reply. The files that came along go to `fds`, also on failure.
+priv fn exchange_attach(sock: std.os.Fd, mut poller: std.sys.Poller, request_id: i64, mut fds: Vec<i32>)
+    needs { std.sys.Clock, std.sys.Poll, std.sys.Net, bwl.ScmSys }
+    fails { ArgosError }
+{
+    let method = "viewer_attach"
+    let rx = std.bytes.Bytes.new()
+    let ready: Vec<std.sys.PollEvent> = []
+    let deadline = monotonic_ms() + LINK_REPLY_LIMIT_MS
+    let reply = try {
+        let line = jsonrpc.encode_request(jsonrpc.Request.with_params_raw(.Int { value: request_id }, method.clone(), "{}")?)?
+        std.sys.Net.send(sock, "$line\n")?
+        while !receive_with_files(sock, mut rx, mut fds)? {
+            let now = monotonic_ms()
+            if now >= deadline {
+                fail ArgosError.Timeout { op: method.clone() }
+            }
+            let _ = std.sys.Poll.wait(mut poller, mut ready, .Some((deadline - now) * 1_000_000))?
+        }
+        jsonrpc.parse_response(rx.to_str()?)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail .BackendError { detail: "'$method': ${kind.message()}" }
+        std.Malformed { .. } => fail .BackendError { detail: "the reply to '$method' is not UTF-8" }
+        jsonrpc.Error { message, .. } => fail .BackendError { detail: "malformed reply to '$method': $message" }
+        _ => ?
+    }
+    if reply.error() is .Some(e) {
+        fail rpc_failure(method, e)
+    }
+}
+
+/// Takes in what has arrived on `sock`, files included. Returns whether the line in `rx` is whole. Never waits.
+priv fn receive_with_files(sock: std.os.Fd, mut rx: std.bytes.Bytes, mut fds: Vec<i32>) -> bool
+    needs { bwl.ScmSys }
+    fails { ArgosError, std.sys.IoError }
+{
+    let data: [u8; 4096] = [0; 4096]
+    let files: [i32; 4] = [-1; 4]
+    loop {
+        let got = bwl.scm_recv_raw(sock.borrow().raw_fd(), mut data, mut files) catch {
+            std.os.Errno { code } => {
+                if code == std.os.EAGAIN {
+                    return false
+                }
+                fail std.sys.io_of(code, "")
+            }
+        }
+        for i in 0..got.fds {
+            fds.push(files[i])
+        }
+        if got.bytes == 0 {
+            fail ArgosError.BackendError { detail: "the session has ended" }
+        }
+        rx.push_bytes(data[0..got.bytes])
+        if data[got.bytes - 1] == '\n' {
+            return true
+        }
+    }
+}
+
+/// The descriptor of a link's `frame_fd`.
+priv fn frame_file(frame_fd: Option<std.os.Fd>) -> i32 fails { ArgosError } {
+    match frame_fd {
+        .Some(file) => file.borrow().raw_fd()
+        .None => fail .BackendError { detail: "'viewer_frame' before 'viewer_attach'" }
+    }
+}
+
+priv fn close_frame_fd(move frame_fd: Option<std.os.Fd>) needs { std.sys.Net } {
+    match move frame_fd {
+        .Some(file) => std.sys.Net.close_quiet(move file)
+        .None => ()
+    }
+}
+
+/// Reads the pixels that the `reply` to a `viewer_frame` tells of from `file` into `frame`, whose buffer is used again.
+/// Returns where the frame's corner lies on the root surface, or `.None` for a window that closed or never drew, which
+/// leaves `frame` as it was.
+priv fn read_frame(reply: jsonrpc.Response, win_id: u64, file: i32, mut frame: CapturedFrame) -> Option<(i32, i32)>
+    needs { bwl.ScmSys }
+    fails { ArgosError }
+{
+    if reply.error() is .Some(e) {
+        if is_window_gone(e, win_id) || e.message.contains("NoCommittedBuffer") {
+            return .None
+        }
+        fail rpc_failure("viewer_frame", e)
+    }
+    let result: ViewerFrameResult = reply.decode_result() catch {
+        _ => fail .BackendError { detail: "malformed reply to 'viewer_frame'" }
+    }
+    let pixels = result.width.to_u64() * result.height.to_u64()
+    if pixels > bwl.MAX_CANVAS_BYTES / 4 {
+        fail .BackendError { detail: "a frame of ${result.width}x${result.height} is too large" }
+    }
+    // Size and buffer change together, so that the frame can be drawn even when the read fails.
+    frame.rgba.resize_u8(pixels * 4, 0)
+    frame.width = result.width
+    frame.height = result.height
+    frame.damage_seq = result.damage_seq
+    bwl.scm_pread_exact(file, mut frame.rgba, 0) catch {
+        std.os.Errno { code } => fail io_error("read a frame", std.sys.io_of(code, ""))
+    }
+    .Some((result.origin_x, result.origin_y))
 }
 
 priv fn ViewerLink.connect(rpc_socket: str) -> ViewerLink
@@ -233,13 +354,24 @@ priv fn ViewerLink.connect(rpc_socket: str) -> ViewerLink
     } catch {
         e => fail io_error("watch '$rpc_socket'", e)
     }
-    ViewerLink { sock: move sock, poller: move poller, ready: [], rx: std.bytes.Bytes.new(), next_id: 1, held_keys: [] }
+    ViewerLink { sock: move sock, poller: move poller, ready: [], rx: std.bytes.Bytes.new(), next_id: 1, held_keys: [], frame_fd: .None }
 }
 
 priv fn ViewerLink.close(move link: ViewerLink) needs { std.sys.Net, std.sys.Poll } {
-    let ViewerLink { sock, poller, .. } = move link
+    let ViewerLink { sock, poller, frame_fd, .. } = move link
+    close_frame_fd(move frame_fd)
     std.sys.Poll.close(mut poller) ?? ()
     std.sys.Net.close_quiet(move sock)
+}
+
+/// Becomes a viewer of the session, which hands over the file for frames.
+priv fn ViewerLink.attach(mut link: ViewerLink)
+    needs { std.sys.Clock, std.sys.Poll, std.sys.Net, bwl.ScmSys }
+    fails { ArgosError }
+{
+    let file = attach_viewer(link.sock, mut link.poller, link.next_id)?
+    link.next_id += 1
+    close_frame_fd(std.mem.replace(mut link.frame_fd, .Some(move file)))
 }
 
 /// Sends one request and waits for its response, which may be an error.
@@ -420,7 +552,7 @@ priv fn ViewerScene.on_keyboard_leave(mut s: ViewerScene, mut link: ViewerLink)
 ///
 /// An overview nobody moved is fitted again when the tiles change.
 priv fn ViewerScene.refresh(mut s: ViewerScene, mut link: ViewerLink) -> Vec<u64>
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net }
+    needs { std.sys.Clock, std.sys.Poll, std.sys.Net, bwl.ScmSys }
     fails { ArgosError }
 {
     let reply = link.request("windows", "{}")?
@@ -478,7 +610,7 @@ priv fn ViewerScene.refresh(mut s: ViewerScene, mut link: ViewerLink) -> Vec<u64
 /// positions go to the daemon in pixels of that frame, and the daemon's gap leaves room for decorations.
 priv fn ViewerScene.updated_tile(mut s: ViewerScene, mut link: ViewerLink, info: WindowInfo, move known: Option<CanvasTileFrame>)
     -> Option<CanvasTileFrame>
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net }
+    needs { std.sys.Clock, std.sys.Poll, std.sys.Net, bwl.ScmSys }
     fails { ArgosError }
 {
     let win_id = WinId { raw: info.win_id }
@@ -488,12 +620,15 @@ priv fn ViewerScene.updated_tile(mut s: ViewerScene, mut link: ViewerLink, info:
     let tile = match move known {
         .Some(tile) if tile.frame.damage_seq == info.damage_seq => tile
         other => {
-            let .Some(frame) = s.fetch_frame(mut link, info.win_id)? else { return .None }
-            s.dirty = true
-            let rect = match other {
-                .Some(tile) => tile.rect
-                .None => CanvasRect { x: info.canvas_x, y: info.canvas_y, w: 0.0, h: 0.0 }
+            let (rect, frame) = match move other {
+                .Some(tile) => (tile.rect, tile.frame)
+                .None => (
+                    CanvasRect { x: info.canvas_x, y: info.canvas_y, w: 0.0, h: 0.0 },
+                    CapturedFrame { width: 0, height: 0, damage_seq: 0, rgba: [] },
+                )
             }
+            if !s.fetch_frame(mut link, info.win_id, mut frame)? { return .None }
+            s.dirty = true
             CanvasTileFrame { win_id, rect, human_control, focused, frame }
         }
     }
@@ -521,29 +656,15 @@ priv fn ViewerScene.updated_tile(mut s: ViewerScene, mut link: ViewerLink, info:
     .Some(tile)
 }
 
-/// Gets the pixels of `win_id`, or `.None` when it is gone or never drew.
-priv fn ViewerScene.fetch_frame(mut s: ViewerScene, mut link: ViewerLink, win_id: u64) -> Option<CapturedFrame>
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net }
+/// Gets the pixels of `win_id` into `frame`. Returns `false` when the window is gone or never drew.
+priv fn ViewerScene.fetch_frame(mut s: ViewerScene, mut link: ViewerLink, win_id: u64, mut frame: CapturedFrame) -> bool
+    needs { std.sys.Clock, std.sys.Poll, std.sys.Net, bwl.ScmSys }
     fails { ArgosError }
 {
-    let path = "${s.scratch}-$win_id.rgba"
-    let reply = link.request("viewer_frame", std.json.encode(ViewerFrameParams { win_id, out_path: path.clone() }))?
-    if reply.error() is .Some(e) {
-        if is_window_gone(e, win_id) || e.message.contains("NoCommittedBuffer") {
-            return .None
-        }
-        fail rpc_failure("viewer_frame", e)
-    }
-    defer { std.sys.Fs.remove(path) ?? () }
-    let result: ViewerFrameResult = reply.decode_result() catch {
-        _ => fail .BackendError { detail: "malformed reply to 'viewer_frame'" }
-    }
-    let rgba = std.sys.Fs.read(path) catch { e => fail io_error("read frame '$path'", e) }
-    if rgba.len() != result.width.to_u64() * result.height.to_u64() * 4 {
-        fail .BackendError { detail: "frame '$path' has ${rgba.len()} bytes for ${result.width}x${result.height}" }
-    }
-    s.origins.insert(win_id, (result.origin_x, result.origin_y))
-    .Some(CapturedFrame { width: result.width, height: result.height, damage_seq: result.damage_seq, rgba })
+    let reply = link.request("viewer_frame", std.json.encode(ViewerFrameParams { win_id }))?
+    let .Some(origin) = read_frame(reply, win_id, frame_file(link.frame_fd)?, mut frame)? else { return false }
+    s.origins.insert(win_id, origin)
+    true
 }
 
 /// Whether the picture through `shown` differs from the last one drawn, as it does in every step of a glide.

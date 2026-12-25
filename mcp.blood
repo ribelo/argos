@@ -191,6 +191,15 @@ priv struct McpWindowArgs {
     win_id: u64
 }
 
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpResizeArgs {
+    session: Option<str> = .None
+    win_id: u64
+    width: u32
+    height: u32
+}
+
 // Structured results.
 
 @derive(Copy, std.Json)
@@ -347,6 +356,16 @@ priv fn mcp_catalog(config: McpServerConfig) -> mcp.Catalog fails { mcp.Error } 
         ["win_id", "text"], false,
     )?)
     tools.push(session_tool(
+        config, "close_window",
+        "Ask a window to close, as its close button does. The application may ask back first, for example about unsaved work.",
+        [WIN_PROP], ["win_id"], false,
+    )?)
+    let side = "{\"type\":\"integer\",\"minimum\":1,\"maximum\":${std.i32.MAX}}"
+    tools.push(session_tool(
+        config, "resize", "Give a window a new size in pixels. It draws at that size soon after: call wait_idle before the next shot.",
+        [WIN_PROP, "\"width\":$side,\"height\":$side"], ["win_id", "width", "height"], false,
+    )?)
+    tools.push(session_tool(
         config, "wait_window", "Wait for a window whose app_id and title contain the given texts.",
         [r#""app_id":{"type":"string"},"title":{"type":"string"}"#, timeout_prop(10_000)], [], true,
     )?)
@@ -485,6 +504,18 @@ priv fn call_mcp_tool(config: McpServerConfig, name: str, args: str) -> mcp.Tool
                     }
                 }
             }
+            structured(McpDone { ok: true })?
+        }
+        "close_window" => {
+            let a: McpWindowArgs = decode_args(args)?
+            let params = std.json.encode(CloseWindowParams { win_id: a.win_id })
+            tell_agent(target_session(config, a.session)?, "close_window", params)?
+            structured(McpDone { ok: true })?
+        }
+        "resize" => {
+            let a: McpResizeArgs = decode_args(args)?
+            let params = std.json.encode(ResizeParams { win_id: a.win_id, width: a.width, height: a.height })
+            tell_agent(target_session(config, a.session)?, "resize", params)?
             structured(McpDone { ok: true })?
         }
         "wait_window" => {
