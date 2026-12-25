@@ -67,6 +67,10 @@ pub struct ShotParams {
     pub crop: Option<CropRect> = .None
     /// Include active `xdg_popup`s even when extending outside root window bounds.
     pub include_popups: bool = true
+    /// Skip capture and encoding when the window's `damage_seq <= if_changed_since_seq`.
+    pub if_changed_since_seq: Option<u64> = .None
+    /// Skip image encoding when the captured frame's `pixel_hash` equals `if_changed_from_hash`.
+    pub if_changed_from_hash: Option<str> = .None
 }
 
 /// Result of `shot`, carrying frame metadata so agents can skip redundant vision calls.
@@ -80,6 +84,8 @@ pub struct ShotResult {
     pub format: str
     pub out_path: Option<str>
     pub base64: Option<str>
+    /// `false` when `if_changed_since_seq` or `if_changed_from_hash` matched and no image was encoded.
+    pub changed: bool = true
 }
 
 /// Parameters for `type`: direct UTF-8 text injection (`zwp_text_input_v3` with clipboard+paste fallback).
@@ -109,6 +115,10 @@ pub struct PointerParams {
     pub y: f64
     /// `"left"` (default), `"right"`, or `"middle"`.
     pub button: str = "left"
+    /// Number of consecutive clicks for `"click"` (`1`..`3`).
+    pub clicks: u32 = 1
+    /// Optional modifier keys held around `"click"` (e.g. `["Ctrl"]`, `["Shift"]`).
+    pub mods: Vec<str> = []
     pub to_x: Option<f64> = .None
     pub to_y: Option<f64> = .None
     pub dx: f64 = 0.0
@@ -190,6 +200,38 @@ pub struct HandoffParams {
     pub win_id: u64
     pub reason: str = ""
     pub timeout_ms: u64 = 300_000
+}
+
+/// Parameters for `handoff_request`: locks `win_id` for human intervention and returns immediately.
+/// The lock persists across disconnects until `resume` (admin), `handoff_cancel` (agent), or unmap.
+@derive(std.Json, std.Eq, std.Show)
+pub struct HandoffRequestParams {
+    pub win_id: u64
+    pub reason: str = ""
+}
+
+/// Parameters for `handoff_wait`: bounded wait for a pending handoff on `win_id`.
+/// Timing out returns `status: "pending"` without unlocking the window.
+@derive(Copy, std.Json, std.Eq, std.Show)
+pub struct HandoffWaitParams {
+    pub win_id: u64
+    pub timeout_ms: u64 = 25_000
+}
+
+/// Parameters for `handoff_cancel`: agent cancels its own pending handoff on `win_id`.
+@derive(Copy, std.Json, std.Eq, std.Show)
+pub struct HandoffCancelParams {
+    pub win_id: u64
+}
+
+/// Result of `handoff_request`, `handoff_wait`, and `handoff_cancel`.
+@derive(std.Json, std.Eq, std.Show)
+pub struct HandoffStatusResult {
+    pub win_id: u64
+    /// `"pending"`, `"resumed"`, `"cancelled"`, or `"closed"`.
+    pub status: str
+    pub reason: Option<str> = .None
+    pub human_control: bool
 }
 
 /// Parameters for `resume`: human completes a pending handoff on `win_id` and wakes waiting agents.

@@ -213,6 +213,40 @@ test "shot writes a cropped PNG to out_path instead of base64" {
     }
 }
 
+test "shot skips the capture for seen damage, and the encoding for known pixels" {
+    provide { RpcCalls.Memory, WindowBackend.Mock, ProcessSpawner.Mock, std.sys.MemFs } {
+        let d = test_dispatcher()
+        let first: ShotResult = call(mut d, "shot", r#"{"win_id":1}"#)?.decode_result()?
+        assert first.changed && first.damage_seq == 41 && RpcCalls.take().len() == 1
+        let seen: ShotResult = call(mut d, "shot", r#"{"win_id":1,"if_changed_since_seq":41,"out_path":"/x.png"}"#)?.decode_result()?
+        assert !seen.changed && seen.base64 is .None && seen.out_path is .None
+        assert (seen.width, seen.height, seen.damage_seq) == (5, 3, 41)
+        assert RpcCalls.take().is_empty() && !std.sys.Fs.exists("/x.png")?
+        let newer: ShotResult = call(mut d, "shot", r#"{"win_id":1,"if_changed_since_seq":40}"#)?.decode_result()?
+        assert newer.changed && newer.base64 is .Some(_)
+
+        let known = std.json.encode(ShotParams { win_id: 1, if_changed_from_hash: .Some(first.pixel_hash.clone()) })
+        let same: ShotResult = call(mut d, "shot", known)?.decode_result()?
+        assert !same.changed && same.base64 is .None && same.pixel_hash == first.pixel_hash
+        let other: ShotResult = call(mut d, "shot", r#"{"win_id":1,"if_changed_from_hash":"00"}"#)?.decode_result()?
+        assert other.changed && other.base64 == first.base64
+        assert call_code(mut d, "shot", r#"{"win_id":1,"format":"gif","if_changed_since_seq":99}"#)? == -32602
+        assert call_code(mut d, "shot", r#"{"win_id":9,"if_changed_since_seq":99}"#)? == -32001
+    }
+}
+
+test "pointer refuses click counts and modifiers that do not exist" {
+    provide { RpcCalls.Memory, WindowBackend.Mock, ProcessSpawner.Mock, std.sys.MemFs } {
+        let d = test_dispatcher()
+        for (extra, code) in [
+            ("\"clicks\":0", -32602i32), ("\"clicks\":4", -32602), ("\"mods\":[\"Hyper\"]", -32602),
+            ("\"clicks\":3,\"mods\":[\"Ctrl\",\"Shift\"]", 0),
+        ] {
+            assert call_code(mut d, "pointer", "{\"win_id\":1,\"kind\":\"click\",\"x\":1.0,\"y\":1.0,$extra}")? == code
+        }
+    }
+}
+
 test "shot refuses bad crops, formats and windows before writing anything" {
     provide { RpcCalls.Memory, WindowBackend.Mock, ProcessSpawner.Mock, std.sys.MemFs } {
         let d = test_dispatcher()

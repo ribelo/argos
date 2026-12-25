@@ -120,7 +120,7 @@ test "session environment points toolkits at the session's Wayland socket" {
     let paths = SessionPaths.resolve("alpha", "/run/user/1000/argos")?
     let want: Vec<(str, str)> = [
         ("WAYLAND_DISPLAY", "wayland-0"),
-        ("XDG_RUNTIME_DIR", "/run/user/1000/argos/alpha"),
+        ("XDG_RUNTIME_DIR", "/run/user/1000/argos/alpha/wayland"),
         ("GDK_BACKEND", "wayland"),
         ("QT_QPA_PLATFORM", "wayland"),
         ("SDL_VIDEODRIVER", "wayland"),
@@ -140,13 +140,16 @@ test "child environment drops host desktop variables and keeps the rest" {
         ("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus"),
         ("ELECTRON_RUN_AS_NODE", "1"),
         ("XDG_RUNTIME_DIR", "/run/user/1000"),
+        ("GTK_IM_MODULE", "fcitx"),
+        ("QT_IM_MODULE", "fcitx"),
+        ("XMODIFIERS", "@im=fcitx"),
         ("LANG", "C"),
     ]
     let want: Vec<str> = [
         "PATH=/bin",
         "LANG=C",
         "WAYLAND_DISPLAY=wayland-0",
-        "XDG_RUNTIME_DIR=/r/alpha",
+        "XDG_RUNTIME_DIR=/r/alpha/wayland",
         "GDK_BACKEND=wayland",
         "QT_QPA_PLATFORM=wayland",
         "SDL_VIDEODRIVER=wayland",
@@ -168,7 +171,7 @@ test "spawned children see the session, their cwd, and die with their descendant
         let env_app = test_sh("echo \"$$WAYLAND_DISPLAY $$XDG_RUNTIME_DIR $$(pwd -P)\" > env.txt")
         env_app.cwd = .Some(root.clone())
         let done = spawner.spawn_app(env_app)?
-        assert test_wait_line(std.path.join(root, "env.txt")) == "wayland-0 $root/live $root\n"
+        assert test_wait_line(std.path.join(root, "env.txt")) == "wayland-0 $root/live/wayland $root\n"
         assert await_true(5_000) {
             spawner.reap_exited()
             spawner_active_count(spawner) == 0

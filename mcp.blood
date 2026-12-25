@@ -1,0 +1,958 @@
+/// The `argos mcp` server: its tool catalog, the tools over [[McpBackend]], and the live backend that talks to
+/// `agent.sock` alone and owns the sessions it starts.
+namespace argos
+
+/// How long a new session may take until it serves.
+priv const SESSION_START_NS: u64 = 10_000_000_000
+
+/// How long a session gets to end its applications and remove its files before it is killed.
+priv const SESSION_STOP_NS: u64 = 5_000_000_000
+
+/// Request bodies hold one request each, so they all share an ID.
+priv const AGENT_REQUEST_ID: i64 = 1
+
+/// Why a tool call failed, as its client reads it, with the JSON-RPC code of the cause.
+priv struct McpToolError {
+    code: i64
+    message: str
+}
+
+priv fn tool_error(e: ArgosError) -> McpToolError {
+    McpToolError { code: e.rpc_code(), message: error_message(e) }
+}
+
+priv fn bad_argument(detail: str) -> McpToolError {
+    tool_error(ArgosError.InvalidParams { detail: detail.clone() })
+}
+
+// Arguments. All have `session`, which the schema shows only in self-managed mode.
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpNoArgs {}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpStopArgs {
+    session: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpSpawnArgs {
+    session: Option<str> = .None
+    app: Option<str> = .None
+    url: Option<str> = .None
+    argv: Option<Vec<str>> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpSessionArgs {
+    session: Option<str> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpShotArgs {
+    session: Option<str> = .None
+    win_id: u64
+    format: str = "png"
+    crop: Option<CropRect> = .None
+    include_popups: bool = true
+    if_changed_since_seq: Option<u64> = .None
+    if_changed_from_hash: Option<str> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpClickArgs {
+    session: Option<str> = .None
+    win_id: u64
+    x: f64
+    y: f64
+    button: str = "left"
+    clicks: u32 = 1
+    mods: Vec<str> = []
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpMoveArgs {
+    session: Option<str> = .None
+    win_id: u64
+    x: f64
+    y: f64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpDragArgs {
+    session: Option<str> = .None
+    win_id: u64
+    x: f64
+    y: f64
+    to_x: f64
+    to_y: f64
+    button: str = "left"
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpScrollArgs {
+    session: Option<str> = .None
+    win_id: u64
+    x: f64
+    y: f64
+    dx: f64 = 0.0
+    dy: f64 = 0.0
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpKeyArgs {
+    session: Option<str> = .None
+    win_id: u64
+    chord: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpTypeArgs {
+    session: Option<str> = .None
+    win_id: u64
+    text: str
+    submit: bool = false
+    redact: bool = false
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpWaitWindowArgs {
+    session: Option<str> = .None
+    app_id: Option<str> = .None
+    title: Option<str> = .None
+    timeout_ms: u64 = 10000
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpWaitDamageArgs {
+    session: Option<str> = .None
+    win_id: u64
+    since_seq: u64 = 0
+    timeout_ms: u64 = 5000
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpWaitIdleArgs {
+    session: Option<str> = .None
+    win_id: u64
+    quiet_ms: u64 = 250
+    timeout_ms: u64 = 5000
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpClipboardGetArgs {
+    session: Option<str> = .None
+    mime: str = "text/plain;charset=utf-8"
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpClipboardSetArgs {
+    session: Option<str> = .None
+    text: str
+    mime: str = "text/plain;charset=utf-8"
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpHandoffRequestArgs {
+    session: Option<str> = .None
+    win_id: u64
+    reason: str = ""
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpHandoffWaitArgs {
+    session: Option<str> = .None
+    win_id: u64
+    timeout_ms: u64 = 25000
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpWindowArgs {
+    session: Option<str> = .None
+    win_id: u64
+}
+
+// Structured results.
+
+@derive(Copy, std.Json)
+priv struct McpDone {
+    ok: bool
+}
+
+@derive(std.Json)
+priv struct McpStarted {
+    session: str
+    wayland_display: str
+}
+
+@derive(std.Json)
+priv struct McpWindows {
+    windows: Vec<WindowInfo>
+}
+
+/// A `ShotResult` without its image, which goes out as an image block.
+@derive(std.Json)
+priv struct McpShotMeta {
+    changed: bool
+    win_id: u64
+    width: u32
+    height: u32
+    damage_seq: u64
+    pixel_hash: str
+    format: str
+}
+
+@derive(std.Json)
+priv struct McpWaited {
+    timed_out: bool
+    window: Option<WindowInfo>
+}
+
+// Schema fragments: the members of `properties`.
+
+priv const SESSION_PROP: str = r#""session":{"type":"string","description":"Session to use. May be left out while exactly one session is running."}"#
+priv const WIN_PROP: str = r#""win_id":{"type":"integer","minimum":1,"description":"Window ID, from wait_window or windows."}"#
+priv const POINT_PROPS: str = r#""x":{"type":"number","description":"Pixels from the left edge of a full shot."},"y":{"type":"number","description":"Pixels from the top edge of a full shot."}"#
+priv const BUTTON_PROP: str = r#""button":{"type":"string","enum":["left","right","middle"],"default":"left"}"#
+priv const MIME_PROP: str = r#""mime":{"type":"string","default":"text/plain;charset=utf-8"}"#
+
+priv fn timeout_prop(fallback: u64) -> str {
+    "\"timeout_ms\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":$MCP_MAX_WAIT_MS,\"default\":$fallback}"
+}
+
+/// A tool whose arguments are the members `props` of an object, and whose session the client may choose in
+/// self-managed mode.
+priv fn session_tool(
+    config: McpServerConfig,
+    name: str,
+    description: str,
+    props: [str],
+    required: [str],
+    read_only: bool,
+) -> mcp.Tool fails { mcp.Error } {
+    let members: Vec<str> = if config.session is .None { [SESSION_PROP] } else { [] }
+    for prop in props {
+        members.push(prop.clone())
+    }
+    plain_tool(name, description, members, required, read_only)?
+}
+
+priv fn plain_tool(name: str, description: str, members: Vec<str>, required: [str], read_only: bool) -> mcp.Tool
+    fails { mcp.Error }
+{
+    let needed = std.json.encode(required.to_vec())
+    let schema = mcp.Schema.parse(
+        "{\"type\":\"object\",\"properties\":{${std.text.join(members, ",")}},\"required\":$needed,\"additionalProperties\":false}",
+    )?
+    let hints = mcp.Tool.Annotations { read_only_hint: .Some(read_only) }
+    mcp.Tool.new(name.clone(), description.clone(), move schema).with_annotations(move hints)
+}
+
+/// The tools of a server with `config`. Attached to one session, it neither starts nor stops any and names none.
+priv fn mcp_catalog(config: McpServerConfig) -> mcp.Catalog fails { mcp.Error } {
+    let tools: Vec<mcp.Tool> = []
+    if config.session is .None {
+        tools.push(plain_tool(
+            "session_start",
+            "Start an isolated headless desktop session. It ends with session_stop or with this server.",
+            [], [], false,
+        )?)
+        tools.push(plain_tool(
+            "session_stop",
+            "Stop a session that session_start started, with every application in it.",
+            [r#""session":{"type":"string"}"#], ["session"], false,
+        )?)
+    }
+    let app_prop = r#""app":{"type":"string","enum":["chrome","chromium","foot","alacritty"],"description":"Application to start. foot and alacritty are terminals."},"url":{"type":"string","description":"Page a browser opens: an http://, https://, about: or data: URL."}"#
+    let argv_prop = r#""argv":{"type":"array","items":{"type":"string"},"minItems":1,"description":"Program and arguments to run instead of app."}"#
+    let spawn_props: Vec<str> = [app_prop]
+    let spawn_required: Vec<str> = ["app"]
+    if config.allow_raw_spawn {
+        spawn_props.push(argv_prop)
+        spawn_required.clear()
+    }
+    tools.push(session_tool(
+        config, "spawn", "Start an application in the session. Then call wait_window for its window.",
+        spawn_props, spawn_required, false,
+    )?)
+    tools.push(session_tool(config, "windows", "List the open windows.", [], [], true)?)
+    tools.push(session_tool(
+        config,
+        "shot",
+        "Capture a window as an image. With if_changed_since_seq (a damage_seq) or if_changed_from_hash (a pixel_hash) of an earlier shot, an unchanged window gives changed: false and no image.",
+        [
+            WIN_PROP,
+            r#""format":{"type":"string","enum":["png","webp"],"default":"png"}"#,
+            r#""crop":{"type":"object","properties":{"x":{"type":"integer","minimum":0},"y":{"type":"integer","minimum":0},"width":{"type":"integer","minimum":1},"height":{"type":"integer","minimum":1}},"required":["x","y","width","height"],"additionalProperties":false}"#,
+            r#""include_popups":{"type":"boolean","default":true}"#,
+            r#""if_changed_since_seq":{"type":"integer","minimum":0}"#,
+            r#""if_changed_from_hash":{"type":"string"}"#,
+        ],
+        ["win_id"], true,
+    )?)
+    tools.push(session_tool(
+        config, "click", "Click in a window, holding the modifiers in mods.",
+        [
+            WIN_PROP, POINT_PROPS, BUTTON_PROP,
+            r#""clicks":{"type":"integer","minimum":1,"maximum":3,"default":1}"#,
+            r#""mods":{"type":"array","items":{"type":"string","enum":["ctrl","shift","alt","super"]}}"#,
+        ],
+        ["win_id", "x", "y"], false,
+    )?)
+    tools.push(session_tool(
+        config, "move", "Move the pointer over a window.", [WIN_PROP, POINT_PROPS], ["win_id", "x", "y"], false,
+    )?)
+    tools.push(session_tool(
+        config, "drag", "Press at x, y, move to to_x, to_y and release there.",
+        [WIN_PROP, POINT_PROPS, r#""to_x":{"type":"number"},"to_y":{"type":"number"}"#, BUTTON_PROP],
+        ["win_id", "x", "y", "to_x", "to_y"], false,
+    )?)
+    tools.push(session_tool(
+        config, "scroll", "Scroll at a point of a window. A positive dy scrolls down.",
+        [WIN_PROP, POINT_PROPS, r#""dx":{"type":"number","default":0},"dy":{"type":"number","default":0}"#],
+        ["win_id", "x", "y"], false,
+    )?)
+    tools.push(session_tool(
+        config, "key", "Press and release a key or a chord.",
+        [WIN_PROP, r#""chord":{"type":"string","description":"Such as Return, ctrl+shift+t or alt+F4. Use type for text."}"#],
+        ["win_id", "chord"], false,
+    )?)
+    tools.push(session_tool(
+        config, "type", "Type text into what has the focus of a window.",
+        [
+            WIN_PROP,
+            r#""text":{"type":"string"}"#,
+            r#""submit":{"type":"boolean","default":false,"description":"Press Return afterwards."}"#,
+            r#""redact":{"type":"boolean","default":false,"description":"Keep the text out of the session journal."}"#,
+        ],
+        ["win_id", "text"], false,
+    )?)
+    tools.push(session_tool(
+        config, "wait_window", "Wait for a window whose app_id and title contain the given texts.",
+        [r#""app_id":{"type":"string"},"title":{"type":"string"}"#, timeout_prop(10_000)], [], true,
+    )?)
+    tools.push(session_tool(
+        config, "wait_damage", "Wait until a window drew something after since_seq.",
+        [WIN_PROP, r#""since_seq":{"type":"integer","minimum":0,"default":0}"#, timeout_prop(5_000)], ["win_id"], true,
+    )?)
+    tools.push(session_tool(
+        config, "wait_idle", "Wait until a window drew nothing for quiet_ms.",
+        [WIN_PROP, r#""quiet_ms":{"type":"integer","minimum":0,"default":250}"#, timeout_prop(5_000)], ["win_id"], true,
+    )?)
+    tools.push(session_tool(config, "clipboard_get", "Read the clipboard of the session.", [MIME_PROP], [], true)?)
+    tools.push(session_tool(
+        config, "clipboard_set", "Set the clipboard of the session.",
+        [r#""text":{"type":"string"}"#, MIME_PROP], ["text"], false,
+    )?)
+    tools.push(session_tool(
+        config, "handoff_request",
+        "Hand a window to the human, for example for a login or a CAPTCHA. Your input to it is refused until they are done. Then call handoff_wait.",
+        [WIN_PROP, r#""reason":{"type":"string","description":"What the human should do."}"#], ["win_id"], false,
+    )?)
+    tools.push(session_tool(
+        config, "handoff_wait",
+        "Wait for the human to finish a handoff. While status is pending they are not done: call it again.",
+        [WIN_PROP, timeout_prop(MCP_MAX_WAIT_MS)], ["win_id"], true,
+    )?)
+    tools.push(session_tool(
+        config, "handoff_cancel", "Take back a handoff that is no longer needed.", [WIN_PROP], ["win_id"], false,
+    )?)
+    mcp.Catalog.new(tools: move tools)?
+}
+
+/// A protocol session that serves the tools of `config`.
+priv fn mcp_session(config: McpServerConfig) -> mcp.Session fails { mcp.Error } {
+    let start = if config.session is .None { "Call session_start first. " } else { "" }
+    let settings = mcp.Session.Config {
+        instructions: .Some(
+            "argos is a headless desktop. ${start}Use spawn, then wait_window for the win_id every other tool takes. Look with shot, act with click, type and key, and settle with wait_idle instead of sleeping.",
+        ),
+        ..mcp.Session.Config.new(MCP_SERVER_NAME.clone(), MCP_SERVER_VERSION.clone())
+    }
+    mcp.Session.new(move settings, mcp_catalog(config)?)?
+}
+
+/// Answers `event` when it is a tool call.
+priv fn answer_mcp_event(config: McpServerConfig, mut session: mcp.Session, move event: mcp.Event) needs { McpBackend } {
+    if move event is .CallTool(call) {
+        let result = run_mcp_tool(config, call.name, call.arguments_raw)
+        // A cancelled call is owed no reply.
+        let _ = session.reply_tool(call.id, move result)
+    }
+}
+
+/// Runs one tool. Every failure is a result the model can read, never a protocol error.
+priv fn run_mcp_tool(config: McpServerConfig, name: str, args: str) -> mcp.Tool.Result needs { McpBackend } {
+    try {
+        call_mcp_tool(config, name, args)?
+    } catch {
+        McpToolError { message, .. } => mcp.Tool.Result.error(message.clone())
+    }
+}
+
+priv fn call_mcp_tool(config: McpServerConfig, name: str, args: str) -> mcp.Tool.Result
+    needs { McpBackend }
+    fails { McpToolError }
+{
+    match name {
+        "session_start" => {
+            let _: McpNoArgs = decode_args(args)?
+            let info = McpBackend.start_session() catch { e => fail tool_error(e) }
+            structured(McpStarted { session: info.session.clone(), wayland_display: info.wayland_display.clone() })?
+        }
+        "session_stop" => {
+            let a: McpStopArgs = decode_args(args)?
+            check_owned(a.session)?
+            McpBackend.stop_session(a.session) catch { e => fail tool_error(e) }
+            structured(McpDone { ok: true })?
+        }
+        "spawn" => {
+            let a: McpSpawnArgs = decode_args(args)?
+            let params = spawn_params(config, a)?
+            let session = target_session(config, a.session)?
+            let spawned: SpawnResult = ask_agent(session, "spawn", std.json.encode(params))?
+            structured(spawned)?
+        }
+        "windows" => {
+            let a: McpSessionArgs = decode_args(args)?
+            let windows: Vec<WindowInfo> = ask_agent(target_session(config, a.session)?, "windows", "{}")?
+            structured(McpWindows { windows })?
+        }
+        "shot" => mcp_shot(config, decode_args(args)?)?
+        "click" => {
+            let a: McpClickArgs = decode_args(args)?
+            let mods: Vec<str> = []
+            for held in a.mods {
+                mods.push(modifier_name(held)?)
+            }
+            point(config, a.session, PointerParams {
+                win_id: a.win_id, kind: "click", x: a.x, y: a.y, button: a.button.clone(), clicks: a.clicks, mods,
+            })?
+        }
+        "move" => {
+            let a: McpMoveArgs = decode_args(args)?
+            point(config, a.session, PointerParams { win_id: a.win_id, kind: "move", x: a.x, y: a.y })?
+        }
+        "drag" => {
+            let a: McpDragArgs = decode_args(args)?
+            point(config, a.session, PointerParams {
+                win_id: a.win_id, kind: "drag", x: a.x, y: a.y, button: a.button.clone(),
+                to_x: .Some(a.to_x), to_y: .Some(a.to_y),
+            })?
+        }
+        "scroll" => {
+            let a: McpScrollArgs = decode_args(args)?
+            point(config, a.session, PointerParams {
+                win_id: a.win_id, kind: "scroll", x: a.x, y: a.y, dx: a.dx, dy: a.dy,
+            })?
+        }
+        "key" => {
+            let a: McpKeyArgs = decode_args(args)?
+            let (key, mods) = parse_chord(a.chord)?
+            let session = target_session(config, a.session)?
+            tell_agent(session, "key", std.json.encode(KeyParams { win_id: a.win_id, key, mods, action: "tap" }))?
+            structured(McpDone { ok: true })?
+        }
+        "type" => {
+            let a: McpTypeArgs = decode_args(args)?
+            let session = target_session(config, a.session)?
+            let params = TypeParams { win_id: a.win_id, text: a.text.clone(), redact: a.redact }
+            tell_agent(session, "type", std.json.encode(params))?
+            if a.submit {
+                tell_agent(session, "key", std.json.encode(KeyParams { win_id: a.win_id, key: "Return" })) catch {
+                    McpToolError { code, message } => fail McpToolError {
+                        code,
+                        message: "the text was typed, but Return was not pressed: $message",
+                    }
+                }
+            }
+            structured(McpDone { ok: true })?
+        }
+        "wait_window" => {
+            let a: McpWaitWindowArgs = decode_args(args)?
+            let params = WaitWindowParams {
+                app_id: a.app_id.clone(), title: a.title.clone(), timeout_ms: wait_limit(a.timeout_ms),
+            }
+            await_window(target_session(config, a.session)?, "wait_window", std.json.encode(params))?
+        }
+        "wait_damage" => {
+            let a: McpWaitDamageArgs = decode_args(args)?
+            let params = WaitDamageParams { win_id: a.win_id, since_seq: a.since_seq, timeout_ms: wait_limit(a.timeout_ms) }
+            await_window(target_session(config, a.session)?, "wait_damage", std.json.encode(params))?
+        }
+        "wait_idle" => {
+            let a: McpWaitIdleArgs = decode_args(args)?
+            let params = WaitIdleParams { win_id: a.win_id, quiet_ms: a.quiet_ms, timeout_ms: wait_limit(a.timeout_ms) }
+            await_window(target_session(config, a.session)?, "wait_idle", std.json.encode(params))?
+        }
+        "clipboard_get" => {
+            let a: McpClipboardGetArgs = decode_args(args)?
+            let params = std.json.encode(ClipboardGetParams { mime: a.mime.clone() })
+            let clip: ClipboardResult = ask_agent(target_session(config, a.session)?, "clipboard_get", params)?
+            structured(clip)?
+        }
+        "clipboard_set" => {
+            let a: McpClipboardSetArgs = decode_args(args)?
+            let params = std.json.encode(ClipboardSetParams { mime: a.mime.clone(), text: a.text.clone() })
+            tell_agent(target_session(config, a.session)?, "clipboard_set", params)?
+            structured(McpDone { ok: true })?
+        }
+        "handoff_request" => {
+            let a: McpHandoffRequestArgs = decode_args(args)?
+            let params = std.json.encode(HandoffRequestParams { win_id: a.win_id, reason: a.reason.clone() })
+            handoff_step(target_session(config, a.session)?, name, params)?
+        }
+        "handoff_wait" => {
+            let a: McpHandoffWaitArgs = decode_args(args)?
+            let params = std.json.encode(HandoffWaitParams { win_id: a.win_id, timeout_ms: wait_limit(a.timeout_ms) })
+            handoff_step(target_session(config, a.session)?, name, params)?
+        }
+        "handoff_cancel" => {
+            let a: McpWindowArgs = decode_args(args)?
+            let params = std.json.encode(HandoffCancelParams { win_id: a.win_id })
+            handoff_step(target_session(config, a.session)?, name, params)?
+        }
+        _ => fail bad_argument("unknown tool '$name'")
+    }
+}
+
+priv fn decode_args<A: std.Json>(args: str) -> A fails { McpToolError } {
+    std.json.decode<A>(args) catch { bad => fail bad_argument(bad.format()) }
+}
+
+priv fn structured<T: std.Json>(value: T) -> mcp.Tool.Result fails { McpToolError } {
+    mcp.Tool.Result.structured<T>(value) catch {
+        mcp.Error { message, .. } => fail tool_error(ArgosError.BackendError { detail: message.clone() })
+    }
+}
+
+/// The session a tool acts on: the attached one, the one the client `asked` for, or the only one it owns.
+priv fn target_session(config: McpServerConfig, asked: Option<str>) -> str needs { McpBackend } fails { McpToolError } {
+    if config.session is .Some(attached) {
+        if asked is .Some(_) {
+            fail bad_argument("this server is attached to session '$attached' and takes no 'session'")
+        }
+        return attached.clone()
+    }
+    if asked is .Some(name) {
+        check_owned(name)?
+        return name.clone()
+    }
+    let owned = McpBackend.owned_sessions()
+    if owned.is_empty() {
+        fail bad_argument("no session is running; call session_start first")
+    }
+    if owned.len() > 1 {
+        fail bad_argument("several sessions are running; set 'session' to one of ${std.text.join(owned, ", ")}")
+    }
+    owned[0].clone()
+}
+
+priv fn check_owned(session: str) needs { McpBackend } fails { McpToolError } {
+    if !McpBackend.owned_sessions().contains(session) {
+        fail bad_argument("this server runs no session '$session'")
+    }
+}
+
+/// Sends one request to the session's agent socket and returns its successful response.
+priv fn tell_agent(session: str, method: str, params_json: str) -> jsonrpc.Response
+    needs { McpBackend }
+    fails { McpToolError }
+{
+    let line = McpBackend.call_agent(session, method, params_json) catch { e => fail tool_error(e) }
+    let response = jsonrpc.parse_response(line) catch {
+        jsonrpc.Error { message, .. } => fail tool_error(ArgosError.BackendError { detail: "malformed reply: $message" })
+    }
+    if response.error() is .Some(e) {
+        fail McpToolError { code: e.code.to_i64(), message: e.message.clone() }
+    }
+    response
+}
+
+priv fn ask_agent<T: std.Json>(session: str, method: str, params_json: str) -> T
+    needs { McpBackend }
+    fails { McpToolError }
+{
+    let response = tell_agent(session, method, params_json)?
+    response.decode_result<T>() catch {
+        jsonrpc.Error { message, .. } => fail tool_error(ArgosError.BackendError {
+            detail: "unexpected reply to '$method': $message",
+        })
+    }
+}
+
+priv fn point(config: McpServerConfig, asked: Option<str>, params: PointerParams) -> mcp.Tool.Result
+    needs { McpBackend }
+    fails { McpToolError }
+{
+    tell_agent(target_session(config, asked)?, "pointer", std.json.encode(params))?
+    structured(McpDone { ok: true })?
+}
+
+priv fn handoff_step(session: str, method: str, params_json: str) -> mcp.Tool.Result
+    needs { McpBackend }
+    fails { McpToolError }
+{
+    let status: HandoffStatusResult = ask_agent(session, method, params_json)?
+    structured(status)?
+}
+
+priv fn wait_limit(timeout_ms: u64) -> u64 {
+    std.num.min(timeout_ms, MCP_MAX_WAIT_MS)
+}
+
+/// Runs a wait whose time running out is an answer, not an error.
+priv fn await_window(session: str, method: str, params_json: str) -> mcp.Tool.Result
+    needs { McpBackend }
+    fails { McpToolError }
+{
+    let window: Option<WindowInfo> = try {
+        .Some(ask_agent<WindowInfo>(session, method, params_json)?)
+    } catch {
+        McpToolError { code, message } => {
+            if code != (ArgosError.Timeout { op: "" }).rpc_code() {
+                fail McpToolError { code, message: message.clone() }
+            }
+            .None
+        }
+    }
+    structured(McpWaited { timed_out: window is .None, window })?
+}
+
+priv fn mcp_shot(config: McpServerConfig, a: McpShotArgs) -> mcp.Tool.Result needs { McpBackend } fails { McpToolError } {
+    let params = ShotParams {
+        win_id: a.win_id,
+        format: a.format.clone(),
+        out_path: .None,
+        crop: a.crop,
+        include_popups: a.include_popups,
+        if_changed_since_seq: a.if_changed_since_seq,
+        if_changed_from_hash: a.if_changed_from_hash.clone(),
+    }
+    let shot: ShotResult = ask_agent(target_session(config, a.session)?, "shot", std.json.encode(params))?
+    let result = structured(McpShotMeta {
+        changed: shot.changed,
+        win_id: shot.win_id,
+        width: shot.width,
+        height: shot.height,
+        damage_seq: shot.damage_seq,
+        pixel_hash: shot.pixel_hash.clone(),
+        format: shot.format.clone(),
+    })?
+    if shot.changed {
+        let .Some(data) = shot.base64 else {
+            fail tool_error(ArgosError.BackendError { detail: "the session sent no image" })
+        }
+        result.content.push(.Image { data_base64: data.clone(), mime_type: "image/${shot.format}" })
+    }
+    result
+}
+
+/// What `spawn` runs: a known application, or with `allow_raw_spawn` the program the client names.
+priv fn spawn_params(config: McpServerConfig, a: McpSpawnArgs) -> SpawnParams fails { McpToolError } {
+    if a.argv is .Some(argv) {
+        if !config.allow_raw_spawn {
+            fail bad_argument("raw argv is disabled; use 'app', or start the server with --allow-raw-spawn")
+        }
+        if a.app is .Some(_) || a.url is .Some(_) {
+            fail bad_argument("'argv' excludes 'app' and 'url'")
+        }
+        return SpawnParams { argv: argv.clone() }
+    }
+    let .Some(app) = a.app else { fail bad_argument("missing 'app'") }
+    let (program, is_browser) = match app {
+        "chrome" => ("google-chrome-stable", true)
+        "chromium" => ("chromium", true)
+        "foot" => ("foot", false)
+        "alacritty" => ("alacritty", false)
+        _ => fail bad_argument("unknown app '$app', expected chrome, chromium, foot or alacritty")
+    }
+    let argv: Vec<str> = [program.clone()]
+    if a.url is .Some(url) {
+        if !is_browser {
+            fail bad_argument("'$app' opens no 'url'")
+        }
+        check_url(url)?
+        argv.push(url.clone())
+    }
+    SpawnParams { argv, isolate_browser: is_browser }
+}
+
+/// Lets only a page through, so that `url` is never read as a switch or names a local file.
+priv fn check_url(url: str) fails { McpToolError } {
+    for scheme in ["http://", "https://", "about:", "data:"] {
+        if url.starts_with(scheme) {
+            return
+        }
+    }
+    fail bad_argument("'url' must start with http://, https://, about: or data:")
+}
+
+/// Splits `chord` into its key and the modifiers before it. The key may be `+` itself.
+priv fn parse_chord(chord: str) -> (str, Vec<str>) fails { McpToolError } {
+    let end = chord.len()
+    let start = end
+    if chord == "+" || chord.ends_with("++") {
+        start = end - 1
+    } else {
+        while start > 0 && chord.byte(start - 1) != '+' {
+            start -= 1
+        }
+    }
+    if start == end {
+        fail bad_argument("chord '$chord' names no key")
+    }
+    let mods: Vec<str> = []
+    if start > 0 {
+        let before = chord[0..start - 1].clone()
+        for name in before.split("+") {
+            mods.push(modifier_name(name)?)
+        }
+    }
+    let key = chord[start..end].clone()
+    if key.len() == 1 && key.byte(0) >= 'A' && key.byte(0) <= 'Z' {
+        // "Ctrl+T" is the usual spelling of ctrl+t, but "T" alone is a capital letter.
+        if mods.is_empty() {
+            mods.push("Shift")
+        }
+        return (std.text.ascii_lower_str(key), mods)
+    }
+    (key_name(key), mods)
+}
+
+priv fn modifier_name(name: str) -> str fails { McpToolError } {
+    match std.text.ascii_lower_str(name) {
+        "ctrl" | "control" => "Ctrl"
+        "shift" => "Shift"
+        "alt" => "Alt"
+        "super" | "meta" => "Super"
+        _ => fail bad_argument("unknown modifier '$name', expected ctrl, shift, alt or super")
+    }
+}
+
+/// The name the session knows `key` by. One it may not know passes unchanged, for the session to refuse.
+priv fn key_name(key: str) -> str {
+    let lower = std.text.ascii_lower_str(key)
+    match lower {
+        "enter" | "return" => "Return"
+        "esc" | "escape" => "Escape"
+        "backspace" => "BackSpace"
+        "tab" => "Tab"
+        "space" => "Space"
+        "delete" | "del" => "Delete"
+        "insert" => "Insert"
+        "home" => "Home"
+        "end" => "End"
+        "pageup" => "PageUp"
+        "pagedown" => "PageDown"
+        "up" => "Up"
+        "down" => "Down"
+        "left" => "Left"
+        "right" => "Right"
+        "ctrl" => "Ctrl"
+        "shift" => "Shift"
+        "alt" => "Alt"
+        "super" => "Super"
+        _ => if key.len() > 1 && lower.byte(0) == 'f' { "F${key[1..key.len()]}" } else { key.clone() }
+    }
+}
+
+/// A session this server started. Its daemon ends when the write end of its standard input, which `child` holds, closes.
+priv struct OwnedSession {
+    name: str
+    rpc_socket: str
+    child: std.sys.IoChild
+}
+
+/// Starts `argos start` for a session with a name of its own below `base_dir`, and waits until it serves.
+priv fn open_owned_session(base_dir: str) -> (OwnedSession, SessionInfoResult)
+    needs { std.sys.Process, std.sys.Random, std.sys.Clock }
+    fails { ArgosError }
+{
+    let random = std.sys.Random.bytes(6) catch { e => fail .BackendError { detail: "cannot draw a session name: $e" } }
+    let name = "mcp-${std.enc.hex_str(random)}"
+    let program = std.sys.Process.self_path() catch { e => fail io_error("find the argos program", e) }
+    let argv: Vec<str> = [program, "start", "--session", name.clone(), "--runtime-dir", base_dir.clone(), "--exit-on-stdin-eof"]
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
+    let child = std.sys.spawn_io(std.sys.argv_command(argv), options) catch { e => fail io_error("start a session", e) }
+    let banner = read_banner(mut child) catch {
+        e => {
+            std.sys.IoChild.abort(move child)
+            fail e
+        }
+    }
+    let info = SessionInfoResult {
+        session: name.clone(),
+        wayland_display: banner.wayland_display.clone(),
+        rpc_socket: banner.rpc_socket.clone(),
+        runtime_dir: std.path.join(base_dir, name),
+        window_count: 0,
+        human_attached: false,
+    }
+    (OwnedSession { name, rpc_socket: banner.rpc_socket.clone(), child: move child }, info)
+}
+
+/// Reads the line a daemon prints once it serves.
+priv fn read_banner(mut child: std.sys.IoChild) -> ReadyBanner needs { std.sys.Clock } fails { ArgosError } {
+    let line = std.bytes.Bytes.new()
+    let end = std.sys.Clock.now() + SESSION_START_NS
+    while std.bytes.find_byte(line, 0, line.len(), '\n') == line.len() {
+        let left = end.saturating_sub(std.sys.Clock.now())
+        let got = child.read_stdout_within(mut line, left) catch { e => fail io_error("start a session", e) }
+        if got == 0 {
+            fail .BackendError { detail: "the session ended before it was ready" }
+        }
+    }
+    std.json.decode<ReadyBanner>(line.into_str_lossy()) catch {
+        std.json.Bad { .. } => fail .BackendError { detail: "the session announced itself in an unknown way" }
+    }
+}
+
+/// Ends sessions with every process in them: first all are asked to by the end of their standard input, then
+/// each is killed that takes too long.
+priv fn close_owned_sessions(move sessions: Vec<OwnedSession>) needs { std.sys.Process } {
+    for s in mut sessions {
+        s.child.close_stdin()
+    }
+    Vec.drain_with(move sessions) { move s =>
+        let OwnedSession { child, .. } = move s
+        // Whether it ended in time or its state cannot be read, nothing of it is left after this.
+        child.wait_within(SESSION_STOP_NS) ?? .None
+        std.sys.IoChild.abort(move child)
+    }
+}
+
+/// Takes the sessions out of `all` that `ends` picks, and closes them. Returns how many there were.
+priv fn close_sessions_where(mut all: Vec<OwnedSession>, ends: (mut OwnedSession) -> bool) -> u64
+    needs { std.sys.Process }
+{
+    let ended = Vec.new_linear<OwnedSession>()
+    let before = std.mem.replace(mut all, Vec.new_linear<OwnedSession>())
+    for s in move before {
+        if ends(mut s) {
+            ended.push_linear(move s)
+        } else {
+            all.push_linear(move s)
+        }
+    }
+    let count = ended.len()
+    close_owned_sessions(move ended)
+    count
+}
+
+priv fn release_owned_sessions(move owned: std.sync.Shared<std.sync.Mutex<Vec<OwnedSession>>>) needs { std.sys.Process } {
+    std.sync.Shared.release_mutex_with(move owned) { move sessions => close_owned_sessions(move sessions) }
+}
+
+/// The backend of `argos mcp`. With `attached`, the agent socket of the one session it uses. Without it, sessions
+/// below `base_dir` that it starts itself and that end with this layer.
+priv layer McpBackend.Live(attached: Option<str>, base_dir: str): McpBackend
+    needs { std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Unix, std.sys.Net }
+{
+    let owned: std.sync.Shared<std.sync.Mutex<Vec<OwnedSession>>> = std.sync.Shared.new_mutex(Vec.new_linear<OwnedSession>())
+    defer release_owned_sessions(move owned)
+
+    fn owned_sessions() -> Vec<str> {
+        owned.with_mutex(|mut all: Vec<OwnedSession>| -> Vec<str> {
+            // One whose daemon died is not running any more.
+            close_sessions_where(mut all) { mut s => !((try s.child.try_wait()) is .Ok(.None)) }
+            [s.name.clone() for s in all]
+        })
+    }
+    fn start_session() -> SessionInfoResult fails { ArgosError } {
+        if attached is .Some(_) {
+            fail .InvalidParams { detail: "this server is attached to a session" }
+        }
+        let (session, info) = open_owned_session(base_dir)?
+        owned.with_mutex(|mut all: Vec<OwnedSession>| { all.push_linear(move session) })
+        info
+    }
+    fn stop_session(session: str) fails { ArgosError } {
+        let stopped = owned.with_mutex(|mut all: Vec<OwnedSession>| -> u64 {
+            close_sessions_where(mut all) { mut s => s.name == session }
+        })
+        if stopped == 0 {
+            fail .InvalidParams { detail: "this server runs no session '$session'" }
+        }
+    }
+    fn call_agent(session: str, method: str, params_json: str) -> str fails { ArgosError } {
+        let socket = match attached {
+            .Some(path) => path.clone()
+            .None => owned.with_mutex(|mut all: Vec<OwnedSession>| -> str {
+                match all.find_index({ s => s.name == session }) {
+                    .Some(at) => all[at].rpc_socket.clone()
+                    .None => ""
+                }
+            })
+        }
+        if socket.is_empty() {
+            fail .InvalidParams { detail: "this server runs no session '$session'" }
+        }
+        let request = try {
+            let id = jsonrpc.Id.Int { value: AGENT_REQUEST_ID }
+            jsonrpc.encode_request(jsonrpc.Request.with_params_raw(id, method.clone(), params_json.clone())?)?
+        } catch {
+            jsonrpc.Error { message, .. } => fail .InvalidParams { detail: message.clone() }
+        }
+        send_rpc_line(socket, request)?
+    }
+}
+
+/// The agent socket that `config` attaches to, or `.None` in self-managed mode. The human's socket is refused,
+/// because it would let the client end handoffs itself.
+priv fn attached_socket(config: McpServerConfig) -> Option<str> needs { std.sys.Env } fails { ArgosError } {
+    let .Some(session) = config.session else {
+        if config.socket is .Some(_) {
+            fail .InvalidParams { detail: "a socket needs a session" }
+        }
+        return .None
+    }
+    let paths = SessionPaths.resolve(session, runtime_root(config.runtime_dir)?)?
+    let socket = config.socket.clone() ?? paths.rpc_socket.clone()
+    if socket.ends_with("/admin.sock") {
+        fail .InvalidParams { detail: "'$socket' is the human's socket; pass the session's agent.sock" }
+    }
+    .Some(socket)
+}
+
+/// Serves MCP on standard input and output until the client closes them, and ends the sessions it started.
+pub fn run_mcp_stdio(config: McpServerConfig)
+    needs {
+        std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Unix, std.sys.Net
+    }
+    fails { ArgosError }
+{
+    let attached = attached_socket(config)?
+    let base_dir = runtime_root(config.runtime_dir)?
+    provide { McpBackend.Live(attached, base_dir) } {
+        try {
+            let session = mcp_session(config)?
+            let runner = mcp.stdio.Runner.new()
+            while runner.next(mut session)? is .Some(event) {
+                answer_mcp_event(config, mut session, move event)
+            }
+        } catch {
+            mcp.Error { message, .. } => fail ArgosError.BackendError { detail: message.clone() }
+            mcp.stdio.Error { message, .. } => fail ArgosError.BackendError { detail: message.clone() }
+        }
+    }
+}

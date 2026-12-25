@@ -259,7 +259,8 @@ priv fn is_script_method(method: str) -> bool {
     match method {
         "windows" | "shot" | "type" | "key" | "pointer" => true
         "wait_damage" | "wait_idle" | "wait_window" => true
-        "clipboard_get" | "clipboard_set" | "spawn" | "human_control" | "session_info" | "handoff" => true
+        "clipboard_get" | "clipboard_set" | "spawn" | "human_control" | "session_info" => true
+        "handoff" | "handoff_request" | "handoff_wait" | "handoff_cancel" => true
         _ => false
     }
 }

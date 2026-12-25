@@ -4,7 +4,11 @@ namespace argos
 
 /// Host variables that would connect a child to the host desktop instead of the session.
 /// `WAYLAND_SOCKET` takes precedence over `WAYLAND_DISPLAY` in libwayland.
-priv const HOST_ENV_KEYS: [str; 4] = ["DISPLAY", "WAYLAND_SOCKET", "DBUS_SESSION_BUS_ADDRESS", "ELECTRON_RUN_AS_NODE"]
+/// An input method module of the host would keep a toolkit from using the session's `zwp_text_input_v3`.
+priv const HOST_ENV_KEYS: [str; 7] = [
+    "DISPLAY", "WAYLAND_SOCKET", "DBUS_SESSION_BUS_ADDRESS", "ELECTRON_RUN_AS_NODE", "GTK_IM_MODULE", "QT_IM_MODULE",
+    "XMODIFIERS",
+]
 
 /// Builds the argv that runs `argv` isolated, and the browser profile it uses.
 ///
@@ -81,11 +85,12 @@ priv fn switch_name(arg: str) -> str {
     arg[start..arg.len()].clone()
 }
 
-/// Variables that point Wayland toolkits at the session's compositor.
+/// Variables that point Wayland toolkits at the session's compositor. The runtime directory they name holds
+/// nothing but the Wayland socket, so that an application does not come across the control sockets there.
 pub fn build_session_env(paths: SessionPaths) -> Vec<(str, str)> {
     [
         ("WAYLAND_DISPLAY", paths.wayland_display.clone()),
-        ("XDG_RUNTIME_DIR", paths.runtime_dir.clone()),
+        ("XDG_RUNTIME_DIR", paths.wayland_runtime_dir.clone()),
         ("GDK_BACKEND", "wayland"),
         ("QT_QPA_PLATFORM", "wayland"),
         ("SDL_VIDEODRIVER", "wayland"),

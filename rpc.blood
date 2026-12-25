@@ -295,16 +295,59 @@ priv fn list_windows(takeover: TakeoverState) -> Vec<WindowInfo> needs { WindowB
     windows
 }
 
-/// Captures one window. Takeover never blocks it: agents may keep watching what the human does.
-priv fn take_shot(p: ShotParams) -> ShotResult needs { WindowBackend, std.sys.Fs } fails { ArgosError } {
+priv fn check_shot(p: ShotParams) fails { ArgosError } {
     check_format(p.format)?
     if p.out_path is .Some(path) && path.is_empty() {
         fail .InvalidParams { detail: "out_path is empty" }
+    }
+}
+
+/// Whether `p` lets a window whose newest damage is `damage_seq` go without a capture.
+priv fn seen_already(p: ShotParams, damage_seq: u64) -> bool {
+    p.if_changed_since_seq is .Some(seq) && damage_seq <= seq
+}
+
+/// The result of a shot that encodes no image.
+priv fn unchanged_shot(p: ShotParams, width: u32, height: u32, damage_seq: u64, pixel_hash: str) -> ShotResult {
+    ShotResult {
+        win_id: p.win_id,
+        width,
+        height,
+        damage_seq,
+        pixel_hash: pixel_hash.clone(),
+        format: p.format.clone(),
+        out_path: .None,
+        base64: .None,
+        changed: false,
+    }
+}
+
+/// Captures one window. Takeover never blocks it: agents may keep watching what the human does.
+priv fn take_shot(p: ShotParams) -> ShotResult needs { WindowBackend, std.sys.Fs } fails { ArgosError } {
+    check_shot(p)?
+    if p.if_changed_since_seq is .Some(_) {
+        let damage_seq = WindowBackend.window_damage_seq(WinId { raw: p.win_id })?
+        if seen_already(p, damage_seq) {
+            let windows = WindowBackend.list_windows()?
+            let .Some(at) = windows.find_index({ w => w.win_id == p.win_id }) else {
+                fail .WindowNotFound { win_id: p.win_id }
+            }
+            return unchanged_shot(p, windows[at].width, windows[at].height, damage_seq, "")
+        }
     }
     let full = WindowBackend.capture_frame(WinId { raw: p.win_id }, p.include_popups)?
     let frame = match p.crop {
         .Some(crop) => crop_rgba(full, crop)?
         .None => full
+    }
+    finish_shot(p, frame)?
+}
+
+/// Encodes `frame` as `p` asks, unless its pixels are those the caller already has.
+priv fn finish_shot(p: ShotParams, frame: CapturedFrame) -> ShotResult needs { std.sys.Fs } fails { ArgosError } {
+    let pixel_hash = hash_rgba_hex(frame.rgba)
+    if p.if_changed_from_hash is .Some(known) && known == pixel_hash {
+        return unchanged_shot(p, frame.width, frame.height, frame.damage_seq, pixel_hash)
     }
     let encoded = encode_shot_bytes(frame, p.format)?
     let base64: Option<str> = match p.out_path {
@@ -319,10 +362,11 @@ priv fn take_shot(p: ShotParams) -> ShotResult needs { WindowBackend, std.sys.Fs
         width: frame.width,
         height: frame.height,
         damage_seq: frame.damage_seq,
-        pixel_hash: hash_rgba_hex(frame.rgba),
+        pixel_hash,
         format: p.format.clone(),
         out_path: p.out_path.clone(),
         base64,
+        changed: true,
     }
 }
 
@@ -350,6 +394,10 @@ priv fn check_pointer(p: PointerParams) fails { ArgosError } {
         }
         _ => fail .InvalidParams { detail: "unknown pointer kind '${p.kind}'" }
     }
+    if p.kind == "click" && (p.clicks < 1 || p.clicks > 3) {
+        fail .InvalidParams { detail: "clicks must be from 1 to 3, got ${p.clicks}" }
+    }
+    modifier_mask(p.mods)?
     match p.button {
         "left" | "right" | "middle" => ()
         _ => fail .InvalidParams { detail: "unknown pointer button '${p.button}'" }

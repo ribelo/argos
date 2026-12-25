@@ -6,6 +6,9 @@
 /// the start of the next one.
 namespace argos
 
+/// Standard input, when it is the lifeline of the session.
+priv const STDIN_LIFELINE_TOKEN: u64 = 0
+
 /// The control listeners' poll tokens. Client tokens count up from [[FIRST_CLIENT_TOKEN]] and are never
 /// reused, so a stale event cannot reach a newer client. All stay below [[bwl.SERVER_TOKEN_BIT]].
 priv const AGENT_LISTENER_TOKEN: u64 = 1
@@ -67,8 +70,17 @@ priv struct ManagedWindow {
     last_damage_ms: u64
     /// Where the corner of the last `viewer_frame` lies on the root surface.
     viewer_origin: Option<(i32, i32)>
+    /// The pixels of the last full capture, popups included, and the damage it showed.
+    last_pixel_hash: Option<str>
+    last_pixel_seq: u64
     /// Why an agent waits for a human on this window. It stays locked until this is cleared.
     handoff_reason: Option<str>
+    /// Whether `handoff_request` made the handoff, which then outlives every connection and wait.
+    handoff_requested: bool
+    /// Whether the last handoff ended because the agent cancelled it.
+    handoff_cancelled: bool
+    /// Whether the human took this window with `human_control`, which no agent may undo.
+    human_locked: bool
     /// The last damage that the journal does not hold yet, and when it may.
     unrecorded_damage: Option<u64>
     damage_record_due_ms: u64
@@ -119,11 +131,17 @@ priv enum RedactedPaste {
 priv enum Handled {
     /// The response is written.
     Replied
-    /// A capture to respond with. `keyframe` says that it shows the whole window.
+    /// A capture to respond with. `keyframe` says that it holds a new image of the whole window.
     Shot { result: ShotResult, keyframe: bool }
     /// The response comes once the condition holds.
     Waiting { kind: WaitKind, timeout_ms: u64 }
     Unknown
+}
+
+/// What a wait is answered with.
+priv enum WaitReply {
+    Window { info: WindowInfo }
+    Handoff { status: HandoffStatusResult }
 }
 
 /// A running session. Linear: [[ArgosDaemon.close]] ends its processes and removes its sockets.
@@ -162,7 +180,9 @@ pub fn ArgosDaemon.start(config: DaemonConfig) -> ArgosDaemon
     fails { ArgosError }
 {
     let paths = config.paths.clone()
-    make_private_dir(paths.runtime_dir) catch { e => fail io_error("create '${paths.runtime_dir}'", e) }
+    for dir in [paths.runtime_dir.clone(), paths.wayland_runtime_dir.clone()] {
+        make_private_dir(dir) catch { e => fail io_error("create '$dir'", e) }
+    }
     remove_stale_socket(paths.wayland_socket)?
     remove_stale_socket(paths.rpc_socket)?
     remove_stale_socket(paths.admin_socket)?
@@ -186,6 +206,13 @@ pub fn ArgosDaemon.start(config: DaemonConfig) -> ArgosDaemon
     let agent_listener = listen_control(paths.rpc_socket, AGENT_LISTENER_TOKEN, mut poller)?
     errdefer std.sys.Net.close_quiet(move agent_listener)
     let admin_listener = listen_control(paths.admin_socket, ADMIN_LISTENER_TOKEN, mut poller)?
+    errdefer std.sys.Net.close_quiet(move admin_listener)
+    if config.exit_on_stdin_eof {
+        let interest = std.sys.Interest.of(.Readable)
+        std.sys.Poll.register(mut poller, 0, std.sys.Token { raw: STDIN_LIFELINE_TOKEN }, interest) catch {
+            e => fail io_error("watch standard input, which must be a pipe or a socket", e)
+        }
+    }
     ArgosDaemon {
         config: config.clone(),
         poller: move poller,
@@ -308,6 +335,12 @@ pub fn ArgosDaemon.close(move d: ArgosDaemon)
     std.sys.Fs.remove(config.paths.rpc_socket) ?? ()
     std.sys.Fs.remove(config.paths.admin_socket) ?? ()
     bwl.Compositor.close(move compositor, mut poller)
+    std.sys.Fs.remove(config.paths.wayland_socket) ?? ()
+    // The bus makes the first two. A directory that applications left files in stays: one may be a mount of
+    // the user's documents, so nothing here is removed with what it holds.
+    for dir in ["dbus-1/services", "dbus-1", ""] {
+        std.sys.Fs.remove(std.path.join(config.paths.wayland_runtime_dir, dir)) ?? ()
+    }
     std.sys.Poll.close(mut poller) ?? ()
     if config.cleanup_profiles_on_close {
         remove_profiles(config.paths.profiles_dir)
@@ -432,7 +465,12 @@ priv fn ArgosDaemon.map_window(mut d: ArgosDaemon, surface: bwl.SurfaceId, now: 
         surface,
         last_damage_ms: now,
         viewer_origin: .None,
+        last_pixel_hash: .None,
+        last_pixel_seq: 0,
         handoff_reason: .None,
+        handoff_requested: false,
+        handoff_cancelled: false,
+        human_locked: false,
         unrecorded_damage: .None,
         damage_record_due_ms: 0,
     }
@@ -584,6 +622,10 @@ priv fn ArgosDaemon.on_rpc_ready(mut d: ArgosDaemon, ready: std.sys.PollEvent)
         bwl.ScmSys, bwl.SocketIo
     }
 {
+    if ready.token.raw == STDIN_LIFELINE_TOKEN {
+        d.check_lifeline(ready)
+        return
+    }
     if ready.token.raw is AGENT_LISTENER_TOKEN | ADMIN_LISTENER_TOKEN {
         d.accept_clients(ready.token.raw == ADMIN_LISTENER_TOKEN)
         return
@@ -595,6 +637,31 @@ priv fn ArgosDaemon.on_rpc_ready(mut d: ArgosDaemon, ready: std.sys.PollEvent)
         return
     }
     d.serve_client(fd)
+}
+
+/// Begins the shutdown once nobody holds the other end of standard input any more. What comes in there is
+/// dropped. The read does not block, since the poller just found something to read.
+priv fn ArgosDaemon.check_lifeline(mut d: ArgosDaemon, ready: std.sys.PollEvent)
+    needs { std.sys.Poll, std.sys.Net, std.sys.Clock }
+{
+    if !ready.hangup && !ready.error {
+        let stdin = std.os.from_raw(0)
+        defer { let _ = std.os.into_raw(move stdin) }
+        let dropped = std.bytes.Bytes.new()
+        let alive = match (try std.sys.Net.recv_upto(stdin, mut dropped, RPC_READ_CHUNK)) {
+            .Ok(got) => got > 0
+            .Err(e) => e.kind is .WouldBlock
+        }
+        if alive {
+            return
+        }
+    }
+    std.sys.Poll.deregister(mut d.poller, 0) ?? ()
+    d.begin_shutdown()
+}
+
+priv fn ArgosDaemon.begin_shutdown(mut d: ArgosDaemon) needs { std.sys.Clock } {
+    d.shutdown_deadline_ms = .Some(monotonic_ms() + SHUTDOWN_FLUSH_MS)
 }
 
 /// Accepts every connection that waits on the admin socket, or on the agents'. One that cannot be watched
@@ -782,24 +849,64 @@ priv fn ArgosDaemon.update_attached(mut d: ArgosDaemon) {
     if attached {
         return
     }
-    for w in d.windows {
+    for w in mut d.windows {
+        w.human_locked = false
         if w.handoff_reason is .Some(_) {
             d.takeover.apply_control(HumanControlParams { win_id: .Some(w.win_id.raw), active: true })
         }
     }
 }
 
+/// Locks window `win_id` for the human.
+priv fn ArgosDaemon.begin_handoff(mut d: ArgosDaemon, win_id: WinId, reason: str) {
+    if d.windows.find_index({ w => w.win_id == win_id }) is .Some(at) {
+        d.windows[at].handoff_reason = .Some(reason.clone())
+        d.windows[at].handoff_cancelled = false
+    }
+    d.takeover.apply_control(HumanControlParams { win_id: .Some(win_id.raw), active: true })
+}
+
+/// Lets the `handoff` and `handoff_wait` of the window return.
+priv fn ManagedWindow.clear_handoff(mut w: ManagedWindow) {
+    w.handoff_reason = .None
+    w.handoff_requested = false
+}
+
 /// Gives the window back to agents and lets its `handoff` return.
 priv fn ArgosDaemon.end_handoff(mut d: ArgosDaemon, win_id: WinId) {
     if d.windows.find_index({ w => w.win_id == win_id }) is .Some(at) {
-        d.windows[at].handoff_reason = .None
+        d.windows[at].clear_handoff()
+        d.windows[at].human_locked = false
     }
     d.takeover.apply_control(HumanControlParams { win_id: .Some(win_id.raw), active: false })
 }
 
-/// Ends the handoff of a window when no agent waits for it any longer.
+/// Ends the handoff of a window for the agent that asked for it. A window the human took stays locked.
+priv fn ArgosDaemon.cancel_handoff(mut d: ArgosDaemon, win_id: WinId) {
+    let .Some(at) = d.windows.find_index({ w => w.win_id == win_id }) else { return }
+    if d.windows[at].handoff_reason is .None {
+        return
+    }
+    d.windows[at].clear_handoff()
+    d.windows[at].handoff_cancelled = true
+    if !d.windows[at].human_locked {
+        d.takeover.apply_control(HumanControlParams { win_id: .Some(win_id.raw), active: false })
+    }
+}
+
+priv fn ArgosDaemon.handoff_status(d: ArgosDaemon, win_id: WinId, status: str) -> HandoffStatusResult {
+    let at = d.windows.find_index({ w => w.win_id == win_id })
+    HandoffStatusResult {
+        win_id: win_id.raw,
+        status: status.clone(),
+        reason: match at { .Some(i) => d.windows[i].handoff_reason.clone(), .None => .None },
+        human_control: at.is_some() && d.takeover.is_locked(win_id),
+    }
+}
+
+/// Ends the `handoff` of a window when no agent waits for it any longer. One that `handoff_request` made stays.
 priv fn ArgosDaemon.end_unawaited_handoff(mut d: ArgosDaemon, win_id: WinId) {
-    let pending = d.windows.any({ w => w.win_id == win_id && w.handoff_reason is .Some(_) })
+    let pending = d.windows.any({ w => w.win_id == win_id && w.handoff_reason is .Some(_) && !w.handoff_requested })
     let awaited = d.waits.any({ w => w.pending.kind is .Handoff { win_id: id, .. } && id == win_id })
     if pending && !awaited {
         d.end_handoff(win_id)
@@ -935,7 +1042,7 @@ priv fn ArgosDaemon.run_request(
     let outcome: Result<Handled, ArgosError> = try {
         d.authorize(fd, req.method)?
         // Refused before it runs, because a handoff that nobody waits for would never end.
-        if !may_wait && req.method is "wait_damage" | "wait_idle" | "wait_window" | "handoff" {
+        if !may_wait && req.method is "wait_damage" | "wait_idle" | "wait_window" | "handoff" | "handoff_wait" {
             fail ArgosError.InvalidParams { detail: "'${req.method}' cannot run in a batch or as a notification" }
         }
         let handled = d.dispatch(fd, req, mut reply)?
@@ -982,7 +1089,9 @@ priv fn ArgosDaemon.dispatch(mut d: ArgosDaemon, fd: i32, req: jsonrpc.Request, 
         }
         "shot" => {
             let p: ShotParams = decode_params(req)?
-            return .Shot { result: d.capture_shot(p)?, keyframe: p.crop is .None && p.include_popups }
+            let result = d.capture_shot(p)?
+            let keyframe = result.changed && is_full_shot(p)
+            return .Shot { result, keyframe }
         }
         "type" => {
             let p: TypeParams = decode_params(req)?
@@ -1024,8 +1133,12 @@ priv fn ArgosDaemon.dispatch(mut d: ArgosDaemon, fd: i32, req: jsonrpc.Request, 
             }
             d.takeover.apply_control(p)
             for w in mut d.windows {
+                if p.active && p.win_id == .Some(w.win_id.raw) {
+                    w.human_locked = true
+                }
                 if !d.takeover.is_locked(w.win_id) {
-                    w.handoff_reason = .None
+                    w.clear_handoff()
+                    w.human_locked = false
                 }
             }
             jsonrpc.encode_result_into(req.id, d.control_state(), mut out)
@@ -1033,11 +1146,35 @@ priv fn ArgosDaemon.dispatch(mut d: ArgosDaemon, fd: i32, req: jsonrpc.Request, 
         "handoff" => {
             let p: HandoffParams = decode_params(req)?
             let win_id = d.window(p.win_id)?.win_id
-            if d.windows.find_index({ w => w.win_id == win_id }) is .Some(at) {
-                d.windows[at].handoff_reason = .Some(p.reason.clone())
-            }
-            d.takeover.apply_control(HumanControlParams { win_id: .Some(p.win_id), active: true })
+            d.begin_handoff(win_id, p.reason)
             return .Waiting { kind: .Handoff { win_id, reason: p.reason.clone() }, timeout_ms: p.timeout_ms }
+        }
+        "handoff_request" => {
+            let p: HandoffRequestParams = decode_params(req)?
+            let win_id = d.window(p.win_id)?.win_id
+            d.begin_handoff(win_id, p.reason)
+            if d.windows.find_index({ w => w.win_id == win_id }) is .Some(at) {
+                d.windows[at].handoff_requested = true
+            }
+            jsonrpc.encode_result_into(req.id, d.handoff_status(win_id, "pending"), mut out)
+        }
+        "handoff_wait" => {
+            let p: HandoffWaitParams = decode_params(req)?
+            let win_id = WinId { raw: p.win_id }
+            let .Some(at) = d.windows.find_index({ w => w.win_id == win_id }) else {
+                jsonrpc.encode_result_into(req.id, d.handoff_status(win_id, "closed"), mut out)
+                return .Replied
+            }
+            if d.windows[at].handoff_reason is .Some(_) {
+                return .Waiting { kind: .HandoffWait { win_id }, timeout_ms: p.timeout_ms }
+            }
+            jsonrpc.encode_result_into(req.id, d.handoff_status(win_id, "resumed"), mut out)
+        }
+        "handoff_cancel" => {
+            let p: HandoffCancelParams = decode_params(req)?
+            let win_id = d.window(p.win_id)?.win_id
+            d.cancel_handoff(win_id)
+            jsonrpc.encode_result_into(req.id, d.handoff_status(win_id, "cancelled"), mut out)
         }
         "resume" => {
             let p: ResumeParams = decode_params(req)?
@@ -1080,11 +1217,13 @@ priv fn ArgosDaemon.dispatch(mut d: ArgosDaemon, fd: i32, req: jsonrpc.Request, 
             jsonrpc.encode_result_null_into(req.id, mut out)
         }
         "session_info" => {
+            // An agent has no use for the human's socket.
+            let is_admin = d.clients.any({ c => c.fd == fd && c.is_admin })
             let info = SessionInfoResult {
                 session: d.config.paths.session.clone(),
                 wayland_display: d.config.paths.wayland_display.clone(),
                 rpc_socket: d.config.paths.rpc_socket.clone(),
-                admin_socket: d.config.paths.admin_socket.clone(),
+                admin_socket: if is_admin { d.config.paths.admin_socket.clone() } else { "" },
                 runtime_dir: d.config.paths.runtime_dir.clone(),
                 window_count: d.windows.len(),
                 human_attached: d.takeover.human_attached,
@@ -1114,7 +1253,7 @@ priv fn ArgosDaemon.dispatch(mut d: ArgosDaemon, fd: i32, req: jsonrpc.Request, 
             return .Waiting { kind, timeout_ms: p.timeout_ms }
         }
         "shutdown" => {
-            d.shutdown_deadline_ms = .Some(monotonic_ms() + SHUTDOWN_FLUSH_MS)
+            d.begin_shutdown()
             jsonrpc.encode_result_into(req.id, ShutdownResult { ok: true }, mut out)
         }
         _ => return .Unknown
@@ -1143,7 +1282,8 @@ priv fn ArgosDaemon.resolve_waits(mut d: ArgosDaemon)
     for wait in mut waits {
         let reply = std.bytes.Bytes.new()
         match (try d.check_wait(mut wait.pending, now)) {
-            .Ok(.Some(info)) => jsonrpc.encode_result_into(wait.pending.rpc_id, info, mut reply)
+            .Ok(.Some(.Window { info })) => jsonrpc.encode_result_into(wait.pending.rpc_id, info, mut reply)
+            .Ok(.Some(.Handoff { status })) => jsonrpc.encode_result_into(wait.pending.rpc_id, status, mut reply)
             .Ok(.None) => {
                 d.waits.push(wait.clone())
                 continue
@@ -1168,14 +1308,15 @@ priv fn ArgosDaemon.resolve_waits(mut d: ArgosDaemon)
     }
 }
 
-/// The window that ends `wait`, or `.None` to go on waiting. Fails `Timeout` past the deadline.
-priv fn ArgosDaemon.check_wait(d: ArgosDaemon, mut wait: PendingWait, now: u64) -> Option<WindowInfo> fails { ArgosError } {
+/// What ends `wait`, or `.None` to go on waiting. Fails `Timeout` past the deadline, except for a
+/// `handoff_wait`, which then answers that the handoff is still pending.
+priv fn ArgosDaemon.check_wait(d: ArgosDaemon, mut wait: PendingWait, now: u64) -> Option<WaitReply> fails { ArgosError } {
     let kind = wait.kind.clone()
     let op = match kind {
         .Damage { win_id, since_seq } => {
             let info = d.window_info(d.window(win_id.raw)?)?
             if info.damage_seq > since_seq {
-                return .Some(info)
+                return .Some(.Window { info })
             }
             "wait_damage"
         }
@@ -1184,7 +1325,7 @@ priv fn ArgosDaemon.check_wait(d: ArgosDaemon, mut wait: PendingWait, now: u64) 
             let info = d.window_info(window)?
             let since = if info.damage_seq == last_seq { quiet_since_ms } else { window.last_damage_ms }
             if now.saturating_sub(since) >= quiet_ms {
-                return .Some(info)
+                return .Some(.Window { info })
             }
             wait.kind = .Idle { win_id, quiet_ms, last_seq: info.damage_seq, quiet_since_ms: since }
             "wait_idle"
@@ -1193,7 +1334,7 @@ priv fn ArgosDaemon.check_wait(d: ArgosDaemon, mut wait: PendingWait, now: u64) 
             for window in d.windows {
                 let info = d.window_info(window)?
                 if info.app_id.contains(app_id ?? "") && info.title.contains(title ?? "") {
-                    return .Some(info)
+                    return .Some(.Window { info })
                 }
             }
             "wait_window"
@@ -1201,9 +1342,23 @@ priv fn ArgosDaemon.check_wait(d: ArgosDaemon, mut wait: PendingWait, now: u64) 
         .Handoff { win_id, .. } => {
             let window = d.window(win_id.raw)?
             if window.handoff_reason is .None {
-                return .Some(d.window_info(window)?)
+                return .Some(.Window { info: d.window_info(window)? })
             }
             "handoff"
+        }
+        .HandoffWait { win_id } => {
+            let at = d.windows.find_index({ w => w.win_id == win_id })
+            let status = match at {
+                .None => "closed"
+                .Some(i) if d.windows[i].handoff_reason is .Some(_) => {
+                    if now < wait.deadline_ms {
+                        return .None
+                    }
+                    "pending"
+                }
+                .Some(i) => if d.windows[i].handoff_cancelled { "cancelled" } else { "resumed" }
+            }
+            return .Some(.Handoff { status: d.handoff_status(win_id, status) })
         }
     }
     if now >= wait.deadline_ms {
@@ -1220,13 +1375,29 @@ priv fn compositor_error(win_id: u64, e: bwl.CompositorError) -> ArgosError {
     }
 }
 
+/// Whether `p` asks for the whole window with its popups.
+priv fn is_full_shot(p: ShotParams) -> bool {
+    p.crop is .None && p.include_popups
+}
+
 /// Captures one window. Takeover never blocks it: agents may keep watching what the human does.
-priv fn ArgosDaemon.capture_shot(d: ArgosDaemon, p: ShotParams) -> ShotResult
+///
+/// Damage the caller has seen already costs neither a capture nor an encoding. The hash is then that of the
+/// last full capture if nothing changed since, and otherwise empty.
+priv fn ArgosDaemon.capture_shot(mut d: ArgosDaemon, p: ShotParams) -> ShotResult
     needs { std.sys.Fs, bwl.ScmSys }
     fails { ArgosError }
 {
-    check_format(p.format)?
+    check_shot(p)?
     let window = d.window(p.win_id)?
+    if p.if_changed_since_seq is .Some(_) {
+        let info = d.window_info(window)?
+        if seen_already(p, info.damage_seq) {
+            let current = is_full_shot(p) && window.last_pixel_seq == info.damage_seq
+            let pixel_hash = if current { window.last_pixel_hash ?? "" } else { "" }
+            return unchanged_shot(p, info.width, info.height, info.damage_seq, pixel_hash)
+        }
+    }
     let captured = d.compositor.capture_window(window.surface, p.include_popups) catch {
         e => fail compositor_error(p.win_id, e)
     }
@@ -1236,24 +1407,12 @@ priv fn ArgosDaemon.capture_shot(d: ArgosDaemon, p: ShotParams) -> ShotResult
         .Some(crop) => crop_rgba(full, crop)?
         .None => full
     }
-    let encoded = encode_shot_bytes(frame, p.format)?
-    let base64: Option<str> = match p.out_path {
-        .Some(path) => {
-            write_image(path, encoded)?
-            .None
-        }
-        .None => .Some(std.enc.base64_str(encoded, .Standard))
+    let shot = finish_shot(p, frame)?
+    if is_full_shot(p) && d.window_of_surface(window.surface) is .Some(at) {
+        d.windows[at].last_pixel_hash = .Some(shot.pixel_hash.clone())
+        d.windows[at].last_pixel_seq = shot.damage_seq
     }
-    ShotResult {
-        win_id: p.win_id,
-        width: frame.width,
-        height: frame.height,
-        damage_seq,
-        pixel_hash: hash_rgba_hex(frame.rgba),
-        format: p.format.clone(),
-        out_path: p.out_path.clone(),
-        base64,
-    }
+    shot
 }
 
 /// Writes the raw pixels of one window to `p.out_path`, replacing the file whole so that a viewer never
@@ -1355,6 +1514,19 @@ priv fn ArgosDaemon.type_text(mut d: ArgosDaemon, w: ManagedWindow, text: str, r
     d.press_key(w, KeyParams { win_id, key: "v", mods })?
 }
 
+/// The bits of the modifiers `names`.
+priv fn modifier_mask(names: [str]) -> u32 fails { ArgosError } {
+    let mask: u32 = 0
+    for name in names {
+        let bit = modifier_bit(name)
+        if bit == 0 {
+            fail .InvalidParams { detail: "unknown modifier '$name'" }
+        }
+        mask |= bit
+    }
+    mask
+}
+
 priv fn modifier_bit(name: str) -> u32 {
     for (modifier, bit) in MODIFIERS {
         if modifier == name {
@@ -1371,16 +1543,10 @@ priv fn ArgosDaemon.press_key(mut d: ArgosDaemon, w: ManagedWindow, p: KeyParams
     fails { ArgosError }
 {
     let .Some(code) = bwl.evdev_key_from_name(p.key) else { fail .InvalidParams { detail: "unknown key '${p.key}'" } }
-    let wanted = modifier_bit(p.key)
+    let own = modifier_bit(p.key)
     // A modifier key acts through the modifier state alone.
-    let key: Option<u32> = if wanted == 0 { .Some(code) } else { .None }
-    for name in p.mods {
-        let bit = modifier_bit(name)
-        if bit == 0 {
-            fail .InvalidParams { detail: "unknown modifier '$name'" }
-        }
-        wanted |= bit
-    }
+    let key: Option<u32> = if own == 0 { .Some(code) } else { .None }
+    let wanted = own | modifier_mask(p.mods)?
     let .Some(snapshot) = d.compositor.window_snapshot(w.surface) else { fail .WindowNotFound { win_id: p.win_id } }
     let client = snapshot.client_id.raw
     let held = d.held_mods.lookup(client) ?? 0
@@ -1429,18 +1595,26 @@ priv fn change_mods(mut c: bwl.Compositor, surface: bwl.SurfaceId, time_ms: u32,
 }
 
 /// Sends the pointer events of `p`. Its coordinates are pixels of a full `shot`, whose corner lies above
-/// and left of the root surface when decorations or popups stick out there.
+/// and left of the root surface when decorations or popups stick out there. A click holds its `mods`.
 priv fn ArgosDaemon.send_pointer(mut d: ArgosDaemon, w: ManagedWindow, p: PointerParams)
     needs { std.sys.Clock, bwl.SocketIo }
     fails { ArgosError }
 {
+    let .Some(snapshot) = d.compositor.window_snapshot(w.surface) else { fail .WindowNotFound { win_id: p.win_id } }
+    let held = d.held_mods.lookup(snapshot.client_id.raw) ?? 0
+    let during = if p.kind == "click" { held | modifier_mask(p.mods)? } else { held }
     try {
         let bounds = d.compositor.window_bounds(w.surface, true)?
         let (left, top) = (bounds.origin_x.to_f64(), bounds.origin_y.to_f64())
         let to_x: Option<f64> = .Some((p.to_x ?? p.x) + left)
         let to_y: Option<f64> = .Some((p.to_y ?? p.y) + top)
         let on_surface = PointerParams { x: p.x + left, y: p.y + top, to_x, to_y, ..p.clone() }
-        inject_pointer(mut d.compositor, w.surface, monotonic_ms().to_u32(), on_surface)?
+        let time_ms = monotonic_ms().to_u32()
+        change_mods(mut d.compositor, w.surface, time_ms, held, during)?
+        let sent = try inject_pointer(mut d.compositor, w.surface, time_ms, on_surface)
+        // Released even when the click failed, so that no modifier stays down.
+        change_mods(mut d.compositor, w.surface, time_ms.wrapping_add(2 * p.clicks), during, held)?
+        sent?
     } catch {
         e => fail compositor_error(p.win_id, e)
     }
@@ -1514,8 +1688,11 @@ priv fn inject_pointer(mut c: bwl.Compositor, surface: bwl.SurfaceId, time_ms: u
             c.inject_pointer_button(surface, time_ms.wrapping_add(DRAG_STEPS), button, false, at_x, at_y)?
         }
         _ => {
-            c.inject_pointer_button(surface, time_ms, button, true, x, y)?
-            c.inject_pointer_button(surface, time_ms, button, false, x, y)?
+            // Apart in time, so that a toolkit tells a double click from an event sent twice.
+            for i in 0..p.clicks {
+                c.inject_pointer_button(surface, time_ms.wrapping_add(2 * i), button, true, x, y)?
+                c.inject_pointer_button(surface, time_ms.wrapping_add(2 * i + 1), button, false, x, y)?
+            }
         }
     }
 }

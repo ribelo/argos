@@ -1,0 +1,42 @@
+/// Public contracts for the native `argos mcp` stdio server built on Blood's `pkg/mcp` and `pkg/mcp.stdio`.
+namespace argos
+
+/// MCP server identity advertised in `initialize`.
+pub const MCP_SERVER_NAME: str = "argos"
+pub const MCP_SERVER_VERSION: str = "0.0.2"
+
+/// Upper bound on any blocking wait tool called through MCP, keeping well below typical client
+/// tool-call timeouts (60 s) so timeouts return `{ timed_out: true }` cleanly instead of cancelling.
+pub const MCP_MAX_WAIT_MS: u64 = 25_000
+
+/// Configuration for `argos mcp`.
+@derive(std.Eq, std.Show)
+pub struct McpServerConfig {
+    /// When `.Some(name)`, attaches strictly to that session's `agent.sock` and omits
+    /// `session_start` / `session_stop` from the MCP tool catalog.
+    /// When `.None`, runs in self-managed mode where `argos mcp` spawns and reaps its own sessions.
+    pub session: Option<str> = .None
+    /// Explicit `agent.sock` path override (only valid with `session: .Some(...)`).
+    pub socket: Option<str> = .None
+    /// Base directory for self-managed sessions (defaults to `$XDG_RUNTIME_DIR/argos`).
+    pub runtime_dir: Option<str> = .None
+    /// Allow `spawn` to accept raw `argv` instead of only built-in safe app profiles (`chrome`, `chromium`, `foot`, `alacritty`).
+    pub allow_raw_spawn: bool = false
+}
+
+/// Sans-I/O backend boundary driving `argos mcp` tool execution.
+///
+/// The live implementation talks strictly over `agent.sock` (never `admin.sock`), manages owned
+/// child daemons via stdin lifeline pipes in self-managed mode, and stops only sessions it owns.
+/// Deterministic tests provide a mock layer with zero sockets or child processes.
+pub service McpBackend {
+    /// Lists session names currently owned by this MCP server (empty in attached `--session` mode).
+    fn owned_sessions() -> Vec<str>
+    /// Spawns a new isolated session with a server-generated name (self-managed mode only).
+    fn start_session() -> SessionInfoResult fails { ArgosError }
+    /// Stops one session owned by this MCP server (never arbitrary external sessions).
+    fn stop_session(session: str) fails { ArgosError }
+    /// Sends a single JSON-RPC request over the target session's `agent.sock` and returns the
+    /// raw JSON-RPC response line.
+    fn call_agent(session: str, method: str, params_json: str) -> str fails { ArgosError }
+}

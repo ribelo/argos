@@ -266,9 +266,12 @@ test "daemon live: foot is spawned, seen, captured and typed into, and its journ
             let move_to = std.json.encode(PointerParams { win_id, kind: "drag", x: 5.0, y: 5.0, to_x: .Some(90.0), to_y: .Some(9.0) })
             assert daemon_error(mut d, "pointer", move_to)? == 0
 
-            // The close button of foot's title bar, which is drawn outside its root surface.
-            let close = PointerParams { win_id, kind: "click", x: shot.width.to_f64() - 19.0, y: 18.0 }
-            assert daemon_error(mut d, "pointer", std.json.encode(close))? == 0
+            // With server-side decorations negotiated, foot renders borderless at its exact configured size;
+            // send Ctrl+D (twice to flush any partial line, then EOF) so `cat` exits and foot unmaps.
+            assert shot.width == 1280 && shot.height == 800
+            let eof = std.json.encode(KeyParams { win_id, key: "d", mods: ["Ctrl"] })
+            assert daemon_error(mut d, "key", eof)? == 0
+            assert daemon_error(mut d, "key", eof)? == 0
             let gone = daemon_error(mut d, "wait_idle", std.json.encode(WaitIdleParams { win_id, quiet_ms: 5000, timeout_ms: 9000 }))?
             assert gone == -32001
 
@@ -495,16 +498,26 @@ test "daemon live: a viewer controls a locked window, and its lock ends with its
             assert !none_left.human_attached && !none_left.session_locked
             assert daemon_error(mut d, "key", agent_inputs[0].1)? == 0
 
-            // The close button of foot's title bar lies above the root surface, so only a pointer that counts
-            // from the corner of the frame hits it.
+            // With SSD negotiated, foot draws borderless at origin (0, 0). Forward a viewer click plus
+            // Ctrl+D (evdev 32 with Ctrl modifier 4) twice so `cat` exits and foot unmaps cleanly.
             let frame: ViewerFrameResult = viewer_call(mut d, second, "viewer_frame", frame_params)?.decode_result()?
-            assert frame.origin_y < 0
+            assert frame.origin_x == 0 && frame.origin_y == 0
             assert viewer_call(mut d, second, "viewer_attach", "{}")?.is_ok()
-            let button = ViewerPointerParams { win_id, kind: "button", local_x: frame.width.to_f64() - 19.0, local_y: 18.0 }
+            let button = ViewerPointerParams { win_id, kind: "button", local_x: 40.0, local_y: 40.0 }
             for pressed in [true, false] {
                 let p = std.json.encode(ViewerPointerParams { pressed, ..button.clone() })
                 assert viewer_call(mut d, second, "viewer_pointer", p)?.is_ok()
             }
+            let ctrl = ViewerModifiersParams { win_id, depressed: 4, latched: 0, locked: 0, group: 0 }
+            assert viewer_call(mut d, second, "viewer_modifiers", std.json.encode(ctrl))?.is_ok()
+            for _ in 0..2 {
+                for pressed in [true, false] {
+                    let key = std.json.encode(ViewerKeyParams { win_id, key: 32, pressed })
+                    assert viewer_call(mut d, second, "viewer_key", key)?.is_ok()
+                }
+            }
+            let no_mods = ViewerModifiersParams { win_id, depressed: 0, latched: 0, locked: 0, group: 0 }
+            assert viewer_call(mut d, second, "viewer_modifiers", std.json.encode(no_mods))?.is_ok()
             let gone = std.json.encode(WaitIdleParams { win_id, quiet_ms: 5000, timeout_ms: 9000 })
             assert daemon_error(mut d, "wait_idle", gone)? == -32001
         }
@@ -526,12 +539,12 @@ test "daemon live: a viewer controls a locked window, and its lock ends with its
             assert human.contains(method)
         }
         // One of the three is the connection that broke.
-        assert human.count({ m => m == "viewer_key" }) == 4 && human.count({ m => m == "viewer_detach" }) == 3
+        assert human.count({ m => m == "viewer_key" }) == 8 && human.count({ m => m == "viewer_detach" }) == 3
     }
 }
 
 @timeout(ms: 120000)
-test "argos start: SIGTERM and SIGINT end the session cleanly with exit code 0" {
+test "argos start: SIGTERM, SIGINT and the end of its lifeline end the session cleanly with exit code 0" {
     provide {
         std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess,
         std.sys.Clock.Live, std.sys.SystemStdio
@@ -572,6 +585,43 @@ test "argos start: SIGTERM and SIGINT end the session cleanly with exit code 0" 
             // Init reaps foot, whose parent was the D-Bus wrapper.
             assert await_true(2_000) { test_pid_gone(foot_pid) }
         }
+
+        let paths = SessionPaths.resolve("lifeline", dir.path)?
+        let argv: Vec<str> = [
+            "env", "GTK_IM_MODULE=fcitx", "QT_IM_MODULE=fcitx", "XMODIFIERS=@im=fcitx",
+            program.clone(), "start", "--session", paths.session.clone(), "--runtime-dir", dir.path.clone(), "--exit-on-stdin-eof",
+        ]
+        let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }
+        let daemon = std.sys.spawn_io(std.sys.argv_command(argv), options)?
+        let (exit, sleeper) = {
+            defer std.sys.IoChild.abort(move daemon)
+            assert await_true(5_000) { std.sys.Fs.exists(paths.rpc_socket)? }?
+            // What an application finds in its environment and in its runtime directory.
+            let found = std.path.join(dir.path, "found")
+            let script = "echo \"$$XDG_RUNTIME_DIR [$$GTK_IM_MODULE$$QT_IM_MODULE$$XMODIFIERS]\" $$(LC_ALL=C ls \"$$XDG_RUNTIME_DIR\") > \"$$0\"; exec sleep 60"
+            let spawn = std.json.encode(SpawnParams { argv: ["sh", "-c", script, found.clone()] })
+            let request = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"spawn\",\"params\":$spawn}"
+            let app: SpawnResult = jsonrpc.parse_response(send_rpc_line(paths.rpc_socket, request)?)?.decode_result()?
+            assert test_wait_line(found) == "${paths.runtime_dir}/wayland [] dbus-1 wayland-0\n"
+            assert std.sys.Fs.stat(paths.wayland_runtime_dir)?.mode & 0o777 == 0o700
+
+            // Bytes on the lifeline are not its end.
+            daemon.write_all(std.bytes.of_str("still here\n"))?
+            assert daemon.wait_within(300_000_000)? is .None
+            daemon.close_stdin()
+            (daemon.wait_within(10_000_000_000)?, app.pid)
+        }
+        std.sys.Stdio.eprintln("lifeline: $exit")
+        assert exit is .Some(.Code { code: 0 }) && await_true(2_000) { test_pid_gone(sleeper) }
+        for path in [paths.rpc_socket.clone(), paths.admin_socket.clone(), paths.wayland_runtime_dir.clone()] {
+            assert !std.sys.Fs.exists(path)?
+        }
+        // The null device cannot be watched, so it is refused instead of never ending the session.
+        let refused = std.sys.IoChild.close(move std.sys.spawn_io(
+            std.sys.argv_command(argv),
+            std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true },
+        )?)?
+        assert refused.status is .Code { code: 1 } && refused.stderr.contains("standard input")
     }
 }
 
@@ -626,7 +676,10 @@ test "daemon: replies, waits, batches and errors reach clients as JSON-RPC order
             let info: SessionInfoResult = daemon_call(mut d, "session_info", "{}")?.decode_result()?
             assert info.session == "live" && info.window_count == 0 && !info.human_attached
             assert info.rpc_socket == d.config.paths.rpc_socket && info.rpc_socket.ends_with("/live/agent.sock")
-            assert info.admin_socket == d.config.paths.admin_socket && info.admin_socket.ends_with("/live/admin.sock")
+            // Agents are not told where the human's socket is.
+            assert info.admin_socket == ""
+            let human: SessionInfoResult = admin_call(mut d, "session_info", "{}")?.decode_result()?
+            assert human.admin_socket == d.config.paths.admin_socket && human.admin_socket.ends_with("/live/admin.sock")
 
             assert daemon_error(mut d, "nope", "{}")? == -32601
             assert daemon_error(mut d, "shot", "{}")? == -32602
@@ -905,6 +958,202 @@ read line; printf '\033]52;c;%s\a' "$(printf 'copied by foot: żółw' | base64 
         assert damages >= 5 && handoffs == 6
         let exported = export_psychoscript(records)
         assert exported.contains("await argos.handoff({") && exported.contains("typed a text that was redacted")
+    }
+}
+
+@timeout(ms: 60000)
+test "daemon live: a requested handoff outlasts waits and connections until the human or the agent ends it" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live
+    } {
+        let dir = socket_dir("q")?
+        defer close_socket_dir(move dir)
+        let d = test_daemon(dir.path)?
+        defer ArgosDaemon.close(move d)
+        let win_id = foot_running(mut d, "exec cat", "sh")?
+        let request = std.json.encode(HandoffRequestParams { win_id, reason: "log in" })
+        let short = std.json.encode(HandoffWaitParams { win_id, timeout_ms: 100 })
+        let long = std.json.encode(HandoffWaitParams { win_id, timeout_ms: 30_000 })
+        let window = std.json.encode(HandoffCancelParams { win_id })
+        let key = std.json.encode(KeyParams { win_id, key: "b" })
+        let pending = HandoffStatusResult { win_id, status: "pending", reason: .Some("log in"), human_control: true }
+        let resumed = HandoffStatusResult { win_id, status: "resumed", human_control: false }
+        let cancelled = HandoffStatusResult { win_id, status: "cancelled", human_control: false }
+
+        let idle: HandoffStatusResult = daemon_call(mut d, "handoff_wait", long)?.decode_result()?
+        assert idle == resumed
+
+        // Each call is a connection of its own, so the lock already outlasts the one that asked for it.
+        let asked: HandoffStatusResult = daemon_call(mut d, "handoff_request", request)?.decode_result()?
+        assert asked == pending && daemon_error(mut d, "key", key)? == -32002
+        for _ in 0..2 {
+            let waited: HandoffStatusResult = daemon_call(mut d, "handoff_wait", short)?.decode_result()?
+            assert waited == pending && daemon_error(mut d, "key", key)? == -32002
+        }
+        // Neither does a waiting client that goes, nor a blocking handoff that times out, unlock it.
+        {
+            let gone = std.sys.Unix.connect(d.config.paths.rpc_socket)?
+            defer std.sys.Net.close_quiet(move gone)
+            send_request(gone, 60, "handoff_wait", std.json.encode(HandoffWaitParams { win_id, timeout_ms: 400 }))?
+            for _ in 0..100 {
+                if d.waits.is_empty() { d.step(.Some(10_000_000))? }
+            }
+            assert d.waits.len() == 1
+        }
+        // Its wait is kept until its time is up, since a client may end its sending side and still read.
+        step_for(mut d, 100)?
+        assert only_window(mut d)?.human_control
+        step_for(mut d, 500)?
+        assert d.waits.is_empty() && only_window(mut d)?.human_control
+        assert daemon_error(mut d, "handoff", std.json.encode(HandoffParams { win_id, reason: "log in", timeout_ms: 50 }))? == -32003
+        assert only_window(mut d)?.handoff_reason == .Some("log in") && daemon_error(mut d, "key", key)? == -32002
+        assert daemon_exchange(mut d, "[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"handoff_wait\",\"params\":$long}]", false)?.contains("-32602")
+
+        // The human works in it and leaves; the window waits for `resume`.
+        let agent = std.sys.Unix.connect(d.config.paths.rpc_socket)?
+        defer std.sys.Net.close_quiet(move agent)
+        std.sys.Net.set_nonblocking(agent, true)?
+        send_request(agent, 61, "handoff_wait", long)?
+        {
+            let viewer = std.sys.Unix.connect(d.config.paths.admin_socket)?
+            defer std.sys.Net.close_quiet(move viewer)
+            std.sys.Net.set_nonblocking(viewer, true)?
+            assert viewer_call(mut d, viewer, "viewer_attach", "{}")?.is_ok()
+            for pressed in [true, false] {
+                assert viewer_call(mut d, viewer, "viewer_key", std.json.encode(ViewerKeyParams { win_id, key: 30, pressed }))?.is_ok()
+            }
+        }
+        step_for(mut d, 100)?
+        assert d.waits.len() == 1 && only_window(mut d)?.human_control
+        assert admin_call(mut d, "resume", window)?.is_ok()
+        let done: HandoffStatusResult = jsonrpc.parse_response(await_reply(mut d, agent, "handoff_wait")?)?.decode_result()?
+        assert done == resumed && daemon_error(mut d, "key", key)? == 0
+
+        // Releasing the lock ends it as `resume` does.
+        assert daemon_error(mut d, "handoff_request", request)? == 0
+        send_request(agent, 62, "handoff_wait", long)?
+        step_for(mut d, 50)?
+        let release = std.json.encode(HumanControlParams { win_id: .Some(win_id), active: false })
+        assert admin_call(mut d, "human_control", release)?.is_ok()
+        let released: HandoffStatusResult = jsonrpc.parse_response(await_reply(mut d, agent, "handoff_wait")?)?.decode_result()?
+        assert released == resumed
+
+        assert daemon_error(mut d, "handoff_request", request)? == 0
+        send_request(agent, 63, "handoff_wait", long)?
+        step_for(mut d, 50)?
+        let ended: HandoffStatusResult = daemon_call(mut d, "handoff_cancel", window)?.decode_result()?
+        assert ended == cancelled && daemon_error(mut d, "key", key)? == 0
+        let woken: HandoffStatusResult = jsonrpc.parse_response(await_reply(mut d, agent, "handoff_wait")?)?.decode_result()?
+        assert woken == cancelled
+
+        // An agent cannot use a handoff to take a window from the human who controls it.
+        let take = std.json.encode(HumanControlParams { win_id: .Some(win_id), active: true })
+        assert admin_call(mut d, "human_control", take)?.is_ok()
+        assert daemon_error(mut d, "handoff_request", request)? == 0
+        let kept: HandoffStatusResult = daemon_call(mut d, "handoff_cancel", window)?.decode_result()?
+        assert kept.status == "cancelled" && kept.human_control && daemon_error(mut d, "key", key)? == -32002
+        assert admin_call(mut d, "human_control", release)?.is_ok()
+
+        // A window that closes ends the wait for it.
+        assert daemon_error(mut d, "handoff_request", request)? == 0
+        send_request(agent, 64, "handoff_wait", long)?
+        step_for(mut d, 50)?
+        std.sys.Process.kill(only_window(mut d)?.pid.to_u64(), std.os.SIGTERM)?
+        let closed: HandoffStatusResult = jsonrpc.parse_response(await_reply(mut d, agent, "handoff_wait")?)?.decode_result()?
+        let want = HandoffStatusResult { win_id, status: "closed", human_control: false }
+        assert closed == want
+        let late: HandoffStatusResult = daemon_call(mut d, "handoff_wait", long)?.decode_result()?
+        assert late == want
+        assert daemon_error(mut d, "handoff_request", request)? == -32001
+    }
+}
+
+@timeout(ms: 60000)
+test "daemon live: a shot of an unchanged window costs no image, by damage and by hash" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live
+    } {
+        let dir = socket_dir("p")?
+        defer close_socket_dir(move dir)
+        let d = test_daemon(dir.path)?
+        defer ArgosDaemon.close(move d)
+        let win_id = foot_running(mut d, "exec cat", "sh")?
+        let seq = only_window(mut d)?.damage_seq
+        let path = std.path.join(dir.path, "unchanged.png")
+
+        // Nothing was captured yet, so there is no hash to tell.
+        let since = ShotParams { win_id, if_changed_since_seq: .Some(seq), out_path: .Some(path.clone()) }
+        let unseen: ShotResult = daemon_call(mut d, "shot", std.json.encode(since))?.decode_result()?
+        assert !unseen.changed && unseen.pixel_hash == "" && unseen.damage_seq == seq
+        let full: ShotResult = daemon_call(mut d, "shot", std.json.encode(ShotParams { win_id }))?.decode_result()?
+        assert full.changed && full.base64 is .Some(_) && full.damage_seq == seq
+        let seen: ShotResult = daemon_call(mut d, "shot", std.json.encode(since))?.decode_result()?
+        assert !seen.changed && seen.base64 is .None && seen.out_path is .None && seen.pixel_hash == full.pixel_hash
+        let hash = ShotParams { win_id, if_changed_from_hash: .Some(full.pixel_hash.clone()), out_path: .Some(path.clone()) }
+        let same: ShotResult = daemon_call(mut d, "shot", std.json.encode(hash))?.decode_result()?
+        assert !same.changed && same.base64 is .None && same.out_path is .None && same.pixel_hash == full.pixel_hash
+        assert !std.sys.Fs.exists(path)?
+        assert daemon_error(mut d, "shot", std.json.encode(ShotParams { out_path: .Some(""), ..since.clone() }))? == -32602
+
+        assert daemon_error(mut d, "key", std.json.encode(KeyParams { win_id, key: "a" }))? == 0
+        assert daemon_error(mut d, "wait_damage", std.json.encode(WaitDamageParams { win_id, since_seq: seq }))? == 0
+        assert daemon_error(mut d, "wait_idle", std.json.encode(WaitIdleParams { win_id }))? == 0
+        for p in [ShotParams { out_path: .None, ..since.clone() }, ShotParams { out_path: .None, ..hash.clone() }] {
+            let after: ShotResult = daemon_call(mut d, "shot", std.json.encode(p))?.decode_result()?
+            assert after.changed && after.base64 is .Some(_) && after.pixel_hash != full.pixel_hash && after.damage_seq > seq
+        }
+
+        // Only the three new images are keyframes to compare a replay with.
+        d.flush_journal()
+        let records = parse_journal_jsonl(std.sys.Fs.read_text(d.config.paths.journal_path)?)?
+        let keyframes: u64 = 0
+        for record in records {
+            if record.entry is .Keyframe { pixel_hash, .. } {
+                assert !pixel_hash.is_empty()
+                keyframes += 1
+            }
+        }
+        assert keyframes == 3
+    }
+}
+
+@timeout(ms: 90000)
+test "daemon live: Chrome counts the clicks of one request and sees its modifiers, which do not stay down" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live
+    } {
+        let dir = socket_dir("t")?
+        defer close_socket_dir(move dir)
+        let d = test_daemon(dir.path)?
+        defer ArgosDaemon.close(move d)
+        let page = "data:text/html,<title>CLICKS</title><body style='height:100vh;margin:0' onclick='document.title=%22n%22%2Bevent.detail%2B(event.ctrlKey?%22C%22:%22%22)%2B(event.shiftKey?%22S%22:%22%22)%2B%22;%22'>"
+        let argv: Vec<str> = ["google-chrome-stable", page]
+        assert daemon_error(mut d, "spawn", std.json.encode(SpawnParams { argv }))? == 0
+        let wait = WaitWindowParams { title: .Some("CLICKS"), timeout_ms: 25000 }
+        let mapped: WindowInfo = daemon_call(mut d, "wait_window", std.json.encode(wait))?.decode_result()?
+        let win_id = mapped.win_id
+        assert daemon_error(mut d, "wait_idle", std.json.encode(WaitIdleParams { win_id, quiet_ms: 500, timeout_ms: 15000 }))? == 0
+        let clicks: Vec<(PointerParams, str)> = [
+            (PointerParams { win_id, kind: "click", x: 300.0, y: 300.0, clicks: 3, mods: ["Ctrl", "Shift"] }, "n3CS;"),
+            (PointerParams { win_id, kind: "click", x: 500.0, y: 450.0 }, "n1;"),
+            (PointerParams { win_id, kind: "click", x: 300.0, y: 300.0, clicks: 2 }, "n2;"),
+        ]
+        for (click, title) in clicks {
+            assert daemon_error(mut d, "pointer", std.json.encode(click))? == 0
+            let retitled = WaitWindowParams { title: .Some(title.clone()), timeout_ms: 10000 }
+            let after: WindowInfo = daemon_call(mut d, "wait_window", std.json.encode(retitled))?.decode_result()?
+            std.sys.Stdio.eprintln("title after the click: ${after.title}")
+        }
+        for bad in [
+            PointerParams { win_id, kind: "click", x: 1.0, y: 1.0, clicks: 0 },
+            PointerParams { win_id, kind: "click", x: 1.0, y: 1.0, clicks: 4 },
+            PointerParams { win_id, kind: "click", x: 1.0, y: 1.0, mods: ["Hyper"] },
+        ] {
+            assert daemon_error(mut d, "pointer", std.json.encode(bad))? == -32602
+        }
     }
 }
 

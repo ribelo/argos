@@ -1,5 +1,5 @@
 /// The `argos` program: runs a session daemon, sends one request to a running one, shows sessions in a window or
-/// records them as a film, or exports a journal.
+/// records them as a film, serves them to MCP clients, or exports a journal.
 namespace argos
 
 priv const EXIT_FAILURE: u8 = 1
@@ -36,9 +36,17 @@ pub fn main() -> u8
         }
     }
     match command {
-        .Start { session, runtime_dir } => provide { bwl.ScmSys, bwl.SocketIo.Live } {
-            finish(try serve_session(session, runtime_dir))
+        .Start { session, runtime_dir, exit_on_stdin_eof } => provide { bwl.ScmSys, bwl.SocketIo.Live } {
+            finish(try serve_session(session, runtime_dir, exit_on_stdin_eof))
         }
+        .Mcp { session, socket, runtime_dir, allow_raw_spawn } => finish(try {
+            run_mcp_stdio(McpServerConfig {
+                session: session.clone(),
+                socket: absolute_option(socket),
+                runtime_dir: absolute_option(runtime_dir),
+                allow_raw_spawn,
+            })?
+        })
         .Attach { session, win_id, fps, width, height, display, .. } => provide { bwl.ScmSys } {
             finish(try {
                 run_attach(AttachConfig {
@@ -135,8 +143,9 @@ priv fn runtime_root(runtime_dir: Option<str>) -> str needs { std.sys.Env } fail
     }
 }
 
-/// Runs the daemon of `session` until `argos stop`, SIGTERM or SIGINT. `runtime_dir` holds the session directories.
-priv fn serve_session(session: str, runtime_dir: Option<str>)
+/// Runs the daemon of `session` until `argos stop`, SIGTERM or SIGINT, or with `exit_on_stdin_eof` until standard
+/// input ends. `runtime_dir` holds the session directories.
+priv fn serve_session(session: str, runtime_dir: Option<str>, exit_on_stdin_eof: bool)
     needs {
         std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Poll,
         std.sys.Unix, std.sys.Net, std.sys.Signals, bwl.ScmSys, bwl.SocketIo
@@ -147,7 +156,7 @@ priv fn serve_session(session: str, runtime_dir: Option<str>)
     // Watched from before the first child and socket exist, so that a signal always cleans up both.
     let signals = std.sys.Signals.open([.Int, .Term]) catch { e => fail io_error("watch signals", e) }
     defer { std.sys.Signals.close(move signals) ?? () }
-    let daemon = ArgosDaemon.start(DaemonConfig { paths: paths.clone() })?
+    let daemon = ArgosDaemon.start(DaemonConfig { paths: paths.clone(), exit_on_stdin_eof })?
     defer ArgosDaemon.close(move daemon)
     let banner = ReadyBanner {
         session: paths.session.clone(),
@@ -208,6 +217,8 @@ priv fn command_socket(command: CliCommand) -> str needs { std.sys.Env } fails {
         | .WaitIdle { session, socket, .. } | .WaitWindow { session, socket, .. }
         | .ClipboardGet { session, socket, .. } | .ClipboardSet { session, socket, .. }
         | .Handoff { session, socket, .. } | .Spawn { session, socket, .. } => resolve_rpc_socket(session, socket)?
-        .Start { .. } | .AttachAll { .. } | .RecordCanvas { .. } | .ExportScript { .. } => fail .InvalidParams { detail: "the command has no socket" }
+        .Start { .. } | .AttachAll { .. } | .RecordCanvas { .. } | .ExportScript { .. } | .Mcp { .. } => fail .InvalidParams {
+            detail: "the command has no socket",
+        }
     }
 }

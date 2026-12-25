@@ -13,7 +13,7 @@ pub fn cli_usage() -> str {
     """
     usage: argos [--session NAME] [--socket PATH] COMMAND
 
-      start [--runtime-dir DIR]
+      start [--runtime-dir DIR] [--exit-on-stdin-eof]
       stop
       session-info
       windows
@@ -34,12 +34,16 @@ pub fn cli_usage() -> str {
       attach --all | --sessions NAME,NAME [--runtime-dir DIR] [--fps N] [--width W] [--height H] [--display WAYLAND_DISPLAY] [--follow-handoff] [--camera-track PATH]
       record-canvas --out FILE [--storyboard JSON] [--sessions NAME,NAME] [--runtime-dir DIR] [--fps N] [--width W] [--height H] [--duration-ms MS]
       export-script JOURNAL
+      mcp [--runtime-dir DIR] [--allow-raw-spawn]
 
     Options may stand before or after COMMAND. After -- everything is an operand.
     stop, resume and attach use the session's admin.sock, all others its agent.sock. --socket names the
     one the command needs. attach --all and record-canvas show every session of --runtime-dir, or those that
     --sessions names. The --storyboard file holds the keyframes of the camera. --follow-handoff moves the camera to
-    a window in handoff and back. --camera-track plays the keyframes in PATH each time that file appears or changes.
+    a window in handoff and back. mcp serves the Model Context Protocol on standard input and output: with --session it
+    uses that session through its agent.sock, and without it starts sessions of its own and ends them with itself.
+    --allow-raw-spawn lets its clients start any program. --exit-on-stdin-eof ends the session when the process that
+    holds the other end of standard input is gone. --camera-track plays the keyframes in PATH each time that file appears or changes.
     """
 }
 
@@ -71,10 +75,14 @@ priv fn parse_command(mut scan: CliScan, name: str) -> CliCommand fails { ArgosE
     if name == "record-canvas" {
         return parse_record_canvas(mut scan)?
     }
+    if name == "mcp" {
+        return parse_mcp(mut scan)?
+    }
     let session = scan.options.remove("--session") ?? "default"
     if name == "start" {
         check_operands(scan, [])?
-        return .Start { session, runtime_dir: scan.options.remove("--runtime-dir") }
+        let exit_on_stdin_eof = scan.options.remove("--exit-on-stdin-eof") is .Some(_)
+        return .Start { session, runtime_dir: scan.options.remove("--runtime-dir"), exit_on_stdin_eof }
     }
     let socket = scan.options.remove("--socket")
     match name {
@@ -198,6 +206,20 @@ priv fn parse_command(mut scan: CliScan, name: str) -> CliCommand fails { ArgosE
     }
 }
 
+priv fn parse_mcp(mut scan: CliScan) -> CliCommand fails { ArgosError } {
+    check_operands(scan, [])?
+    let session = scan.options.remove("--session")
+    let socket = scan.options.remove("--socket")
+    let runtime_dir = scan.options.remove("--runtime-dir")
+    if socket is .Some(_) && session is .None {
+        fail .InvalidParams { detail: "'mcp' needs --session with --socket" }
+    }
+    if socket is .Some(_) && runtime_dir is .Some(_) {
+        fail .InvalidParams { detail: "'mcp' takes --socket or --runtime-dir, not both" }
+    }
+    .Mcp { session, socket, runtime_dir, allow_raw_spawn: scan.options.remove("--allow-raw-spawn") is .Some(_) }
+}
+
 /// Parses `attach` for several sessions. `--sessions` alone stands for `--all` too.
 priv fn parse_attach_all(mut scan: CliScan) -> CliCommand fails { ArgosError } {
     check_operands(scan, [])?
@@ -262,7 +284,8 @@ priv fn scan_args(args: [str]) -> CliScan fails { ArgosError } {
         if scan.options.contains(name) {
             fail .InvalidParams { detail: "option '$name' is given twice" }
         }
-        if name is "--no-isolate" | "--redact" | "--all" | "--follow-handoff" && inline_value is .None {
+        if name is "--no-isolate" | "--redact" | "--all" | "--follow-handoff" | "--exit-on-stdin-eof" | "--allow-raw-spawn"
+            && inline_value is .None {
             scan.options.insert(name, "")
             continue
         }
@@ -448,7 +471,7 @@ priv fn default_runtime_root() -> str needs { std.sys.Env } fails { ArgosError }
 /// Values JSON-RPC cannot carry (a non-finite coordinate, an empty `argv`) fail `InvalidParams`.
 pub fn build_cli_rpc_request(cmd: CliCommand) -> Option<(str, str)> fails { ArgosError } {
     match cmd {
-        .Start { .. } | .Attach { .. } | .AttachAll { .. } | .RecordCanvas { .. } | .ExportScript { .. } => .None
+        .Start { .. } | .Attach { .. } | .AttachAll { .. } | .RecordCanvas { .. } | .ExportScript { .. } | .Mcp { .. } => .None
         .Stop { .. } => .Some(("shutdown", "{}"))
         .SessionInfo { .. } => .Some(("session_info", "{}"))
         .Windows { .. } => .Some(("windows", "{}"))

@@ -1,0 +1,524 @@
+/// Tests of `argos mcp`: the protocol and every tool over a scripted backend, and the built program over its real
+/// standard streams with `foot` as the application.
+namespace argos
+
+/// What reached the scripted backend, in order.
+priv service McpCalls {
+    fn add(call: str)
+    fn take() -> Vec<str>
+}
+
+priv layer McpCalls.Memory: McpCalls {
+    let calls: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    fn add(call: str) { calls.with_mutex(|mut c: Vec<str>| { c.push(call.clone()) }) }
+    fn take() -> Vec<str> { calls.with_mutex(|mut c: Vec<str>| -> Vec<str> { std.mem.take(mut c) }) }
+}
+
+/// The sessions the scripted backend owns.
+priv service MockSessions {
+    fn names() -> Vec<str>
+    fn add(name: str)
+    fn remove(name: str)
+}
+
+priv layer MockSessions.Memory: MockSessions {
+    let held: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    fn names() -> Vec<str> { held.with_mutex(|mut n: Vec<str>| -> Vec<str> { n.clone() }) }
+    fn add(name: str) { held.with_mutex(|mut n: Vec<str>| { n.push(name.clone()) }) }
+    fn remove(name: str) { held.with_mutex(|mut n: Vec<str>| { n.retain({ other => other != name }) }) }
+}
+
+/// Starts sessions `mcp-1`, `mcp-2` and so on, and records what reaches an agent socket.
+priv layer McpBackend.Mock: McpBackend needs { McpCalls, MockSessions } {
+    fn owned_sessions() -> Vec<str> { MockSessions.names() }
+    fn start_session() -> SessionInfoResult fails { ArgosError } {
+        let name = "mcp-${MockSessions.names().len() + 1}"
+        MockSessions.add(name)
+        SessionInfoResult {
+            session: name.clone(),
+            wayland_display: "wayland-0",
+            rpc_socket: "/r/$name/agent.sock",
+            admin_socket: "/r/$name/admin.sock",
+            runtime_dir: "/r/$name",
+            window_count: 0,
+            human_attached: false,
+        }
+    }
+    fn stop_session(session: str) fails { ArgosError } {
+        McpCalls.add("stop $session")
+        MockSessions.remove(session)
+    }
+    fn call_agent(session: str, method: str, params_json: str) -> str fails { ArgosError } {
+        McpCalls.add("$session $method $params_json")
+        let out = std.bytes.Bytes.new()
+        let id = jsonrpc.Id.Int { value: 1 }
+        match method {
+            "windows" => {
+                let windows: Vec<WindowInfo> = [mock_window(1)]
+                jsonrpc.encode_result_into(id, windows, mut out)
+            }
+            "spawn" => jsonrpc.encode_result_into(id, SpawnResult { pid: 7, profile_dir: .None }, mut out)
+            "shot" => {
+                let p: ShotParams = std.json.decode(params_json) catch { _ => fail .InvalidParams { detail: "shot" } }
+                let changed = p.if_changed_since_seq is .None && p.if_changed_from_hash is .None
+                let shot = ShotResult {
+                    win_id: p.win_id, width: 5, height: 3, damage_seq: 41, pixel_hash: "abc", format: p.format.clone(),
+                    out_path: .None, base64: if changed { .Some("UElYRUxT") } else { .None }, changed,
+                }
+                jsonrpc.encode_result_into(id, shot, mut out)
+            }
+            "clipboard_get" => {
+                let clip = ClipboardResult { mime: "text/plain", text: "copied", available_mimes: ["text/plain"] }
+                jsonrpc.encode_result_into(id, clip, mut out)
+            }
+            "wait_window" | "wait_damage" | "wait_idle" => {
+                if params_json.contains("25000") {
+                    encode_argos_error(id, .Timeout { op: method.clone() }, mut out)
+                } else if params_json.contains("\"win_id\":9") {
+                    encode_argos_error(id, .WindowNotFound { win_id: 9 }, mut out)
+                } else {
+                    jsonrpc.encode_result_into(id, mock_window(1), mut out)
+                }
+            }
+            "handoff_request" | "handoff_wait" => {
+                let status = HandoffStatusResult { win_id: 1, status: "pending", reason: .Some("log in"), human_control: true }
+                jsonrpc.encode_result_into(id, status, mut out)
+            }
+            "handoff_cancel" => {
+                let status = HandoffStatusResult { win_id: 1, status: "cancelled", human_control: false }
+                jsonrpc.encode_result_into(id, status, mut out)
+            }
+            "key" => {
+                if params_json.contains("\"win_id\":2") {
+                    encode_argos_error(id, .HumanControlLocked { win_id: 2 }, mut out)
+                } else {
+                    jsonrpc.encode_result_null_into(id, mut out)
+                }
+            }
+            _ => jsonrpc.encode_result_null_into(id, mut out)
+        }
+        out.into_str_lossy()
+    }
+}
+
+priv const MCP_INITIALIZE: str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#
+priv const MCP_INITIALIZED: str = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
+priv const MCP_LIST: str = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#
+
+priv fn tool_call_line(name: str, args: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"$name\",\"arguments\":$args}}"
+}
+
+/// Feeds one line and returns the one line that answers it, or "".
+priv fn mcp_exchange(config: McpServerConfig, mut session: mcp.Session, line: str) -> str needs { McpBackend } {
+    if session.feed(line) is .Some(event) {
+        answer_mcp_event(config, mut session, move event)
+    }
+    let frames = session.take_outbound()
+    if frames.is_empty() {
+        return ""
+    }
+    assert frames.len() == 1
+    std.text.from_utf8_lossy(frames[0].bytes.view_of())
+}
+
+/// A session that has shaken hands.
+priv fn ready_session(config: McpServerConfig) -> mcp.Session needs { McpBackend } fails { mcp.Error } {
+    let session = mcp_session(config)?
+    assert mcp_exchange(config, mut session, MCP_INITIALIZE).contains("\"name\":\"argos\"")
+    assert mcp_exchange(config, mut session, MCP_INITIALIZED) == ""
+    session
+}
+
+priv fn mcp_tool(config: McpServerConfig, mut session: mcp.Session, name: str, args: str) -> str needs { McpBackend } {
+    mcp_exchange(config, mut session, tool_call_line(name, args))
+}
+
+priv fn attached_config() -> McpServerConfig {
+    McpServerConfig { session: .Some("s1") }
+}
+
+priv fn is_tool_error(reply: str) -> bool {
+    reply.contains("\"isError\":true")
+}
+
+priv const SESSION_TOOLS: [str; 17] = [
+    "spawn", "windows", "shot", "click", "move", "drag", "scroll", "key", "type", "wait_window", "wait_damage", "wait_idle",
+    "clipboard_get", "clipboard_set", "handoff_request", "handoff_wait", "handoff_cancel",
+]
+
+test "mcp attached: the catalog neither starts nor stops sessions, and no tool takes one" {
+    provide { McpCalls.Memory, MockSessions.Memory, McpBackend.Mock } {
+        let config = attached_config()
+        let session = ready_session(config)?
+        let list = mcp_exchange(config, mut session, MCP_LIST)
+        for name in SESSION_TOOLS {
+            assert list.contains("\"name\":\"$name\"")
+        }
+        assert !list.contains("session_st") && !list.contains("\"session\"")
+        assert !list.contains("out_path") && !list.contains("cwd") && !list.contains("argv") && !list.contains("admin")
+        assert mcp_catalog(config)?.tools().len() == SESSION_TOOLS.len()
+
+        assert mcp_tool(config, mut session, "session_start", "{}").contains("unknown tool")
+        assert mcp_tool(config, mut session, "windows", "{}").contains("\"windows\":[{\"win_id\":1")
+        assert is_tool_error(mcp_tool(config, mut session, "windows", r#"{"session":"other"}"#))
+        assert McpCalls.take() == ["s1 windows {}"]
+    }
+}
+
+test "mcp self-managed: sessions are named by the server, chosen when alone, and only owned ones stop" {
+    provide { McpCalls.Memory, MockSessions.Memory, McpBackend.Mock } {
+        let config = McpServerConfig {}
+        let session = ready_session(config)?
+        let list = mcp_exchange(config, mut session, MCP_LIST)
+        assert list.contains("\"name\":\"session_start\"") && list.contains("\"name\":\"session_stop\"")
+        for tool in mcp_catalog(config)?.tools() {
+            assert tool.name == "session_start" || tool.input_schema.as_str().contains("\"session\":{")
+        }
+
+        assert mcp_tool(config, mut session, "windows", "{}").contains("call session_start first")
+        assert is_tool_error(mcp_tool(config, mut session, "session_start", r#"{"session":"mine"}"#))
+        let started = mcp_tool(config, mut session, "session_start", "{}")
+        assert started.contains(r#""structuredContent":{"session":"mcp-1","wayland_display":"wayland-0"}"#)
+        assert !started.contains("admin")
+        assert !is_tool_error(mcp_tool(config, mut session, "windows", "{}"))
+        assert is_tool_error(mcp_tool(config, mut session, "windows", r#"{"session":"default"}"#))
+
+        assert !is_tool_error(mcp_tool(config, mut session, "session_start", "{}"))
+        let unclear = mcp_tool(config, mut session, "windows", "{}")
+        assert is_tool_error(unclear) && unclear.contains("mcp-1, mcp-2")
+        assert !is_tool_error(mcp_tool(config, mut session, "windows", r#"{"session":"mcp-2"}"#))
+
+        let foreign = mcp_tool(config, mut session, "session_stop", r#"{"session":"default"}"#)
+        assert is_tool_error(foreign) && foreign.contains("runs no session 'default'")
+        assert !is_tool_error(mcp_tool(config, mut session, "session_stop", r#"{"session":"mcp-1"}"#))
+        assert is_tool_error(mcp_tool(config, mut session, "session_stop", r#"{"session":"mcp-1"}"#))
+        assert !is_tool_error(mcp_tool(config, mut session, "windows", "{}"))
+        assert McpCalls.take() == ["mcp-1 windows {}", "mcp-2 windows {}", "stop mcp-1", "mcp-2 windows {}"]
+    }
+}
+
+test "mcp shot: the image is a block of its own, and an unchanged window has none" {
+    provide { McpCalls.Memory, MockSessions.Memory, McpBackend.Mock } {
+        let config = attached_config()
+        let session = ready_session(config)?
+        let png = mcp_tool(config, mut session, "shot", r#"{"win_id":1}"#)
+        assert png.contains(r#"{"type":"image","data":"UElYRUxT","mimeType":"image/png"}"#)
+        assert png.contains(r#""structuredContent":{"changed":true,"win_id":1,"width":5,"height":3,"damage_seq":41,"pixel_hash":"abc","format":"png"}"#)
+        assert png.split("UElYRUxT").len() == 2
+        let webp = mcp_tool(config, mut session, "shot", r#"{"win_id":1,"format":"webp","crop":{"x":1,"y":2,"width":3,"height":1}}"#)
+        assert webp.contains("\"mimeType\":\"image/webp\"")
+        for args in [r#"{"win_id":1,"if_changed_since_seq":41}"#, r#"{"win_id":1,"if_changed_from_hash":"abc"}"#] {
+            let same = mcp_tool(config, mut session, "shot", args)
+            assert same.contains("\"changed\":false") && !same.contains("\"type\":\"image\"") && !is_tool_error(same)
+        }
+        McpCalls.take()
+        let written = mcp_tool(config, mut session, "shot", r#"{"win_id":1,"out_path":"/etc/x"}"#)
+        assert is_tool_error(written) && McpCalls.take().is_empty()
+    }
+}
+
+test "mcp spawn: only known applications and pages start, unless raw argv is allowed" {
+    provide { McpCalls.Memory, MockSessions.Memory, McpBackend.Mock } {
+        let config = attached_config()
+        let session = ready_session(config)?
+        let refused: [(str, str); 12] = [
+            (r#"{"argv":["sh","-c","id"]}"#, "--allow-raw-spawn"),
+            (r#"{"app":"chrome","url":"--disable-web-security"}"#, "'url' must start with"),
+            (r#"{"app":"chrome","url":"file:///etc/passwd"}"#, "'url' must start with"),
+            (r#"{"app":"chrome","url":" https://example.com"}"#, "'url' must start with"),
+            (r#"{"app":"chrome","url":"javascript:alert(1)"}"#, "'url' must start with"),
+            (r#"{"app":"chrome","url":""}"#, "'url' must start with"),
+            (r#"{"app":"foot","url":"https://example.com"}"#, "'foot' opens no 'url'"),
+            (r#"{"app":"sh"}"#, "unknown app 'sh'"),
+            (r#"{"app":"/bin/sh"}"#, "unknown app"),
+            (r#"{"app":"foot","cwd":"/"}"#, "invalid params"),
+            ("{}", "missing 'app'"),
+            (r#"{"app":7}"#, "invalid params"),
+        ]
+        for (args, why) in refused {
+            let reply = mcp_tool(config, mut session, "spawn", args)
+            assert is_tool_error(reply) && reply.contains(why)
+        }
+        assert McpCalls.take().is_empty()
+
+        for args in [
+            r#"{"app":"chrome","url":"https://example.com"}"#, r#"{"app":"chromium"}"#, r#"{"app":"foot"}"#, r#"{"app":"alacritty"}"#,
+        ] {
+            assert mcp_tool(config, mut session, "spawn", args).contains("\"pid\":7")
+        }
+        let started: Vec<SpawnParams> = []
+        for call in McpCalls.take() {
+            started.push(std.json.decode<SpawnParams>(call.replace("s1 spawn ", ""))?)
+        }
+        assert started == [
+            SpawnParams { argv: ["google-chrome-stable", "https://example.com"], isolate_browser: true },
+            SpawnParams { argv: ["chromium"], isolate_browser: true },
+            SpawnParams { argv: ["foot"], isolate_browser: false },
+            SpawnParams { argv: ["alacritty"], isolate_browser: false },
+        ]
+
+        let raw = McpServerConfig { allow_raw_spawn: true, ..attached_config() }
+        let raw_session = ready_session(raw)?
+        assert mcp_exchange(raw, mut raw_session, MCP_LIST).contains("\"argv\":{")
+        assert !is_tool_error(mcp_tool(raw, mut raw_session, "spawn", r#"{"argv":["sh","-c","id"]}"#))
+        assert is_tool_error(mcp_tool(raw, mut raw_session, "spawn", r#"{"argv":["sh"],"app":"foot"}"#))
+        assert McpCalls.take().len() == 1
+    }
+}
+
+test "mcp key: a chord splits into its key and modifiers" {
+    let cases: Vec<(str, str, Vec<str>)> = [
+        ("ctrl+shift+t", "t", ["Ctrl", "Shift"]),
+        ("alt+F4", "F4", ["Alt"]),
+        ("Return", "Return", []),
+        ("enter", "Return", []),
+        ("ctrl++", "+", ["Ctrl"]),
+        ("+", "+", []),
+        ("Ctrl+T", "t", ["Ctrl"]),
+        ("T", "t", ["Shift"]),
+        ("f", "f", []),
+        ("super+f12", "F12", ["Super"]),
+        ("shift", "Shift", []),
+        ("control+Page Down", "Page Down", ["Ctrl"]),
+    ]
+    for (chord, key, mods) in cases {
+        assert parse_chord(chord)? == (key.clone(), mods.clone())
+    }
+    for chord in ["", "ctrl+", "hyper+a", "a+b", "+a", "ctrl++a"] {
+        assert (try parse_chord(chord)).is_err()
+    }
+}
+
+test "mcp input: pointer verbs, taps and submitted text map to agent requests" {
+    provide { McpCalls.Memory, MockSessions.Memory, McpBackend.Mock } {
+        let config = attached_config()
+        let session = ready_session(config)?
+        let pointers: Vec<(str, str, PointerParams)> = [
+            ("click", r#"{"win_id":1,"x":10,"y":2.5}"#, PointerParams { win_id: 1, kind: "click", x: 10.0, y: 2.5 }),
+            (
+                "click", r#"{"win_id":1,"x":1,"y":2,"button":"right","clicks":3,"mods":["ctrl","shift"]}"#,
+                PointerParams { win_id: 1, kind: "click", x: 1.0, y: 2.0, button: "right", clicks: 3, mods: ["Ctrl", "Shift"] },
+            ),
+            ("move", r#"{"win_id":1,"x":1,"y":2}"#, PointerParams { win_id: 1, kind: "move", x: 1.0, y: 2.0 }),
+            (
+                "drag", r#"{"win_id":1,"x":1,"y":2,"to_x":3,"to_y":4}"#,
+                PointerParams { win_id: 1, kind: "drag", x: 1.0, y: 2.0, to_x: .Some(3.0), to_y: .Some(4.0) },
+            ),
+            (
+                "scroll", r#"{"win_id":1,"x":1,"y":2,"dy":-5}"#,
+                PointerParams { win_id: 1, kind: "scroll", x: 1.0, y: 2.0, dy: -5.0 },
+            ),
+        ]
+        for (tool, args, want) in pointers {
+            assert mcp_tool(config, mut session, tool, args).contains("\"ok\":true")
+            let calls = McpCalls.take()
+            assert calls.len() == 1 && calls[0].starts_with("s1 pointer ")
+            assert std.json.decode<PointerParams>(calls[0].replace("s1 pointer ", ""))? == want
+        }
+        assert is_tool_error(mcp_tool(config, mut session, "click", r#"{"win_id":1,"x":1,"y":2,"mods":["hyper"]}"#))
+        assert is_tool_error(mcp_tool(config, mut session, "key", r#"{"win_id":1,"chord":"a","action":"down"}"#))
+        assert McpCalls.take().is_empty()
+
+        mcp_tool(config, mut session, "key", r#"{"win_id":1,"chord":"ctrl+shift+t"}"#)
+        mcp_tool(config, mut session, "type", r#"{"win_id":1,"text":"hi","submit":true,"redact":true}"#)
+        mcp_tool(config, mut session, "type", r#"{"win_id":1,"text":"hi"}"#)
+        let locked = mcp_tool(config, mut session, "type", r#"{"win_id":2,"text":"hi","submit":true}"#)
+        assert is_tool_error(locked) && locked.contains("the text was typed, but Return was not pressed: window 2 is under human control")
+        let redacted = std.json.encode(TypeParams { win_id: 1, text: "hi", redact: true })
+        assert McpCalls.take().slice(0, 4) == [
+            "s1 key ${std.json.encode(KeyParams { win_id: 1, key: "t", mods: ["Ctrl", "Shift"] })}",
+            "s1 type $redacted",
+            "s1 key ${std.json.encode(KeyParams { win_id: 1, key: "Return" })}",
+            "s1 type ${std.json.encode(TypeParams { win_id: 1, text: "hi" })}",
+        ]
+
+        assert !is_tool_error(mcp_tool(config, mut session, "clipboard_set", r#"{"text":"x"}"#))
+        assert mcp_tool(config, mut session, "clipboard_get", "{}").contains("\"text\":\"copied\"")
+    }
+}
+
+test "mcp waits: a timeout is an answer, and no wait outlasts the limit" {
+    provide { McpCalls.Memory, MockSessions.Memory, McpBackend.Mock } {
+        let config = attached_config()
+        let session = ready_session(config)?
+        let waits: [(str, str); 3] = [
+            ("wait_window", r#""app_id":"foot""#), ("wait_damage", r#""win_id":1"#), ("wait_idle", r#""win_id":1"#),
+        ]
+        for (tool, arg) in waits {
+            let late = mcp_tool(config, mut session, tool, "{$arg,\"timeout_ms\":999999}")
+            assert !is_tool_error(late) && late.contains(r#""structuredContent":{"timed_out":true,"window":null}"#)
+            assert McpCalls.take()[0].contains("\"timeout_ms\":25000")
+            let met = mcp_tool(config, mut session, tool, "{$arg,\"timeout_ms\":40}")
+            assert met.contains(r#""structuredContent":{"timed_out":false,"window":{"win_id":1"#)
+            assert McpCalls.take()[0].contains("\"timeout_ms\":40")
+        }
+        // Every other failure of a wait stays one.
+        let gone = mcp_tool(config, mut session, "wait_idle", r#"{"win_id":9}"#)
+        assert is_tool_error(gone) && gone.contains("window 9 not found")
+    }
+}
+
+test "mcp handoff: request, wait and cancel are three calls, and a pending wait is no error" {
+    provide { McpCalls.Memory, MockSessions.Memory, McpBackend.Mock } {
+        let config = attached_config()
+        let session = ready_session(config)?
+        let pending = r#""structuredContent":{"win_id":1,"status":"pending","reason":"log in","human_control":true}"#
+        assert mcp_tool(config, mut session, "handoff_request", r#"{"win_id":1,"reason":"log in"}"#).contains(pending)
+        let waited = mcp_tool(config, mut session, "handoff_wait", r#"{"win_id":1,"timeout_ms":60000}"#)
+        assert waited.contains(pending) && !is_tool_error(waited)
+        assert mcp_tool(config, mut session, "handoff_cancel", r#"{"win_id":1}"#).contains("\"status\":\"cancelled\"")
+        assert McpCalls.take() == [
+            r#"s1 handoff_request {"win_id":1,"reason":"log in"}"#,
+            r#"s1 handoff_wait {"win_id":1,"timeout_ms":25000}"#,
+            r#"s1 handoff_cancel {"win_id":1}"#,
+        ]
+    }
+}
+
+test "mcp attached: the human's socket is refused" {
+    provide { std.sys.SystemEnv } {
+        let config = McpServerConfig { session: .Some("s1"), socket: .Some("/r/s1/admin.sock") }
+        assert (try attached_socket(config)) is .Err(.InvalidParams { .. })
+        let below = McpServerConfig { session: .Some("s1"), runtime_dir: .Some("/r") }
+        assert attached_socket(below)? == .Some("/r/s1/agent.sock")
+        assert attached_socket(McpServerConfig {})? is .None
+        assert (try attached_socket(McpServerConfig { session: .Some("../s1") })) is .Err(.InvalidParams { .. })
+    }
+}
+
+/// Starts the built program as an MCP server. `foot` finds no configuration of the user and runs a plain `sh`.
+priv fn mcp_process(program: str, root: str, args: [str]) -> std.sys.IoChild
+    needs { std.sys.Process }
+    fails { std.sys.IoError }
+{
+    let argv: Vec<str> = ["env", "XDG_CONFIG_HOME=$root", "SHELL=sh", "ENV=", program.clone(), "mcp", "--runtime-dir", root.clone()]
+    for arg in args {
+        argv.push(arg.clone())
+    }
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: true }
+    std.sys.spawn_io(std.sys.argv_command(argv), options)?
+}
+
+/// Sends one line to the server and returns its reply line.
+priv fn mcp_ask(mut server: std.sys.IoChild, line: str) -> str fails { std.sys.IoError } {
+    server.write_all(std.bytes.of_str("$line\n"))?
+    let reply = std.bytes.Bytes.new()
+    while !reply.view_of().ends_with(std.bytes.of_str("\n")) {
+        assert server.read_stdout_within(mut reply, 40_000_000_000)? > 0
+    }
+    reply.into_str_lossy()
+}
+
+/// The `structuredContent` of a tool call that succeeds.
+priv fn mcp_result<T: std.Json>(mut server: std.sys.IoChild, name: str, args: str) -> T
+    needs { std.sys.Stdio }
+    fails { std.sys.IoError, std.json.Bad, std.NotFound }
+{
+    let reply = mcp_ask(mut server, tool_call_line(name, args))?
+    std.sys.Stdio.eprintln("$name $args -> ${reply[0..reply.floor_char_boundary(std.num.min(reply.len(), 300))]}")
+    assert !is_tool_error(reply)
+    let content = std.json.Value.parse(reply)?.get("result")?.get("structuredContent")?
+    std.json.decode<T>(content.encode())?
+}
+
+/// How an MCP client may end its server.
+@derive(Copy, std.Eq, std.Show)
+priv enum McpEnding {
+    StopThenEof
+    Eof
+    Kill
+}
+
+@timeout(ms: 180000)
+test "mcp live: the program starts, drives and ends a session over its standard streams, and leaves no process" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio
+    } {
+        let dir = socket_dir("m")?
+        defer close_socket_dir(move dir)
+        let root = dir.path
+        let program = std.path.join(root, "argos")
+        build_argos(program, proof_path("argos-mcp-bin-db", root))?
+
+        for ending in [McpEnding.StopThenEof, McpEnding.Eof, McpEnding.Kill] {
+            let server = mcp_process(program, root, [])?
+            let (foot_pid, spawned_pid, exit) = {
+                defer std.sys.IoChild.abort(move server)
+                assert mcp_ask(mut server, MCP_INITIALIZE)?.contains("\"name\":\"argos\"")
+                server.write_all(std.bytes.of_str("$MCP_INITIALIZED\n"))?
+                assert mcp_ask(mut server, MCP_LIST)?.contains("\"name\":\"session_start\"")
+                let started: McpStarted = mcp_result(mut server, "session_start", "{}")?
+                assert started.session.starts_with("mcp-") && started.wayland_display == "wayland-0"
+                let spawned: SpawnResult = mcp_result(mut server, "spawn", r#"{"app":"foot"}"#)?
+                let opened: McpWaited = mcp_result(mut server, "wait_window", r#"{"app_id":"foot","timeout_ms":20000}"#)?
+                let .Some(foot) = opened.window else { fail std.NotFound {} }
+                let win = "\"win_id\":${foot.win_id}"
+                let _: McpWaited = mcp_result(mut server, "wait_idle", "{$win,\"quiet_ms\":700,\"timeout_ms\":15000}")?
+
+                let shown = mcp_ask(mut server, tool_call_line("shot", "{$win}"))?
+                assert shown.contains("\"type\":\"image\"") && shown.contains("\"mimeType\":\"image/png\"")
+                let shot: McpShotMeta = mcp_result(mut server, "shot", "{$win}")?
+                assert shot.changed && shot.width > 0 && shot.damage_seq > 0
+                let again = mcp_ask(mut server, tool_call_line("shot", "{$win,\"if_changed_since_seq\":${shot.damage_seq}}"))?
+                assert again.contains("\"changed\":false") && !again.contains("\"type\":\"image\"")
+                assert again.contains(shot.pixel_hash)
+                let same = mcp_ask(mut server, tool_call_line("shot", "{$win,\"if_changed_from_hash\":\"${shot.pixel_hash}\"}"))?
+                assert same.contains("\"changed\":false") && !same.contains("\"type\":\"image\"")
+
+                // What is submitted runs, so that its output is a change.
+                let marker = std.path.join(root, "ran-$ending")
+                let _: McpDone = mcp_result(mut server, "type", "{$win,\"text\":\"echo done > $marker\",\"submit\":true}")?
+                let drawn: McpWaited = mcp_result(mut server, "wait_damage", "{$win,\"since_seq\":${shot.damage_seq}}")?
+                assert !drawn.timed_out
+                assert test_wait_line(marker) == "done\n"
+
+                // The lock of a handoff outlasts its wait, and the input it refuses is a tool error.
+                let _: HandoffStatusResult = mcp_result(mut server, "handoff_request", "{$win,\"reason\":\"log in\"}")?
+                let held: HandoffStatusResult = mcp_result(mut server, "handoff_wait", "{$win,\"timeout_ms\":100}")?
+                assert held.status == "pending" && held.human_control
+                assert is_tool_error(mcp_ask(mut server, tool_call_line("key", "{$win,\"chord\":\"a\"}"))?)
+                let back: HandoffStatusResult = mcp_result(mut server, "handoff_cancel", "{$win}")?
+                assert back.status == "cancelled" && !back.human_control
+
+                // A second server attached to the session sees its window and may not end it.
+                let guest = mcp_process(program, root, ["--session", started.session.clone()])?
+                {
+                    defer std.sys.IoChild.abort(move guest)
+                    assert mcp_ask(mut guest, MCP_INITIALIZE)?.contains("\"serverInfo\"")
+                    assert !mcp_ask(mut guest, MCP_LIST)?.contains("session_st")
+                    let seen: McpWindows = mcp_result(mut guest, "windows", "{}")?
+                    assert seen.windows.len() == 1 && seen.windows[0].win_id == foot.win_id
+                    guest.close_stdin()
+                    assert guest.wait_within(10_000_000_000)? is .Some(.Code { code: 0 })
+                }
+                assert !test_pid_gone(foot.pid) && processes_naming(started.session)? > 0
+
+                match ending {
+                    .StopThenEof => {
+                        let _: McpDone = mcp_result(mut server, "session_stop", "{\"session\":\"${started.session}\"}")?
+                        assert processes_naming(started.session)? == 0
+                        assert await_true(2_000) { test_pid_gone(foot.pid) }
+                        assert is_tool_error(mcp_ask(mut server, tool_call_line("windows", "{}"))?)
+                        server.close_stdin()
+                    }
+                    .Eof => server.close_stdin()
+                    .Kill => std.sys.Process.kill(server.pid().to_u64(), std.sys.SIGKILL)?
+                }
+                (foot.pid, spawned.pid, server.wait_within(20_000_000_000)?)
+            }
+            std.sys.Stdio.eprintln("$ending: $exit")
+            assert (exit is .Some(.Code { code: 0 })) == (ending != .Kill)
+            // Only this run's processes have the directory on their command line.
+            assert await_true(10_000) { processes_naming("$root/")? == 0 && processes_naming("--runtime-dir\u{0}$root")? == 0 }?
+            assert await_true(2_000) { test_pid_gone(foot_pid) && test_pid_gone(spawned_pid) }
+        }
+        for entry in std.sys.Fs.list(root)? {
+            if entry.name.starts_with("mcp-") {
+                for left in std.sys.Fs.list(std.path.join(root, entry.name))? {
+                    assert !left.name.ends_with(".sock") && left.name != "wayland"
+                }
+            }
+        }
+    }
+}

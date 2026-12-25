@@ -6,6 +6,9 @@ namespace argos
 pub struct SessionPaths {
     pub session: str
     pub runtime_dir: str
+    /// Dedicated Wayland-only `XDG_RUNTIME_DIR` passed to spawned apps (`<runtime_dir>/wayland`),
+    /// keeping `agent.sock` and `admin.sock` out of client processes' runtime directory.
+    pub wayland_runtime_dir: str
     pub wayland_display: str
     pub wayland_socket: str
     /// Agent-facing JSON-RPC control socket (`agent.sock`, mode `0600`).
@@ -47,11 +50,13 @@ pub fn SessionPaths.resolve_with_state(session: str, runtime_root: str, state_ro
         _ => dir.clone()
     }
     let display = "wayland-0"
+    let wayland_dir = std.path.join(dir, "wayland")
     SessionPaths {
         session: session.clone(),
         runtime_dir: dir.clone(),
+        wayland_runtime_dir: wayland_dir.clone(),
         wayland_display: display,
-        wayland_socket: std.path.join(dir, display),
+        wayland_socket: std.path.join(wayland_dir, display),
         rpc_socket: std.path.join(dir, "agent.sock"),
         admin_socket: std.path.join(dir, "admin.sock"),
         journal_path: std.path.join(state_dir, "events.jsonl"),
@@ -68,6 +73,8 @@ pub struct DaemonConfig {
     pub record_journal: bool = true
     /// Remove isolated browser profile directories under `paths.profiles_dir` on `ArgosDaemon.close`.
     pub cleanup_profiles_on_close: bool = true
+    /// Watch stdin (fd 0) as a lifeline pipe and shut down cleanly on EOF/hangup.
+    pub exit_on_stdin_eof: bool = false
 }
 
 /// Non-blocking wait predicate evaluated on every daemon `Poller` tick.
@@ -77,6 +84,8 @@ pub enum WaitKind {
     Idle { win_id: WinId, quiet_ms: u64, last_seq: u64, quiet_since_ms: u64 }
     Window { app_id: Option<str>, title: Option<str> }
     Handoff { win_id: WinId, reason: str }
+    /// Non-destructive wait for a `handoff_request` lock: timing out or disconnecting never clears the lock.
+    HandoffWait { win_id: WinId }
 }
 
 /// One pending RPC client waiting on a deterministic compositor condition.
@@ -90,7 +99,7 @@ pub struct PendingWait {
 /// Parsed CLI subcommand for `argos`.
 @derive(std.Eq, std.Show)
 pub enum CliCommand {
-    Start { session: str, runtime_dir: Option<str> }
+    Start { session: str, runtime_dir: Option<str>, exit_on_stdin_eof: bool }
     Stop { session: str, socket: Option<str> }
     SessionInfo { session: str, socket: Option<str> }
     Windows { session: str, socket: Option<str> }
@@ -137,6 +146,12 @@ pub enum CliCommand {
         duration_ms: u64
     }
     ExportScript { journal_path: str }
+    Mcp {
+        session: Option<str>
+        socket: Option<str>
+        runtime_dir: Option<str>
+        allow_raw_spawn: bool
+    }
 }
 
 /// Returns whether `program` is a Chromium/Chrome/Electron binary requiring `--user-data-dir` and
@@ -150,6 +165,18 @@ pub fn is_chromium_like(program: str) -> bool {
         || base == "chromium"
         || base == "chromium-browser"
         || base == "electron"
+        || base == "brave"
+        || base == "brave-browser"
+        || base == "vivaldi"
+        || base == "vivaldi-stable"
+        || base == "msedge"
+        || base == "microsoft-edge"
+        || base == "code"
+        || base == "codium"
+        || base == "slack"
+        || base == "discord"
+        || base == "obsidian"
+        || base == "spotify"
 }
 
 priv fn basename_of(path: str) -> str {

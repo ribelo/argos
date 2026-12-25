@@ -17,9 +17,11 @@ priv fn request_of(cmd: CliCommand) -> (str, str) fails { ArgosError } {
 }
 
 test "session commands parse with default and explicit addressing" {
-    assert parse_words("start")? == .Start { session: "default", runtime_dir: .None }
+    assert parse_words("start")? == .Start { session: "default", runtime_dir: .None, exit_on_stdin_eof: false }
     assert parse_words("start --session s1 --runtime-dir /run/x")?
-        == .Start { session: "s1", runtime_dir: .Some("/run/x") }
+        == .Start { session: "s1", runtime_dir: .Some("/run/x"), exit_on_stdin_eof: false }
+    assert parse_words("start --exit-on-stdin-eof")?
+        == .Start { session: "default", runtime_dir: .None, exit_on_stdin_eof: true }
     assert parse_words("stop")? == .Stop { session: "default", socket: .None }
     assert parse_words("--session s1 session-info")? == .SessionInfo { session: "s1", socket: .None }
     assert parse_words("--socket=/a=b.sock windows --session s1")?
@@ -191,8 +193,27 @@ test "attach for several sessions and record-canvas parse with their defaults an
     }
 }
 
+test "mcp parses attached and self-managed, and is no single request" {
+    let own = parse_words("mcp")?
+    assert own == .Mcp { session: .None, socket: .None, runtime_dir: .None, allow_raw_spawn: false }
+    assert build_cli_rpc_request(own)? is .None
+    assert parse_words("mcp --runtime-dir /run/x --allow-raw-spawn")?
+        == .Mcp { session: .None, socket: .None, runtime_dir: .Some("/run/x"), allow_raw_spawn: true }
+    assert parse_words("mcp --session s1 --socket /a/agent.sock")?
+        == .Mcp { session: .Some("s1"), socket: .Some("/a/agent.sock"), runtime_dir: .None, allow_raw_spawn: false }
+    assert parse_words("mcp --session s1 --runtime-dir /run/x")?
+        == .Mcp { session: .Some("s1"), socket: .None, runtime_dir: .Some("/run/x"), allow_raw_spawn: false }
+}
+
 test "invalid arguments fail with a message that names them" {
-    let cases: [(str, str); 55] = [
+    let cases: [(str, str); 62] = [
+        ("mcp --socket /a", "'mcp' needs --session with --socket"),
+        ("mcp --session s1 --socket /a --runtime-dir /b", "'mcp' takes --socket or --runtime-dir, not both"),
+        ("mcp foot", "unexpected operand 'foot'"),
+        ("mcp --allow-raw-spawn=1", "unknown option '--allow-raw-spawn=1'"),
+        ("mcp --exit-on-stdin-eof", "option '--exit-on-stdin-eof' does not apply to 'mcp'"),
+        ("start --allow-raw-spawn", "option '--allow-raw-spawn' does not apply to 'start'"),
+        ("windows --exit-on-stdin-eof", "option '--exit-on-stdin-eof' does not apply to 'windows'"),
         ("--session s1", "missing command"),
         ("frobnicate", "unknown command 'frobnicate'"),
         ("windows --verbose", "unknown option '--verbose'"),
@@ -267,6 +288,7 @@ test "usage lists every command once" {
     for name in [
         "start", "stop", "session-info", "windows", "shot", "type", "key", "click", "scroll", "wait-damage",
         "wait-idle", "wait-window", "clipboard-get", "clipboard-set", "handoff", "resume", "spawn", "record-canvas", "export-script",
+        "mcp",
     ] {
         let count: u64 = 0
         for line in usage.lines() {
