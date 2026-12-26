@@ -729,14 +729,19 @@ test "argos start: SIGTERM, SIGINT and the end of its lifeline end the session c
 }
 
 /// A point inside the white text field of [[CHROME_PAGE]], which starts at the first opaque white run of
-/// 500 pixels.
+/// 500 pixels inside the blue page body (ignoring Chrome's light-theme toolbar above it).
 priv fn find_field(img: image.Image) -> Option<(f64, f64)> {
+    let in_page = false
     for y in 0..img.h {
+        let blue: u32 = 0
         let run: u32 = 0
         for x in 0..img.w {
             let at = (y.to_u64() * img.w.to_u64() + x.to_u64()) * 4
-            let (r, g, b) = (img.pixels[at], img.pixels[at + 1], img.pixels[at + 2])
-            if r > 250 && g > 250 && b > 250 && img.pixels[at + 3] == 255 {
+            let (r, g, b, a) = (img.pixels[at], img.pixels[at + 1], img.pixels[at + 2], img.pixels[at + 3])
+            if b > 140 && r < 60 && a == 255 {
+                blue += 1
+            }
+            if in_page && r > 250 && g > 250 && b > 250 && a == 255 {
                 run += 1
                 if run >= 500 {
                     return .Some((x.to_f64() - 200.0, y.to_f64() + 30.0))
@@ -744,6 +749,9 @@ priv fn find_field(img: image.Image) -> Option<(f64, f64)> {
             } else {
                 run = 0
             }
+        }
+        if blue >= 200 {
+            in_page = true
         }
     }
     .None
