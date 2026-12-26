@@ -47,14 +47,41 @@ jobs:
       - name: Fetch Blood packages
         run: nix develop --accept-flake-config -c blood pkg fetch
 
+      - name: Prepare runner runtime tools
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          mkdir -p /tmp/argos-ci-bin
+          if [ -x /usr/bin/dbus-run-session ]; then
+            ln -sf /usr/bin/dbus-run-session /tmp/argos-ci-bin/dbus-run-session
+          fi
+          nix develop --accept-flake-config -c bash -euo pipefail -c '
+            export PATH="/tmp/argos-ci-bin:$PATH"
+            export TMPDIR=/tmp
+            which dbus-run-session foot google-chrome-stable ffmpeg
+            dbus-run-session -- echo DBUS_OK
+            foot --version
+            google-chrome-stable --version
+            ffmpeg -version | head -n 1
+          '
+
       - name: Check
         run: nix develop --accept-flake-config -c blood check
 
       - name: Test
-        run: nix develop --accept-flake-config -c blood test
+        run: |
+          nix develop --accept-flake-config -c bash -euo pipefail -c '
+            export PATH="/tmp/argos-ci-bin:$PATH"
+            export TMPDIR=/tmp
+            blood test
+          '
 
       - name: Memory-scrubbed native tests
-        run: BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 nix develop --accept-flake-config -c blood test
+        run: |
+          nix develop --accept-flake-config -c bash -euo pipefail -c '
+            export PATH="/tmp/argos-ci-bin:$PATH"
+            export TMPDIR=/tmp
+            BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test
+          '
 
       - name: Lint
         run: nix develop --accept-flake-config -c blood lint
