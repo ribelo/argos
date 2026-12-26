@@ -50,18 +50,15 @@ jobs:
       - name: Prepare runner runtime tools
         run: |
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
-          if ! command -v ffmpeg >/dev/null 2>&1; then
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq --no-install-recommends ffmpeg
-          fi
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends ffmpeg dbus-daemon
           mkdir -p /tmp/argos-ci-bin
-          if [ -x /usr/bin/dbus-run-session ]; then
-            ln -sf /usr/bin/dbus-run-session /tmp/argos-ci-bin/dbus-run-session
-          fi
+          ln -sf /usr/bin/dbus-run-session /tmp/argos-ci-bin/dbus-run-session
+          ln -sf /usr/bin/dbus-daemon /tmp/argos-ci-bin/dbus-daemon
           nix develop --accept-flake-config -c bash -euo pipefail -c '
             export PATH="/tmp/argos-ci-bin:$PATH"
             export TMPDIR=/tmp
-            which dbus-run-session foot google-chrome-stable ffmpeg
+            which dbus-run-session dbus-daemon foot google-chrome-stable ffmpeg
             dbus-run-session -- echo DBUS_OK
             foot --version
             google-chrome-stable --version
