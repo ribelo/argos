@@ -33,8 +33,19 @@ jobs:
       - name: Cache Nix store
         uses: DeterminateSystems/magic-nix-cache-action@v11
 
+      - name: Cache Blood packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/blood
+          key: blood-pkg-${{ runner.os }}-${{ hashFiles('flake.lock', 'package.lock') }}
+          restore-keys: |
+            blood-pkg-${{ runner.os }}-
+
       - name: Blood version
         run: nix develop --accept-flake-config -c blood --version
+
+      - name: Fetch Blood packages
+        run: nix develop --accept-flake-config -c blood pkg fetch
 
       - name: Check
         run: nix develop --accept-flake-config -c blood check

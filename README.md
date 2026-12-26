@@ -59,12 +59,14 @@ Exposed MCP tools:
 ### Without Nix (any `x86_64` Linux with Blood `0.0.23` + `clang`)
 
 ```sh
+blood pkg fetch
 blood build --opt 3 argos.main -o ./argos
 ```
 
 ### With Nix
 
 ```sh
+nix develop --accept-flake-config -c blood pkg fetch
 nix develop --accept-flake-config -c blood build --opt 3 argos.main -o ./argos
 ```
 
