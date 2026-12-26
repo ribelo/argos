@@ -459,6 +459,7 @@ test "daemon live: an isolated Chrome renders, takes clicks and text, obeys take
             assert field is .Some(_)
             let (x, y) = field ?? (0.0, 0.0)
             assert daemon_error(mut d, "pointer", std.json.encode(PointerParams { win_id, kind: "click", x, y }))? == 0
+            let _ = daemon_call(mut d, "wait_idle", std.json.encode(WaitIdleParams { win_id, quiet_ms: 200, timeout_ms: 3000 }))?
             assert daemon_error(mut d, "type", typed)? == 0
             let retitled = WaitWindowParams { title: .Some("typed:zażółć 🙃"), timeout_ms: 10000 }
             let after: WindowInfo = daemon_call(mut d, "wait_window", std.json.encode(retitled))?.decode_result()?
