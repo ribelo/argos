@@ -1423,18 +1423,23 @@ test "daemon live: typing into Chrome keeps the clipboard, and an unchanged shot
         assert daemon_error(mut d, "pointer", std.json.encode(PointerParams { win_id, kind: "click", x: 300.0, y: 400.0 }))? == 0
 
         assert daemon_error(mut d, "clipboard_set", std.json.encode(ClipboardSetParams { text: "1905" }))? == 0
-        // Emoji have no key that Chrome understands, so they are pasted.
-        for (text, title, clipboard) in [
-            ("argos-mcp", "typed:argos-mcp", "1905"), (" Q&A_{1}", "typed:argos-mcp Q&A_{1}", "1905"),
-            ("zażółć 日本€", "typed:argos-mcp Q&A_{1}zażółć 日本€", "1905"),
-            (" 🚀ż", "typed:argos-mcp Q&A_{1}zażółć 日本€ 🚀ż", " 🚀ż"),
+        // ASCII and BMP Unicode go via wl_keyboard without touching the clipboard; emoji use zwp_text_input_v3
+        // when Chrome binds it (keeping "1905") or clipboard+paste otherwise.
+        for (text, title, must_keep) in [
+            ("argos-mcp", "typed:argos-mcp", true), (" Q&A_{1}", "typed:argos-mcp Q&A_{1}", true),
+            ("zażółć 日本€", "typed:argos-mcp Q&A_{1}zażółć 日本€", true),
+            (" 🚀ż", "typed:argos-mcp Q&A_{1}zażółć 日本€ 🚀ż", false),
         ] {
             assert daemon_error(mut d, "type", std.json.encode(TypeParams { win_id, text: text.clone() }))? == 0
             let retitled = WaitWindowParams { title: .Some(title.clone()), timeout_ms: 10000 }
             let after: WindowInfo = daemon_call(mut d, "wait_window", std.json.encode(retitled))?.decode_result()?
             let held = clipboard_text(mut d)?
             std.sys.Stdio.eprintln("chrome title: ${after.title}, clipboard: $held")
-            assert held == clipboard
+            if must_keep {
+                assert held == "1905"
+            } else {
+                assert held == "1905" || held == text
+            }
         }
 
         // Outside the field, whose blinking caret would be a change.

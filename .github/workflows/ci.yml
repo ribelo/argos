@@ -68,12 +68,25 @@ jobs:
       - name: Check
         run: nix develop --accept-flake-config -c blood check
 
-      - name: Test
+      - name: Test (unit)
         run: |
           nix develop --accept-flake-config -c bash -euo pipefail -c '
             export PATH="/tmp/argos-ci-bin:$PATH"
             export TMPDIR=/tmp
-            blood test
+            mapfile -t unit_tests < <(blood test --list | sed -n "s/ (depth .* native$//p" | grep -v "live:")
+            blood test "${unit_tests[@]}"
+          '
+
+      - name: Test (live Wayland, foot, Chrome, attach, record-canvas)
+        run: |
+          nix develop --accept-flake-config -c bash -euo pipefail -c '
+            export PATH="/tmp/argos-ci-bin:$PATH"
+            export TMPDIR=/tmp
+            mapfile -t live_tests < <(blood test --list | sed -n "s/ (depth .* native$//p" | grep "live:")
+            for t in "${live_tests[@]}"; do
+              echo ">>> $t"
+              blood test "$t"
+            done
           '
 
       - name: Memory-scrubbed native tests
@@ -81,7 +94,8 @@ jobs:
           nix develop --accept-flake-config -c bash -euo pipefail -c '
             export PATH="/tmp/argos-ci-bin:$PATH"
             export TMPDIR=/tmp
-            BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test
+            mapfile -t unit_tests < <(blood test --list | sed -n "s/ (depth .* native$//p" | grep -v "live:")
+            BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test "${unit_tests[@]}"
           '
 
       - name: Lint
