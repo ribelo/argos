@@ -18,12 +18,12 @@ BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 nix develop --accept-flake-config -c blood t
 
 ## Core invariants
 
-### 1. Reusable foundation for `vein`
+### 1. Reusable foundation for `bleed`
 - `bwl` owns Wayland wire transport, protocol bindings, surface/shm/seat state machines, and software/GPU compositing.
-- `argos` keeps its spatial canvas layout, focus policy, and god-mode agent JSON-RPC control strictly separated behind Blood `service` boundaries so a future `vein` (niri-style scrollable tiling compositor) reuses the canvas/strip layout, scene graph, and `bwl` core without rewriting.
+- `argos` keeps its spatial canvas layout, focus policy, and god-mode agent JSON-RPC control strictly separated behind Blood `service` boundaries so a future `bleed` (niri-style scrollable tiling compositor) reuses the canvas/strip layout, scene graph, and `bwl` core without rewriting.
 
 ### 2. 2D infinite non-overlapping tiled canvas
-- Every mapped window occupies a unique, non-overlapping logical rectangle at its own virtual size on a **2D infinite tiled canvas** (no window ever occludes another; X and Y axes pan freely, mapping naturally to columns and workspaces/rows for future `vein`).
+- Every mapped window occupies a unique, non-overlapping logical rectangle at its own virtual size on a **2D infinite tiled canvas** (no window ever occludes another; X and Y axes pan freely, mapping naturally to columns and workspaces/rows for future `bleed`).
 - From an agent's perspective, window placement and viewport camera are irrelevant: every capture and input command targets a stable `win_id` in window-local coordinates.
 - From a human viewer's perspective (`attach`), the 2D infinite canvas provides a live pan-and-zoom overview in both axes of all agent windows tiled cleanly, plus 1:1 zoom into any window for interactive takeover.
 

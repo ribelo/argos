@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  verify:
+    name: Check, test, scrub, lint, build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@v16
+        with:
+          extra-conf: |
+            accept-flake-config = true
+            extra-substituters = https://sakompella.cachix.org
+            extra-trusted-public-keys = sakompella.cachix.org-1:OjPugcb7pcTP4SjrmPXLV1TdP8v6XvoetfHnigyDtiA=
+
+      - name: Cache Nix store
+        uses: DeterminateSystems/magic-nix-cache-action@v11
+
+      - name: Blood version
+        run: nix develop --accept-flake-config -c blood --version
+
+      - name: Check
+        run: nix develop --accept-flake-config -c blood check
+
+      - name: Test
+        run: nix develop --accept-flake-config -c blood test
+
+      - name: Memory-scrubbed native tests
+        run: BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 nix develop --accept-flake-config -c blood test
+
+      - name: Lint
+        run: nix develop --accept-flake-config -c blood lint
+
+      - name: Release build smoke check
+        run: |
+          nix develop --accept-flake-config -c blood build --opt 3 argos.main -o ./argos
+          ls -lh ./argos

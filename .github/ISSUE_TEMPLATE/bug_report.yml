@@ -1,0 +1,22 @@
+name: Bug report
+description: Report a compositor, RPC, MCP, or viewer bug
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened
+      description: Concise description of the bug and expected behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction
+      description: Command sequence, spawned client, or events.jsonl snippet that reproduces the issue.
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Environment
+      placeholder: "Blood version, Linux distro, host compositor (niri/weston/headless)"

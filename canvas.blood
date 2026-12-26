@@ -1,6 +1,6 @@
 /// 2D infinite non-overlapping tiled canvas layout and camera contracts.
 ///
-/// Pure Blood, zero I/O, zero coupling to `argos` JSON-RPC or focus spoofing so a future `vein`
+/// Pure Blood, zero I/O, zero coupling to `argos` JSON-RPC or focus spoofing so a future `bleed`
 /// compositor can reuse the same spatial canvas and camera math directly.
 namespace argos
 

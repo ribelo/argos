@@ -28,7 +28,7 @@ pub struct CameraTrack {
 }
 
 /// Frame-rate-independent exponential logarithmic-zoom camera smoother for live interactive viewers
-/// (`argos attach`, `argos attach --all`, and future `vein`).
+/// (`argos attach`, `argos attach --all`, and future `bleed`).
 @derive(Copy, std.Eq, std.Show)
 pub struct CameraAnimator {
     pub current: Camera

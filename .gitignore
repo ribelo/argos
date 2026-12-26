@@ -1,7 +1,11 @@
 .blood/
 result
 result-*
+argos
 *.o
 *.so
 *.a
 *.out
+*.mp4
+*.png
+*.jpg

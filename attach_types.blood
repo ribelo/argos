@@ -2,7 +2,7 @@
 ///
 /// Pure Blood, decoupled from the host Wayland window transport (`bwl.WaylandWindow`) so both the
 /// 2D canvas software rasterizer and the interactive pan/zoom/takeover state machine are fully
-/// testable headlessly and reusable as an overview renderer in future `vein`.
+/// testable headlessly and reusable as an overview renderer in future `bleed`.
 namespace argos
 
 /// One window's latest captured RGBA8 frame placed on the 2D infinite canvas for rendering.
