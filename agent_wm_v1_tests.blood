@@ -268,7 +268,10 @@ test "agent-wm live: an utterance is shown and typed into foot by handle, withou
             assert graph[0].neighbors is .Some(n) && (n.right == .Some(other.win_id) || n.down == .Some(other.win_id))
             assert graph[0].painting_fps is .Some(_) && graph[0].idle_ms >= 300
 
-            assert daemon_error(mut d, "set_window_status", r#"{"handle":"amber","status":"listening"}"#)? == 0
+            for changed in [true, false] {
+                let reply: WindowStatusReply = daemon_call(mut d, "set_window_status", r#"{"handle":"amber","status":"listening"}"#)?.decode_result()?
+                assert std.json.encode(reply) == "{\"changed\":$changed}"
+            }
             assert daemon_error(mut d, "set_window_status", std.json.encode(WindowStatusParams { win_id: .Some(target), status: .Some("x".repeat(129)) }))? == -32602
             assert scene(mut d)?[0].status == .Some("listening")
             assert daemon_error(mut d, "set_window_status", "{\"win_id\":$target,\"status\":null}")? == 0
@@ -329,10 +332,19 @@ test "agent-wm live: an utterance is shown and typed into foot by handle, withou
             assert after.len() == 2 && after[0].handle == "birch" && after[1].handle == "cedar" && after[1].focused
             d.config.paths.journal_path.clone()
         }
-        // What the lease typed can be replayed. What it only showed cannot be told from the journal.
+        // What the lease typed can be replayed, and the calls are events. What it only showed is not in the journal.
         let text = std.sys.Fs.read_text(journal)?
-        assert text.contains("zażółć gęślą jaźń") && !text.contains("lease_") && !text.contains("listening")
-        assert !export_psychoscript(parse_journal_jsonl(text)?).contains("throw new Error")
+        assert text.contains("zażółć gęślą jaźń") && !text.contains("lease_update") && !text.contains("zażółć gę\\\"")
+        let records = parse_journal_jsonl(text)?
+        for (call, detail) in [
+            ("set_window_status", "listening"), ("lease_acquire", "\"delivery\":\"live\""), ("lease_commit", "\"delivered\":true"),
+            ("lease_abort", "\"lease_id\":1"),
+        ] {
+            assert records.any({ r =>
+                r.actor == .AgentRpc && r.entry is .Event { kind, win_id: .Some(_), detail_json, .. } && kind == call && detail_json.contains(detail)
+            })
+        }
+        assert !export_psychoscript(records).contains("throw new Error")
     }
 }
 
@@ -454,5 +466,113 @@ test "agent-wm live: without a text input the keymap types, a human key preempts
         step_for(mut d, 800)?
         let resumed = scene(mut d)?[0].clone()
         assert !resumed.anr && resumed.target_rect == resumed.rect && resumed.rect.w < 700
+    }
+}
+
+/// A request that locks the whole session for the human and gives it back at once.
+priv const BRIEF_LOCK: str = r#"[{"jsonrpc":"2.0","id":1,"method":"human_control","params":{"active":true}},{"jsonrpc":"2.0","id":2,"method":"human_control","params":{"active":false}}]"#
+
+@timeout(ms: 60000)
+test "agent-wm live: a session-wide lock ends leases as session_locked, and a lock on the window as taken_over" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live,
+        bwl.DmabufBackend.Disabled
+    } {
+        let dir = socket_dir("q")?
+        defer close_socket_dir(move dir)
+        let d = test_daemon(dir.path)?
+        defer ArgosDaemon.close(move d)
+        let win_id = foot_running(mut d, "exec cat", "sh")?
+        let wanted = "{\"win_id\":$win_id}"
+
+        let lease = acquire(mut d, win_id, 60_000)?
+        assert admin_call(mut d, "human_control", r#"{"active":true}"#)?.is_ok()
+        assert await_end(mut d, lease.lease_id)? == "session_locked"
+        let refused = daemon_call(mut d, "lease_acquire", wanted)?
+        assert refused.error() is .Some(e) && e.code == -32006 && e.data == .Some(r#"{"BackendFailed":{"detail":"SessionLocked"}}"#)
+        for (method, params) in [
+            ("lease_update", std.json.encode(LeaseUpdateParams { lease_id: lease.lease_id, partial: "x" })),
+            ("lease_commit", std.json.encode(LeaseCommitParams { lease_id: lease.lease_id, text: "x" })),
+            ("lease_abort", std.json.encode(LeaseAbortParams { lease_id: lease.lease_id })),
+        ] {
+            assert daemon_error(mut d, method, params)? == -32006
+        }
+
+        // The lock of the session comes before one on the window.
+        let window_lock = std.json.encode(HumanControlParams { win_id: .Some(win_id), active: true })
+        assert admin_call(mut d, "human_control", window_lock)?.is_ok()
+        assert daemon_error(mut d, "lease_acquire", wanted)? == -32006
+        assert admin_call(mut d, "human_control", r#"{"active":false}"#)?.is_ok()
+
+        // A lock that is gone before the next tick ends the lease all the same.
+        let brief = acquire(mut d, win_id, 60_000)?
+        assert !exchange_on(mut d, d.config.paths.admin_socket.clone(), BRIEF_LOCK, false)?.contains("error")
+        assert await_end(mut d, brief.lease_id)? == "session_locked"
+
+        let taken = acquire(mut d, win_id, 60_000)?
+        assert admin_call(mut d, "human_control", window_lock)?.is_ok()
+        assert await_end(mut d, taken.lease_id)? == "taken_over"
+        assert daemon_error(mut d, "lease_update", std.json.encode(LeaseUpdateParams { lease_id: taken.lease_id, partial: "x" }))? == -32004
+        assert daemon_error(mut d, "lease_acquire", wanted)? == -32004
+    }
+}
+
+@timeout(ms: 60000)
+test "agent-wm live: a deferred lease whose time is up never gets the seat again" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live,
+        bwl.DmabufBackend.Disabled
+    } {
+        let dir = socket_dir("u")?
+        defer close_socket_dir(move dir)
+        let d = test_daemon(dir.path)?
+        defer ArgosDaemon.close(move d)
+        let log = std.path.join(dir.path, "wire")
+        let argv: Vec<str> = ["sh", "-c", r#"WAYLAND_DEBUG=1 exec foot --config /dev/null -- cat 2>"$0""#, log.clone()]
+        assert daemon_error(mut d, "spawn", std.json.encode(SpawnParams { argv }))? == 0
+        let wait = WaitWindowParams { app_id: .Some("foot"), timeout_ms: 20000 }
+        let mapped: WindowInfo = daemon_call(mut d, "wait_window", std.json.encode(wait))?.decode_result()?
+        await_idle(mut d, std.json.encode(WaitIdleParams { win_id: mapped.win_id, quiet_ms: 300, timeout_ms: 15000 }))?
+
+        // Nothing keeps the window from the seat any more, so a look at the lease while it lasts shows what was heard.
+        for (heard, ttl_ms, shown) in [("ghost", 0u32, false), ("alive", 60_000, true)] {
+            let lease = d.leases.grant(WinId { raw: mapped.win_id }, .Deferred, .Pending, ttl_ms, std.sys.Clock.now())?
+            d.leases.leases[0].partial = heard.clone()
+            d.step(.Some(0))?
+            assert d.leases.index(lease.id).is_some() == shown
+            step_for(mut d, 300)?
+            assert std.sys.Fs.read_text(log)?.contains("preedit_string(\"$heard\"") == shown
+        }
+        assert end_reasons(d.leases) == ["expired"]
+    }
+}
+
+@timeout(ms: 60000)
+test "agent-wm live: no modifier of either side preempts a lease, but another key does" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live,
+        bwl.DmabufBackend.Disabled
+    } {
+        let dir = socket_dir("y")?
+        defer close_socket_dir(move dir)
+        let d = test_daemon(dir.path)?
+        defer ArgosDaemon.close(move d)
+        let win_id = foot_running(mut d, "exec cat", "sh")?
+        let viewer = std.sys.Unix.connect(d.config.paths.admin_socket)?
+        defer std.sys.Net.close_quiet(move viewer)
+        std.sys.Net.set_nonblocking(viewer, true)?
+        assert viewer_call(mut d, viewer, "viewer_attach", "{}")?.is_ok()
+        let lease = acquire(mut d, win_id, 60_000)?
+        // Shift, Ctrl, Alt and Super, each left and right, and then "a".
+        for key in [42u32, 54, 29, 97, 56, 100, 125, 126, 30] {
+            for pressed in [true, false] {
+                assert viewer_call(mut d, viewer, "viewer_key", std.json.encode(ViewerKeyParams { win_id, key, pressed }))?.is_ok()
+            }
+            assert d.leases.index(lease.lease_id).is_some() == (key != 30)
+        }
+        assert await_end(mut d, lease.lease_id)? == "preempted"
     }
 }

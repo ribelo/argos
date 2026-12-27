@@ -201,6 +201,12 @@ pub struct WindowStatusParams {
     pub status: Option<str>
 }
 
+@derive(Copy, std.Json, std.Eq, std.Show)
+priv struct WindowStatusReply {
+    /// Whether the status is another than before.
+    changed: bool
+}
+
 pub fn WindowStatusParams.check(p: WindowStatusParams) fails { AgentWmError } {
     if p.status is .Some(text) && text.len() > MAX_STATUS_BYTES {
         fail .InvalidParams { detail: "status exceeds $MAX_STATUS_BYTES bytes" }
@@ -352,8 +358,8 @@ pub fn LeaseSink.name(s: LeaseSink) -> str {
     }
 }
 
-/// How a lease ends here. A session has no lock screen, no other World and never freezes, so the protocol's
-/// `session_locked`, `revoked` and `world_frozen` cannot occur.
+/// How a lease ends here. A session has no other World and never freezes, so the protocol's `revoked` and
+/// `world_frozen` cannot occur.
 @derive(Copy, std.Eq, std.Show)
 pub enum LeaseEndReason {
     Committed
@@ -363,7 +369,10 @@ pub enum LeaseEndReason {
     Preempted
     HumanBusy
     NoTextSink
+    /// The human took this window.
     TakenOver
+    /// The human took the whole session.
+    SessionLocked
 }
 
 pub fn LeaseEndReason.name(r: LeaseEndReason) -> str {
@@ -376,6 +385,7 @@ pub fn LeaseEndReason.name(r: LeaseEndReason) -> str {
         .HumanBusy => "human_busy"
         .NoTextSink => "no_text_sink"
         .TakenOver => "taken_over"
+        .SessionLocked => "session_locked"
     }
 }
 

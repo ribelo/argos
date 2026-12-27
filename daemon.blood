@@ -1267,8 +1267,9 @@ priv fn ArgosDaemon.run_request(
     }
 {
     if is_agent_wm_method(req.method) {
+        let actor = d.actor_of(fd, req.method)
         try {
-            d.answer_agent_wm(req, mut out)?
+            d.answer_agent_wm(actor, req, mut out)?
         } catch {
             e => jsonrpc.encode_error_into(req.id, e.to_rpc(), mut out)
         }
@@ -1400,6 +1401,8 @@ priv fn ArgosDaemon.dispatch(mut d: ArgosDaemon, fd: i32, req: jsonrpc.Request, 
                 d.window(win_id)?
             }
             d.takeover.apply_control(p)
+            // Now, because the lock may be gone again before the next tick.
+            d.end_faulted_leases()
             for w in mut d.windows {
                 if p.active && p.win_id == .Some(w.win_id.raw) {
                     w.human_locked = true
@@ -2078,8 +2081,12 @@ priv fn modifier_bit(name: str) -> u32 {
     0
 }
 
-/// Whether the evdev key `code` is one of [[MODIFIERS]].
+/// Whether the evdev key `code` is one of [[MODIFIERS]], on either side of the keyboard.
 priv fn is_modifier_key(code: u32) -> bool {
+    // The right Shift, Ctrl, Alt and Super.
+    if code is 54 | 97 | 100 | 126 {
+        return true
+    }
     for (name, _) in MODIFIERS {
         if bwl.evdev_key_from_name(name) == .Some(code) {
             return true
@@ -2260,9 +2267,14 @@ priv fn inject_pointer(mut c: bwl.Compositor, surface: bwl.SurfaceId, time_ms: u
 
 /// Runs a method of the Agent-WM protocol and appends its response. On failure `out` is untouched.
 ///
-/// The journal gets the text of a lease as the `type` that a replay can repeat, once it reached the window. The rest
-/// changes nothing an application sees.
-priv fn ArgosDaemon.answer_agent_wm(mut d: ArgosDaemon, req: jsonrpc.Request, mut out: std.bytes.Bytes)
+/// The journal gets the text of a lease as the `type` that a replay can repeat, once it reached the window. What else
+/// changes the state of the session goes there as an event, except for what a lease only shows.
+priv fn ArgosDaemon.answer_agent_wm(
+    mut d: ArgosDaemon,
+    actor: ActorKind,
+    req: jsonrpc.Request,
+    mut out: std.bytes.Bytes,
+)
     needs { std.sys.Fs, std.sys.Clock, bwl.ScmSys, bwl.SocketIo }
     fails { AgentWmError }
 {
@@ -2273,10 +2285,17 @@ priv fn ArgosDaemon.answer_agent_wm(mut d: ArgosDaemon, req: jsonrpc.Request, mu
             let p: WindowStatusParams = agent_wm_params(req)?
             p.check()?
             let at = d.addressed(p.win_id, p.handle)?
+            let win_id = d.windows[at].win_id
+            let changed = d.windows[at].status != p.status
             d.windows[at].status = p.status.clone()
-            jsonrpc.encode_result_null_into(req.id, mut out)
+            d.record_agent_wm(actor, req.method, win_id, std.json.encode(p))
+            jsonrpc.encode_result_into(req.id, WindowStatusReply { changed }, mut out)
         }
-        "lease_acquire" => jsonrpc.encode_result_into(req.id, d.acquire_lease(agent_wm_params(req)?)?, mut out)
+        "lease_acquire" => {
+            let reply = d.acquire_lease(agent_wm_params(req)?)?
+            d.record_agent_wm(actor, req.method, WinId { raw: reply.win_id }, std.json.encode(reply))
+            jsonrpc.encode_result_into(req.id, reply, mut out)
+        }
         "lease_update" => {
             let p: LeaseUpdateParams = agent_wm_params(req)?
             d.update_lease(p.lease_id, p.partial)?
@@ -2284,12 +2303,16 @@ priv fn ArgosDaemon.answer_agent_wm(mut d: ArgosDaemon, req: jsonrpc.Request, mu
         }
         "lease_commit" => {
             let p: LeaseCommitParams = agent_wm_params(req)?
-            jsonrpc.encode_result_into(req.id, d.commit_lease(p.lease_id, p.text)?, mut out)
+            let win_id = d.lease(p.lease_id)?.win_id
+            let reply = d.commit_lease(p.lease_id, p.text)?
+            d.record_agent_wm(actor, req.method, win_id, std.json.encode(reply))
+            jsonrpc.encode_result_into(req.id, reply, mut out)
         }
         "lease_abort" => {
             let p: LeaseAbortParams = agent_wm_params(req)?
             let win_id = d.lease(p.lease_id)?.win_id
             d.end_lease(win_id, .Aborted)
+            d.record_agent_wm(actor, req.method, win_id, std.json.encode(p))
             jsonrpc.encode_result_null_into(req.id, mut out)
         }
         _ => {
@@ -2297,6 +2320,19 @@ priv fn ArgosDaemon.answer_agent_wm(mut d: ArgosDaemon, req: jsonrpc.Request, mu
             jsonrpc.encode_result_into(req.id, LeaseEventsReply { events: d.leases.ended.clone() }, mut out)
         }
     }
+}
+
+/// Records a call of the profile that succeeded. It is an event, because a lease of one run means nothing to another:
+/// a replay repeats what the lease typed, not the lease.
+priv fn ArgosDaemon.record_agent_wm(mut d: ArgosDaemon, actor: ActorKind, method: str, win_id: WinId, detail_json: str)
+    needs { std.sys.Fs, std.sys.Clock }
+{
+    if !d.config.record_journal {
+        return
+    }
+    let elapsed = d.elapsed_ms()
+    let record = d.journal.record_event(elapsed, method, .Some(win_id.raw), .None, detail_json)
+    d.persist(JournalRecord { actor, ..record })
 }
 
 /// The index of the window that `win_id` or `handle` names, of which there must be exactly one.
@@ -2393,7 +2429,7 @@ priv fn ArgosDaemon.lease(d: ArgosDaemon, lease_id: u64) -> UtteranceLease fails
     }
     if d.leases.ended.find_index({ e => e.lease_id == lease_id }) is .Some(at) {
         let gone = d.leases.ended[at].clone()
-        for reason in [LeaseEndReason.TargetGone, .TakenOver] {
+        for reason in [LeaseEndReason.TargetGone, .TakenOver, .SessionLocked] {
             if gone.reason == reason.name() {
                 fail d.lease_error(lease_id, WinId { raw: gone.win_id }, reason)
             }
@@ -2407,6 +2443,7 @@ priv fn ArgosDaemon.lease_error(d: ArgosDaemon, lease_id: u64, win_id: WinId, re
     match reason {
         .TargetGone => AgentWmError.UnknownWindow { win_id: win_id.raw }
         .TakenOver => d.takeover_error(win_id)
+        .SessionLocked => AgentWmError.BackendFailed { detail: "SessionLocked" }
         _ => AgentWmError.InvalidParams { detail: "lease $lease_id has expired" }
     }
 }
@@ -2421,7 +2458,25 @@ priv fn ArgosDaemon.lease_fault(d: ArgosDaemon, win_id: WinId) -> Option<LeaseEn
     if !d.windows.any({ w => w.win_id == win_id }) {
         return .Some(.TargetGone)
     }
+    if d.takeover.session_locked {
+        return .Some(.SessionLocked)
+    }
     if d.takeover.is_locked(win_id) { .Some(.TakenOver) } else { .None }
+}
+
+/// Ends the leases that may not go on, whatever time they have left.
+priv fn ArgosDaemon.end_faulted_leases(mut d: ArgosDaemon) needs { bwl.SocketIo } {
+    for win_id in d.leases.windows() {
+        if d.lease_fault(win_id) is .Some(reason) {
+            d.end_lease(win_id, reason)
+        }
+    }
+}
+
+/// Ends a lease whose time ran out while it was used, and returns what to tell its user.
+priv fn ArgosDaemon.expire_lease(mut d: ArgosDaemon, lease_id: u64, win_id: WinId) -> AgentWmError needs { bwl.SocketIo } {
+    d.end_lease(win_id, .Expired)
+    d.lease_error(lease_id, win_id, .Expired)
 }
 
 /// The lease `lease_id`, about to take text. One that may not go on ends here, before its time could start again.
@@ -2450,6 +2505,9 @@ priv fn ArgosDaemon.acquire_lease(mut d: ArgosDaemon, p: LeaseAcquireParams) -> 
     fails { AgentWmError }
 {
     let ttl_ms = lease_ttl(p.ttl_ms)?
+    if d.takeover.session_locked {
+        fail .BackendFailed { detail: "SessionLocked" }
+    }
     let window = d.windows[d.addressed(p.win_id, p.handle)?].clone()
     let win_id = window.win_id
     if d.takeover.is_locked(win_id) {
@@ -2478,11 +2536,8 @@ priv fn ArgosDaemon.enter_lease(mut d: ArgosDaemon, surface: bwl.SurfaceId) -> (
 
 /// Looks again at how the lease of `win_id` stands. The compositor drops it by itself when its application gets the
 /// focus on another window, and a text input may be enabled at any time, which then shows what was heard so far.
+/// Only for a lease that may go on and has time left.
 priv fn ArgosDaemon.sync_lease(mut d: ArgosDaemon, win_id: WinId) needs { bwl.SocketIo } {
-    if d.lease_fault(win_id) is .Some(reason) {
-        d.end_lease(win_id, reason)
-        return
-    }
     let .Some(at) = d.leases.index_of_window(win_id) else { return }
     let was = d.leases.leases[at].clone()
     let .Some(surface) = d.surface_of(win_id) else { return }
@@ -2526,7 +2581,9 @@ priv fn ArgosDaemon.update_lease(mut d: ArgosDaemon, lease_id: u64, partial: str
     let win_id = d.open_lease(lease_id)?.win_id
     check_utterance(partial)?
     d.sync_lease(win_id)
-    let _ = d.leases.refresh(lease_id, partial, std.sys.Clock.now())
+    if !d.leases.refresh(lease_id, partial, std.sys.Clock.now()) {
+        fail d.expire_lease(lease_id, win_id)
+    }
     if d.surface_of(win_id) is .Some(surface) && d.compositor.lease_has_text_input(surface) {
         let _ = d.compositor.lease_preedit(surface, partial) catch { e => fail lease_backend_error(win_id, e) }
     }
@@ -2540,7 +2597,9 @@ priv fn ArgosDaemon.commit_lease(mut d: ArgosDaemon, lease_id: u64, text: str) -
     check_utterance(text)?
     d.sync_lease(win_id)
     if d.lease(lease_id)?.delivery == .Deferred {
-        let _ = d.leases.stage(lease_id, text, std.sys.Clock.now())
+        if !d.leases.stage(lease_id, text, std.sys.Clock.now()) {
+            fail d.expire_lease(lease_id, win_id)
+        }
         return LeaseCommitReply { lease_id, delivered: false, deferred: true, sink: LeaseSink.Pending.name() }
     }
     let .Some(surface) = d.surface_of(win_id) else { fail .UnknownWindow { win_id: win_id.raw } }
@@ -2577,14 +2636,20 @@ priv fn ArgosDaemon.type_leased(mut d: ArgosDaemon, surface: bwl.SurfaceId, text
 priv fn ArgosDaemon.tick_leases(mut d: ArgosDaemon)
     needs { std.sys.Fs, std.sys.Clock, bwl.ScmSys, bwl.SocketIo }
 {
+    // First, because that its window is gone or taken says more than that its time is up.
+    d.end_faulted_leases()
+    let now_ns = std.sys.Clock.now()
+    for lease in d.leases.leases.clone() {
+        if lease.overdue(now_ns) is .Some(reason) {
+            d.end_lease(lease.win_id, reason)
+        }
+    }
+    // Only now, so that a lease without time left never gets the seat again.
     for win_id in d.leases.windows() {
-        // Ends it first if its window is gone or taken, which says more than that its time is up.
         d.sync_lease(win_id)
     }
     for lease in d.leases.leases.clone() {
-        if lease.overdue(std.sys.Clock.now()) is .Some(reason) {
-            d.end_lease(lease.win_id, reason)
-        } else if lease.staged is .Some(text) {
+        if lease.staged is .Some(text) {
             d.deliver_staged(lease, text)
         }
     }

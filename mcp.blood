@@ -765,8 +765,8 @@ priv fn call_mcp_tool(config: McpServerConfig, name: str, args: str) -> mcp.Tool
         "set_window_status" => {
             let a: McpWindowStatusArgs = decode_args(args)?
             let params = std.json.encode(WindowStatusParams { win_id: a.win_id, handle: a.handle.clone(), status: a.status.clone() })
-            tell_agent(target_session(config, a.session)?, name, params)?
-            structured(McpDone { ok: true })?
+            let reply: WindowStatusReply = ask_agent(target_session(config, a.session)?, name, params)?
+            structured(reply)?
         }
         "lease_acquire" => {
             let a: McpLeaseAcquireArgs = decode_args(args)?

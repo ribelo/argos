@@ -106,6 +106,7 @@ priv layer McpBackend.Mock: McpBackend needs { McpCalls, MockSessions } {
                 jsonrpc.encode_result_into(id, reply, mut out)
             }
             "scene_graph" => jsonrpc.encode_result_into(id, SceneReply { windows: [] }, mut out)
+            "set_window_status" => jsonrpc.encode_result_into(id, WindowStatusReply { changed: true }, mut out)
             "lease_acquire" => {
                 if params_json.contains("\"win_id\":2") {
                     jsonrpc.encode_error_into(id, (AgentWmError.BackendFailed { detail: "Busy" }).to_rpc(), mut out)
@@ -516,7 +517,7 @@ test "mcp agent-wm: every method is a flat tool that hands its arguments to the 
         let calls: [(str, str, str, str); 8] = [
             ("hello", r#"{"client":"c","wants":["scene_graph.v1"]}"#, r#"{"client":"c","wants":["scene_graph.v1"]}"#, "utterance_lease.v1"),
             ("scene_graph", r#"{"include":["neighbors"]}"#, r#"{"world_id":null,"include":["neighbors"]}"#, r#""windows":[]"#),
-            ("set_window_status", r#"{"handle":"amber","status":null}"#, r#"{"win_id":null,"handle":"amber","status":null}"#, r#""ok":true"#),
+            ("set_window_status", r#"{"handle":"amber","status":null}"#, r#"{"win_id":null,"handle":"amber","status":null}"#, r#""changed":true"#),
             ("lease_acquire", r#"{"handle":"amber"}"#, r#"{"win_id":null,"handle":"amber","ttl_ms":null}"#, r#""lease_id":4"#),
             ("lease_update", r#"{"lease_id":4,"partial":"a"}"#, r#"{"lease_id":4,"partial":"a"}"#, r#""ok":true"#),
             ("lease_commit", r#"{"lease_id":4,"text":"ab"}"#, r#"{"lease_id":4,"text":"ab"}"#, r#""delivered":true"#),

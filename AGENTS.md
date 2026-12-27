@@ -59,6 +59,7 @@ BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 nix develop --accept-flake-config -c blood t
 
 ### 10. Deterministic recording and replay
 - Every control action entering `argos` (from agent JSON-RPC, PsychoScript programs, or human input during `attach`) and every observable compositor event (`window_mapped`, `window_unmapped`, `title_changed`, `damage_seq`, `shot` pixel hash and optional content-addressed keyframes) is appended to a structured session journal (`events.jsonl`).
+- Agent-WM calls that change session state (`set_window_status`, `lease_acquire`, `lease_commit`, `lease_abort`) are appended as events under the caller's actor, because lease ids mean nothing to another run: replay skips them and script export comments them. The text of a lease is appended as a `type` action once it reached the window. `lease_update` is not recorded: it only streams a transient preview and renews the lease.
 - Any recorded journal can be replayed deterministically against `argos` (synchronizing on `wait_window`, `wait_damage`, and `wait_idle`, never blind sleeps) for regression tests or repeatable desktop automation.
 
 ### 11. Confined PsychoScript automation
