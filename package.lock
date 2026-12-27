@@ -5,8 +5,8 @@ Lock {
       url: "https://github.com/ribelo/bwl"
       version: "0.1.0"
       ref: "refs/heads/main"
-      commit: "aeb0aa323654825e38b7fb6529d8aeadaa6b4686"
-      hash: "blake3:2139c7d9c5bacb565e39afe4f4fc6aae05caf5ec0223901bd2fb7b87f362ac99"
+      commit: "f017b73a4bad09bea1be8f285e5e45ae8f2154a1"
+      hash: "blake3:467aa7dd976ef37565aa6050bdefb48a692d288c29ab7595b2a51a1e6494bd60"
       deps: ["xml"]
       caps: [.Clock, .Env, .Fs, .Net, .Random, .Stdio]
       allow_ffi: true
@@ -15,27 +15,27 @@ Lock {
       name: "image"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.23"
-      commit: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
-      hash: "blake3:20870c8acdd0f00938df9b12731d0baee38de3d8118a78e5c5dbd4322fcd6bea"
+      ref: "refs/tags/v0.0.24"
+      commit: "41b020de0f8213cccfbd1d538d937ca0eb4b9c1a"
+      hash: "blake3:bee8780476b76997296784ad15dbf615c57e1adab89f4223d501029fb91e6af0"
       path: "pkg/image"
     }
     LockedDep {
       name: "jsonrpc"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.23"
-      commit: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
-      hash: "blake3:fcc5c001d06cb238663ad2203126fa269886105c948fb5524c289e2b74874937"
+      ref: "refs/tags/v0.0.24"
+      commit: "41b020de0f8213cccfbd1d538d937ca0eb4b9c1a"
+      hash: "blake3:8a1f379c2dc5c104a848d3054e63718cef44a8c8c8ce68e5d31af107378d34e9"
       path: "pkg/jsonrpc"
     }
     LockedDep {
       name: "mcp"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.23"
-      commit: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
-      hash: "blake3:84c30047db343d05da6315c884c5df220997de84f4c68a7815e89fa98edd8c0b"
+      ref: "refs/tags/v0.0.24"
+      commit: "41b020de0f8213cccfbd1d538d937ca0eb4b9c1a"
+      hash: "blake3:fc0184269932510c3bcc1390b220882013fa44b8be52c8e8be857caf3225aa56"
       path: "pkg/mcp"
       deps: ["jsonrpc"]
     }
@@ -43,9 +43,9 @@ Lock {
       name: "mcp.stdio"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.23"
-      commit: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
-      hash: "blake3:18d10deb7e32da86d386aba49ea65158b7870195a4367dbbc92cf92fbb0a4328"
+      ref: "refs/tags/v0.0.24"
+      commit: "41b020de0f8213cccfbd1d538d937ca0eb4b9c1a"
+      hash: "blake3:e03e3957d1f64f6bdb9a604d6ff3e2c64c0600315cf6bbc9fb572abe7d4d090a"
       path: "pkg/mcp/stdio"
       deps: ["mcp"]
       caps: [.Stdio]
@@ -54,9 +54,9 @@ Lock {
       name: "verify"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.23"
-      commit: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
-      hash: "blake3:7f1213f55720b3b0205d1ee4b18657644a33faf885cdbeb1ea8a20c04e422ead"
+      ref: "refs/tags/v0.0.24"
+      commit: "41b020de0f8213cccfbd1d538d937ca0eb4b9c1a"
+      hash: "blake3:aba798d9b2015ce8b0b00bd7c4b261c4eb4dce4e5ebe5681493b44d6226e4b0a"
       path: "pkg/verify"
       test_only: true
     }
@@ -64,9 +64,9 @@ Lock {
       name: "xml"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.23"
-      commit: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
-      hash: "blake3:ca2dd77929802bd272f4bb002db52121cb9a962fe95f6949831f1b8f889f070e"
+      ref: "refs/tags/v0.0.24"
+      commit: "41b020de0f8213cccfbd1d538d937ca0eb4b9c1a"
+      hash: "blake3:d58d0c2b36e1df8e3498c151b0ec8464c39fba5f8e1ee25e1fbb2860a5a1f815"
       path: "pkg/xml"
     }
   ]
