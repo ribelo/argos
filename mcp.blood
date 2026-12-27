@@ -226,6 +226,63 @@ priv struct McpResizeArgs {
     height: u32
 }
 
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpHelloArgs {
+    session: Option<str> = .None
+    client: Option<str> = .None
+    wants: Vec<str> = []
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpSceneGraphArgs {
+    session: Option<str> = .None
+    world_id: Option<u64> = .None
+    include: Vec<str> = []
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpWindowStatusArgs {
+    session: Option<str> = .None
+    win_id: Option<u64> = .None
+    handle: Option<str> = .None
+    status: Option<str>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpLeaseAcquireArgs {
+    session: Option<str> = .None
+    win_id: Option<u64> = .None
+    handle: Option<str> = .None
+    ttl_ms: Option<u32> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpLeaseUpdateArgs {
+    session: Option<str> = .None
+    lease_id: u64
+    partial: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpLeaseCommitArgs {
+    session: Option<str> = .None
+    lease_id: u64
+    text: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpLeaseAbortArgs {
+    session: Option<str> = .None
+    lease_id: u64
+}
+
 // Structured results.
 
 @derive(Copy, std.Json)
@@ -271,6 +328,9 @@ priv const BUTTON_PROP: str = r#""button":{"type":"string","enum":["left","right
 priv const EXPECT_PROP: str = r#""expect_seq":{"type":"integer","minimum":0,"description":"Refuse the input when the damage_seq of the window is another one, because it drew something since you looked."}"#
 priv const MODS_PROP: str = r#""mods":{"type":"array","items":{"type":"string","enum":["ctrl","shift","alt","super"]}}"#
 priv const MIME_PROP: str = r#""mime":{"type":"string","default":"text/plain;charset=utf-8"}"#
+
+priv const HANDLE_PROP: str = r#""handle":{"type":"string","description":"Spoken handle of the window, from scene_graph, instead of win_id."}"#
+priv const LEASE_PROP: str = r#""lease_id":{"type":"integer","minimum":1,"description":"From lease_acquire."}"#
 
 priv fn timeout_prop(fallback: u64) -> str {
     "\"timeout_ms\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":$MCP_MAX_WAIT_MS,\"default\":$fallback}"
@@ -457,7 +517,50 @@ priv fn mcp_catalog(config: McpServerConfig) -> mcp.Catalog fails { mcp.Error } 
     tools.push(session_tool(
         config, "handoff_cancel", "Take back a handoff that is no longer needed.", [WIN_PROP], ["win_id"], false,
     )?)
+    for tool in agent_wm_tools(config)? {
+        tools.push(tool.clone())
+    }
     mcp.Catalog.new(tools: move tools)?
+}
+
+/// The methods of the Agent-WM protocol as tools of the same names.
+priv fn agent_wm_tools(config: McpServerConfig) -> Vec<mcp.Tool> fails { mcp.Error } {
+    let ttl_prop = "\"ttl_ms\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":$LEASE_TTL_MAX_MS,\"default\":$LEASE_TTL_DEFAULT_MS}"
+    [
+        session_tool(
+            config, "hello", "Tell who the session takes you for and which Agent-WM capabilities it has. Fails when it lacks one in wants.",
+            [r#""client":{"type":"string"},"wants":{"type":"array","items":{"type":"string"}}"#], [], true,
+        )?,
+        session_tool(
+            config, "scene_graph",
+            "List the windows with their spoken handles, places, declared status and whether they still answer.",
+            [
+                r#""world_id":{"type":"integer","minimum":1}"#,
+                r#""include":{"type":"array","items":{"type":"string","enum":["neighbors","painting_fps"]}}"#,
+            ],
+            [], true,
+        )?,
+        session_tool(
+            config, "set_window_status", "Declare what a window is doing, for whoever reads scene_graph. null clears it.",
+            [WIN_PROP, HANDLE_PROP, "\"status\":{\"type\":[\"string\",\"null\"],\"maxLength\":$MAX_STATUS_BYTES}"], ["status"], false,
+        )?,
+        session_tool(
+            config, "lease_acquire",
+            "Bind one utterance to a window, by win_id or handle, without moving any focus. Then stream with lease_update and end with lease_commit or lease_abort.",
+            [WIN_PROP, HANDLE_PROP, ttl_prop], [], false,
+        )?,
+        session_tool(
+            config, "lease_update", "Show what was heard so far in the leased window, and renew the lease.",
+            [LEASE_PROP, r#""partial":{"type":"string"}"#], ["lease_id", "partial"], false,
+        )?,
+        session_tool(
+            config, "lease_commit",
+            "Type the final text into the leased window and end the lease. When deferred is true it goes in later: lease_events tells how that ended.",
+            [LEASE_PROP, r#""text":{"type":"string"}"#], ["lease_id", "text"], false,
+        )?,
+        session_tool(config, "lease_abort", "End a lease without typing anything.", [LEASE_PROP], ["lease_id"], false)?,
+        session_tool(config, "lease_events", "List how the last leases ended.", [], [], true)?,
+    ]
 }
 
 /// A protocol session that serves the tools of `config`.
@@ -646,6 +749,52 @@ priv fn call_mcp_tool(config: McpServerConfig, name: str, args: str) -> mcp.Tool
             let a: McpWindowArgs = decode_args(args)?
             let params = std.json.encode(HandoffCancelParams { win_id: a.win_id })
             handoff_step(target_session(config, a.session)?, name, params)?
+        }
+        "hello" => {
+            let a: McpHelloArgs = decode_args(args)?
+            let params = std.json.encode(HelloParams { client: a.client.clone(), wants: a.wants.clone() })
+            let reply: HelloReply = ask_agent(target_session(config, a.session)?, name, params)?
+            structured(reply)?
+        }
+        "scene_graph" => {
+            let a: McpSceneGraphArgs = decode_args(args)?
+            let params = std.json.encode(SceneQuery { world_id: a.world_id, include: a.include.clone() })
+            let reply: SceneReply = ask_agent(target_session(config, a.session)?, name, params)?
+            structured(reply)?
+        }
+        "set_window_status" => {
+            let a: McpWindowStatusArgs = decode_args(args)?
+            let params = std.json.encode(WindowStatusParams { win_id: a.win_id, handle: a.handle.clone(), status: a.status.clone() })
+            tell_agent(target_session(config, a.session)?, name, params)?
+            structured(McpDone { ok: true })?
+        }
+        "lease_acquire" => {
+            let a: McpLeaseAcquireArgs = decode_args(args)?
+            let params = std.json.encode(LeaseAcquireParams { win_id: a.win_id, handle: a.handle.clone(), ttl_ms: a.ttl_ms })
+            let reply: LeaseAcquireReply = ask_agent(target_session(config, a.session)?, name, params)?
+            structured(reply)?
+        }
+        "lease_update" => {
+            let a: McpLeaseUpdateArgs = decode_args(args)?
+            let params = std.json.encode(LeaseUpdateParams { lease_id: a.lease_id, partial: a.partial.clone() })
+            tell_agent(target_session(config, a.session)?, name, params)?
+            structured(McpDone { ok: true })?
+        }
+        "lease_commit" => {
+            let a: McpLeaseCommitArgs = decode_args(args)?
+            let params = std.json.encode(LeaseCommitParams { lease_id: a.lease_id, text: a.text.clone() })
+            let reply: LeaseCommitReply = ask_agent(target_session(config, a.session)?, name, params)?
+            structured(reply)?
+        }
+        "lease_abort" => {
+            let a: McpLeaseAbortArgs = decode_args(args)?
+            tell_agent(target_session(config, a.session)?, name, std.json.encode(LeaseAbortParams { lease_id: a.lease_id }))?
+            structured(McpDone { ok: true })?
+        }
+        "lease_events" => {
+            let a: McpSessionArgs = decode_args(args)?
+            let reply: LeaseEventsReply = ask_agent(target_session(config, a.session)?, name, "{}")?
+            structured(reply)?
         }
         _ => fail bad_argument("unknown tool '$name'")
     }

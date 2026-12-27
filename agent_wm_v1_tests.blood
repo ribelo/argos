@@ -1,0 +1,458 @@
+/// Conformance of the Agent-WM Core Profile: its arithmetic alone, and all of it over the agents' socket of a live
+/// session with `foot` as the application.
+namespace argos
+
+priv const MS: u64 = 1_000_000
+
+priv fn grant_test_lease(mut t: UtteranceLeaseTable, win: u64, ttl_ms: u32, now_ns: u64) -> u64 fails { AgentWmError } {
+    t.grant(WinId { raw: win }, .Live, .Pending, ttl_ms, now_ns)?.id
+}
+
+priv fn end_reasons(t: UtteranceLeaseTable) -> Vec<str> {
+    [e.reason.clone() for e in t.ended]
+}
+
+test "agent-wm handles: 2352 distinct names in the order of the protocol" {
+    assert spoken_handle(0) == "amber" && spoken_handle(11) == "lark" && spoken_handle(47) == "yew"
+    assert spoken_handle(48) == "amber-amber" && spoken_handle(49) == "amber-birch" && spoken_handle(96) == "birch-amber"
+    assert spoken_handle(2_351) == "yew-yew" && spoken_handle(2_352) == ""
+    let seen: Set<str> = Set.new()
+    for slot in 0..HANDLE_SLOTS {
+        assert seen.insert(spoken_handle(slot))
+    }
+}
+
+test "agent-wm handles: a closed window's name rests for eight others, longer while pinned, and a full pool recycles" {
+    let pool = HandlePool {}
+    assert pool.allocate(WinId { raw: 1 }, []) == "amber" && pool.allocate(WinId { raw: 2 }, []) == "birch"
+    pool.retire(WinId { raw: 1 })
+    for id in 3..11u64 {
+        assert pool.allocate(WinId { raw: id }, []) != "amber"
+    }
+    assert pool.allocate(WinId { raw: 11 }, [WinId { raw: 1 }]) == spoken_handle(10)
+    assert pool.allocate(WinId { raw: 12 }, []) == "amber"
+
+    let full = HandlePool {}
+    for id in 1..=HANDLE_SLOTS {
+        assert full.allocate(WinId { raw: id }, []) == spoken_handle(id - 1)
+    }
+    assert full.allocate(WinId { raw: 9_000 }, []) == ""
+    full.retire(WinId { raw: 7 })
+    full.retire(WinId { raw: 3 })
+    assert full.allocate(WinId { raw: 9_001 }, [WinId { raw: 7 }]) == spoken_handle(2)
+    assert full.allocate(WinId { raw: 9_002 }, [WinId { raw: 7 }]) == ""
+    assert full.allocate(WinId { raw: 9_003 }, []) == spoken_handle(6)
+}
+
+test "agent-wm hello: the session has the core profile, and an unknown wish is refused by name" {
+    let reply = negotiate(HelloParams { wants: ["scene_graph.v1", "handles.phonetic.v1", "utterance_lease.v1"] })?
+    assert std.json.encode(reply) == r#"{"principal":"human","world_id":1,"capabilities":["scene_graph.v1","handles.phonetic.v1","utterance_lease.v1"]}"#
+    assert (try negotiate(HelloParams { wants: ["stage.v1"] })) is .Err(.InvalidParams { detail }) && detail.contains("stage.v1")
+}
+
+test "agent-wm errors: the codes of the specification, with the variant as data" {
+    let cases: Vec<(AgentWmError, i32, str)> = [
+        (.InvalidParams { detail: "x" }, -32602, r#"{"InvalidParams":{"detail":"x"}}"#),
+        (.UnknownWindow { win_id: 3 }, -32003, r#"{"UnknownWindow":{"win_id":3}}"#),
+        (.BlockedByTakeover { client_id: 4 }, -32004, r#"{"BlockedByTakeover":{"client_id":4}}"#),
+        (.BackendFailed { detail: "Busy" }, -32006, r#"{"BackendFailed":{"detail":"Busy"}}"#),
+        (.UnknownWorld { world_id: 2 }, -32007, r#"{"UnknownWorld":{"world_id":2}}"#),
+    ]
+    for (e, code, data) in cases {
+        let sent = e.to_rpc()
+        assert sent.code == code && sent.data == .Some(data.clone())
+    }
+}
+
+priv fn window_at(win_id: u64, x: i32, y: i32) -> GraphWindow {
+    let rect = GraphRect { x, y, w: 10, h: 10 }
+    GraphWindow {
+        win_id, handle: "", world_id: 1, output_id: 1, workspace_id: .None, app_id: "", title: "", rect, target_rect: rect,
+        layout: GraphLayout { kind: "Scrolling" }, focused: false, idle_ms: 0, ask_pending: false, anr: false, status: .None,
+    }
+}
+
+test "agent-wm graph: neighbors are the nearest on each side, and fps counts one second" {
+    let windows = [window_at(1, 0, 0), window_at(2, 20, 0), window_at(3, 40, 0), window_at(4, 0, 20), window_at(5, 0, 0)]
+    assert neighbors_of(windows, windows[0]) == Neighbors { right: .Some(2), down: .Some(4) }
+    assert neighbors_of(windows, windows[1]) == Neighbors { left: .Some(1), right: .Some(3) }
+    assert neighbors_of(windows, windows[3]) == Neighbors { right: .Some(2), up: .Some(1) }
+    assert painting_fps([1, 500 * MS, 1_000 * MS, 2_000 * MS], 1_000 * MS + 1) == 2
+}
+
+test "agent-wm leases: bounds of time and text" {
+    assert lease_ttl(.None)? == 15_000 && lease_ttl(.Some(1))? == 1 && lease_ttl(.Some(60_000))? == 60_000
+    for bad in [0u32, 60_001] {
+        assert (try lease_ttl(.Some(bad))) is .Err(.InvalidParams { .. })
+    }
+    check_utterance("x".repeat(16_384))?
+    for bad in ["x".repeat(16_385), "a\0b"] {
+        assert (try check_utterance(bad)) is .Err(.InvalidParams { .. })
+    }
+}
+
+test "agent-wm leases: one a window, no renewal past the end, and the last 64 ends are kept" {
+    let t = UtteranceLeaseTable {}
+    let id = grant_test_lease(mut t, 1, 100, 0)?
+    assert (try grant_test_lease(mut t, 1, 100, 0)) is .Err(.BackendFailed { detail }) && detail == "Busy"
+    assert t.windows() == [WinId { raw: 1 }]
+    assert t.refresh(id, "za", 90 * MS) && t.leases[0].partial == "za" && t.leases[0].expires_ns == 190 * MS
+    assert !t.refresh(id, "late", 190 * MS) && !t.stage(id, "late", 190 * MS)
+    assert t.leases[0].partial == "za" && t.leases[0].staged is .None && t.leases[0].expires_ns == 190 * MS
+    assert t.leases[0].overdue(190 * MS - 1) is .None && t.leases[0].overdue(190 * MS) == .Some(.Expired)
+    assert t.stage(id, "said", 189 * MS) && t.leases[0].partial.is_empty()
+    assert t.leases[0].overdue(289 * MS) == .Some(.HumanBusy)
+    t.leases[0].behind_lease = true
+    assert t.leases[0].overdue(289 * MS) == .Some(.Expired)
+    t.end(WinId { raw: 1 }, .Expired)
+    t.end(WinId { raw: 1 }, .Aborted)
+    assert end_reasons(t) == ["expired"]
+    for win in 10..80u64 {
+        grant_test_lease(mut t, win, 1, 0)?
+        t.end(WinId { raw: win }, .Committed)
+    }
+    assert t.ended.len() == 64 && t.ended[63].lease_id == 71 && t.ended[0].lease_id == 8
+}
+
+/// The scene graph of the session, with everything optional in it.
+priv fn scene(mut d: ArgosDaemon) -> Vec<GraphWindow>
+    needs {
+        std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env,
+        bwl.ScmSys, bwl.SocketIo, bwl.DmabufBackend
+    }
+    fails { ArgosError, std.sys.IoError, std.Malformed, jsonrpc.Error }
+{
+    let reply: SceneReply = daemon_call(mut d, "scene_graph", r#"{"include":["neighbors","painting_fps"]}"#)?.decode_result()?
+    reply.windows.clone()
+}
+
+/// Takes a lease that must be granted.
+priv fn acquire(mut d: ArgosDaemon, win_id: u64, ttl_ms: u32) -> LeaseAcquireReply
+    needs {
+        std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env,
+        bwl.ScmSys, bwl.SocketIo, bwl.DmabufBackend
+    }
+    fails { ArgosError, std.sys.IoError, std.Malformed, jsonrpc.Error }
+{
+    daemon_call(mut d, "lease_acquire", "{\"win_id\":$win_id,\"ttl_ms\":$ttl_ms}")?.decode_result()?
+}
+
+priv fn commit(mut d: ArgosDaemon, lease_id: u64, text: str) -> LeaseCommitReply
+    needs {
+        std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env,
+        bwl.ScmSys, bwl.SocketIo, bwl.DmabufBackend
+    }
+    fails { ArgosError, std.sys.IoError, std.Malformed, jsonrpc.Error }
+{
+    daemon_call(mut d, "lease_commit", std.json.encode(LeaseCommitParams { lease_id, text: text.clone() }))?.decode_result()?
+}
+
+/// Steps until the lease ended, and returns why.
+priv fn await_end(mut d: ArgosDaemon, lease_id: u64) -> str
+    needs {
+        std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env,
+        bwl.ScmSys, bwl.SocketIo, bwl.DmabufBackend
+    }
+    fails { ArgosError, std.sys.IoError, std.Malformed, jsonrpc.Error }
+{
+    let start = monotonic_ms()
+    while monotonic_ms() - start < 10_000 {
+        let reply: LeaseEventsReply = daemon_call(mut d, "lease_events", "{}")?.decode_result()?
+        if reply.events.find_index({ e => e.lease_id == lease_id }) is .Some(at) {
+            assert reply.events[at].owner_world == 1
+            return reply.events[at].reason.clone()
+        }
+        d.step(.Some(10_000_000))?
+    }
+    "none"
+}
+
+/// Appends each line it reads to the file `$0`.
+priv const LINE_SCRIPT: str = r#"while read -r line; do printf '%s\n' "$line" >>"$0"; done"#
+
+@timeout(ms: 30000)
+test "agent-wm live: a session without windows answers with the codes of the specification" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live,
+        bwl.DmabufBackend.Disabled
+    } {
+        let dir = socket_dir("w")?
+        defer close_socket_dir(move dir)
+        let d = test_daemon(dir.path)?
+        defer ArgosDaemon.close(move d)
+        for params in ["{}", r#"{"client":"c","wants":["scene_graph.v1","handles.phonetic.v1","utterance_lease.v1"]}"#] {
+            let hello: HelloReply = daemon_call(mut d, "hello", params)?.decode_result()?
+            assert hello.principal == "human" && hello.world_id == 1 && hello.capabilities == AGENT_WM_CAPABILITIES.to_vec()
+        }
+        // The human's socket belongs to the same World.
+        let admin: HelloReply = admin_call(mut d, "hello", "{}")?.decode_result()?
+        assert admin.world_id == 1
+        // Params may be left out where none is required.
+        for (method, want) in [
+            ("hello", r#""principal":"human""#), ("scene_graph", r#""result":{"windows":[]}"#), ("lease_events", r#""result":{"events":[]}"#),
+        ] {
+            assert daemon_exchange(mut d, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$method\"}", false)?.contains(want)
+        }
+        let refused: Vec<(str, str, i32)> = [
+            ("hello", r#"{"wants":["nope.v1"]}"#, -32602),
+            ("hello", r#"{"extra":1}"#, -32602),
+            ("scene_graph", r#"{"include":["pixels"]}"#, -32602),
+            ("scene_graph", r#"{"extra":1}"#, -32602),
+            ("scene_graph", r#"{"world_id":2}"#, -32007),
+            ("set_window_status", r#"{"status":"x"}"#, -32602),
+            ("set_window_status", r#"{"win_id":9,"handle":"amber","status":"x"}"#, -32602),
+            ("set_window_status", r#"{"win_id":9,"status":"x"}"#, -32003),
+            ("set_window_status", r#"{"handle":"amber","status":"x"}"#, -32003),
+            ("set_window_status", r#"{"handle":"","status":"x"}"#, -32003),
+            ("set_window_status", r#"{"win_id":9,"status":"x","extra":1}"#, -32602),
+            ("lease_acquire", "{}", -32602),
+            ("lease_acquire", r#"{"win_id":9}"#, -32003),
+            ("lease_acquire", r#"{"handle":"yew-yew"}"#, -32003),
+            ("lease_acquire", r#"{"win_id":9,"ttl_ms":0}"#, -32602),
+            ("lease_acquire", r#"{"win_id":9,"ttl_ms":60001}"#, -32602),
+            ("lease_acquire", r#"{"win_id":9,"extra":1}"#, -32602),
+            ("lease_update", r#"{"lease_id":1,"partial":"x"}"#, -32602),
+            ("lease_update", r#"{"lease_id":1,"partial":"x","extra":1}"#, -32602),
+            ("lease_commit", r#"{"lease_id":1,"text":"x"}"#, -32602),
+            ("lease_commit", r#"{"lease_id":1,"text":"x","extra":1}"#, -32602),
+            ("lease_abort", r#"{"lease_id":1}"#, -32602),
+            ("lease_abort", r#"{"lease_id":1,"extra":1}"#, -32602),
+            ("lease_events", r#"{"extra":1}"#, -32602),
+            // The older methods keep their own codes.
+            ("shot", r#"{"win_id":9}"#, -32001),
+        ]
+        for (method, params, code) in refused {
+            let got = daemon_error(mut d, method, params)?
+            if got != code {
+                std.sys.Stdio.eprintln("$method $params: $got, not $code")
+            }
+            assert got == code
+        }
+    }
+}
+
+@timeout(ms: 90000)
+test "agent-wm live: an utterance is shown and typed into foot by handle, without focus or clipboard" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live,
+        bwl.DmabufBackend.Disabled
+    } {
+        let dir = socket_dir("v")?
+        defer close_socket_dir(move dir)
+        let journal = {
+            let d = test_daemon(dir.path)?
+            defer ArgosDaemon.close(move d)
+            let path = std.path.join(dir.path, "lines")
+            let target = foot_running(mut d, LINE_SCRIPT, path)?
+            let argv: Vec<str> = ["foot", "--config", "/dev/null", "--app-id", "other", "--", "cat"]
+            assert daemon_error(mut d, "spawn", std.json.encode(SpawnParams { argv }))? == 0
+            let wait = WaitWindowParams { app_id: .Some("other"), timeout_ms: 20000 }
+            let other: WindowInfo = daemon_call(mut d, "wait_window", std.json.encode(wait))?.decode_result()?
+            await_idle(mut d, std.json.encode(WaitIdleParams { win_id: other.win_id, quiet_ms: 300, timeout_ms: 15000 }))?
+            assert daemon_error(mut d, "clipboard_set", std.json.encode(ClipboardSetParams { text: "kept" }))? == 0
+
+            let raw = daemon_exchange(mut d, r#"{"jsonrpc":"2.0","id":1,"method":"scene_graph","params":{"world_id":1}}"#, false)?
+            assert !raw.contains("neighbors") && !raw.contains("painting_fps")
+            for field in [
+                "win_id", "handle", "world_id", "output_id", "workspace_id", "app_id", "title", "rect", "target_rect", "layout", "focused",
+                "tags", "idle_ms", "ask_pending", "anr", "status",
+            ] {
+                assert raw.contains("\"$field\":")
+            }
+            let graph = scene(mut d)?
+            assert graph.len() == 2 && graph[0].win_id == target && graph[0].handle == "amber" && graph[1].handle == "birch"
+            assert graph[0].app_id == "foot" && graph[0].world_id == 1 && graph[0].rect == graph[0].target_rect && graph[0].rect.w == 1280
+            assert !graph[0].focused && graph[1].focused && !graph[0].anr && !graph[0].ask_pending && graph[0].status is .None
+            assert graph[0].neighbors is .Some(n) && (n.right == .Some(other.win_id) || n.down == .Some(other.win_id))
+            assert graph[0].painting_fps is .Some(_) && graph[0].idle_ms >= 300
+
+            assert daemon_error(mut d, "set_window_status", r#"{"handle":"amber","status":"listening"}"#)? == 0
+            assert daemon_error(mut d, "set_window_status", std.json.encode(WindowStatusParams { win_id: .Some(target), status: .Some("x".repeat(129)) }))? == -32602
+            assert scene(mut d)?[0].status == .Some("listening")
+            assert daemon_error(mut d, "set_window_status", "{\"win_id\":$target,\"status\":null}")? == 0
+            assert scene(mut d)?[0].status is .None
+
+            // foot draws the preedit, which the end of the lease takes back.
+            let shot = std.json.encode(ShotParams { win_id: target, out_path: .Some(proof_path("argos-agent-wm-preedit.png", dir.path)) })
+            let plain: ShotResult = daemon_call(mut d, "shot", shot)?.decode_result()?
+            let lease: LeaseAcquireReply = daemon_call(mut d, "lease_acquire", r#"{"handle":"amber"}"#)?.decode_result()?
+            assert lease.win_id == target && lease.handle == "amber" && lease.ttl_ms == 15_000
+            assert lease.delivery == "live" && lease.sink == "text_input"
+            assert daemon_error(mut d, "lease_acquire", "{\"win_id\":$target}")? == -32006
+            assert daemon_error(mut d, "lease_update", std.json.encode(LeaseUpdateParams { lease_id: lease.lease_id, partial: "zażółć gę" }))? == 0
+            step_for(mut d, 300)?
+            let heard: ShotResult = daemon_call(mut d, "shot", shot)?.decode_result()?
+            assert heard.pixel_hash != plain.pixel_hash
+            assert daemon_error(mut d, "lease_abort", std.json.encode(LeaseAbortParams { lease_id: lease.lease_id }))? == 0
+            step_for(mut d, 300)?
+            let cleared: ShotResult = daemon_call(mut d, "shot", std.json.encode(ShotParams { win_id: target }))?.decode_result()?
+            assert cleared.pixel_hash != heard.pixel_hash
+            assert await_end(mut d, lease.lease_id)? == "aborted"
+            assert daemon_error(mut d, "lease_commit", std.json.encode(LeaseCommitParams { lease_id: lease.lease_id, text: "late" }))? == -32602
+
+            let said = acquire(mut d, target, 5_000)?
+            assert commit(mut d, said.lease_id, "zażółć gęślą jaźń")? == LeaseCommitReply { lease_id: said.lease_id, delivered: true, deferred: false, sink: "text_input" }
+            assert await_end(mut d, said.lease_id)? == "committed"
+            assert scene(mut d)?[1].focused && clipboard_text(mut d)? == "kept"
+            assert daemon_error(mut d, "key", std.json.encode(KeyParams { win_id: target, key: "Return" }))? == 0
+            assert await_text(mut d, path, "\n")? == "zażółć gęślą jaźń\n"
+            assert scene(mut d)?[0].focused
+
+            // Time that ran out is not given back by an update.
+            let short = acquire(mut d, target, 5_000)?
+            d.leases.leases[0].expires_ns = 0
+            assert daemon_error(mut d, "lease_update", std.json.encode(LeaseUpdateParams { lease_id: short.lease_id, partial: "x" }))? == -32602
+            assert await_end(mut d, short.lease_id)? == "expired"
+            let left = acquire(mut d, target, 200)?
+            assert await_end(mut d, left.lease_id)? == "expired"
+
+            // The human's lock ends the lease and refuses another.
+            let taken = acquire(mut d, target, 5_000)?
+            assert daemon_error(mut d, "handoff_request", "{\"win_id\":$target}")? == 0
+            assert daemon_error(mut d, "lease_update", std.json.encode(LeaseUpdateParams { lease_id: taken.lease_id, partial: "x" }))? == -32004
+            assert await_end(mut d, taken.lease_id)? == "taken_over"
+            assert daemon_error(mut d, "lease_acquire", "{\"win_id\":$target}")? == -32004
+            let held = scene(mut d)?[0].clone()
+            assert held.ask_pending && held.tags == ["human_control"]
+            assert daemon_error(mut d, "handoff_cancel", "{\"win_id\":$target}")? == 0
+
+            // A window that goes takes its lease along, and its handle rests.
+            let gone = acquire(mut d, target, 60_000)?
+            assert daemon_error(mut d, "close_window", "{\"win_id\":$target}")? == 0
+            assert await_end(mut d, gone.lease_id)? == "target_gone"
+            assert daemon_error(mut d, "lease_commit", std.json.encode(LeaseCommitParams { lease_id: gone.lease_id, text: "x" }))? == -32003
+            assert daemon_error(mut d, "lease_acquire", r#"{"handle":"amber"}"#)? == -32003
+            foot_running(mut d, "exec cat", "sh")?
+            let after = scene(mut d)?
+            assert after.len() == 2 && after[0].handle == "birch" && after[1].handle == "cedar" && after[1].focused
+            d.config.paths.journal_path.clone()
+        }
+        // What the lease typed can be replayed. What it only showed cannot be told from the journal.
+        let text = std.sys.Fs.read_text(journal)?
+        assert text.contains("zażółć gęślą jaźń") && !text.contains("lease_") && !text.contains("listening")
+        assert !export_psychoscript(parse_journal_jsonl(text)?).contains("throw new Error")
+    }
+}
+
+@timeout(ms: 90000)
+test "agent-wm live: an utterance for a second window of one application waits, and gives the focus back" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live,
+        bwl.DmabufBackend.Disabled
+    } {
+        let dir = socket_dir("x")?
+        defer close_socket_dir(move dir)
+        let d = test_daemon(dir.path)?
+        defer ArgosDaemon.close(move d)
+        // All windows of a foot server share its one connection.
+        let server = std.path.join(dir.path, "foot.sock")
+        let serve: Vec<str> = ["foot", "--config", "/dev/null", "--server=$server"]
+        assert daemon_error(mut d, "spawn", std.json.encode(SpawnParams { argv: serve }))? == 0
+        let start = monotonic_ms()
+        while !std.sys.Fs.exists(server)? && monotonic_ms() - start < 10_000 {
+            d.step(.Some(10_000_000))?
+        }
+        let ids: Vec<u64> = []
+        for name in ["first", "second"] {
+            let argv: Vec<str> = [
+                "footclient", "--server-socket=$server", "--app-id", name.clone(), "--", "sh", "-c", LINE_SCRIPT, std.path.join(dir.path, name),
+            ]
+            assert daemon_error(mut d, "spawn", std.json.encode(SpawnParams { argv }))? == 0
+            let wait = WaitWindowParams { app_id: .Some(name.clone()), timeout_ms: 20000 }
+            let mapped: WindowInfo = daemon_call(mut d, "wait_window", std.json.encode(wait))?.decode_result()?
+            await_idle(mut d, std.json.encode(WaitIdleParams { win_id: mapped.win_id, quiet_ms: 300, timeout_ms: 15000 }))?
+            ids.push(mapped.win_id)
+        }
+        let (first, second) = (ids[0], ids[1])
+        assert d.windows[0].client == d.windows[1].client
+        assert daemon_error(mut d, "clipboard_set", std.json.encode(ClipboardSetParams { text: "kept" }))? == 0
+
+        let waiting = acquire(mut d, first, 5_000)?
+        assert waiting.delivery == "deferred" && waiting.sink == "pending"
+        let typed = std.json.encode(KeyParams { win_id: second, key: "b" })
+        assert daemon_error(mut d, "key", typed)? == 0
+        assert commit(mut d, waiting.lease_id, "późno")? == LeaseCommitReply { lease_id: waiting.lease_id, delivered: false, deferred: true, sink: "pending" }
+        assert daemon_error(mut d, "lease_commit", std.json.encode(LeaseCommitParams { lease_id: waiting.lease_id, text: "twice" }))? == -32602
+        assert await_end(mut d, waiting.lease_id)? == "committed"
+        assert scene(mut d)?[1].focused
+
+        // Only the window with the focus of its application gets a live lease. Behind one, another waits for its end.
+        let live = acquire(mut d, second, 5_000)?
+        assert live.delivery == "live"
+        let behind = acquire(mut d, first, 5_000)?
+        assert behind.delivery == "deferred" && commit(mut d, behind.lease_id, " potem")?.deferred
+        step_for(mut d, 700)?
+        assert d.leases.index(behind.lease_id) is .Some(_)
+        assert commit(mut d, live.lease_id, "!")?.delivered
+        assert await_end(mut d, behind.lease_id)? == "committed"
+
+        // A key that stays down keeps it out until its time is up.
+        let down = std.json.encode(KeyParams { win_id: second, key: "F5", action: "down" })
+        assert daemon_error(mut d, "key", down)? == 0
+        let busy = acquire(mut d, first, 800)?
+        assert commit(mut d, busy.lease_id, "never")?.deferred
+        assert await_end(mut d, busy.lease_id)? == "human_busy"
+        assert daemon_error(mut d, "key", down.replace("down", "up"))? == 0
+
+        for win_id in ids {
+            assert daemon_error(mut d, "key", std.json.encode(KeyParams { win_id, key: "Return" }))? == 0
+        }
+        assert await_text(mut d, std.path.join(dir.path, "first"), "\n")? == "późno potem\n"
+        assert await_text(mut d, std.path.join(dir.path, "second"), "\n")?.starts_with("b!")
+        assert clipboard_text(mut d)? == "kept"
+    }
+}
+
+@timeout(ms: 60000)
+test "agent-wm live: without a text input the keymap types, a human key preempts, and a stopped application shows" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live,
+        bwl.DmabufBackend.Disabled
+    } {
+        let dir = socket_dir("z")?
+        defer close_socket_dir(move dir)
+        let d = test_daemon(dir.path)?
+        defer ArgosDaemon.close(move d)
+        let path = std.path.join(dir.path, "lines")
+        let win_id = foot_running(mut d, "printf '\\033[?737769l'; $LINE_SCRIPT", path)?
+        let lease = acquire(mut d, win_id, 5_000)?
+        assert lease.delivery == "live" && lease.sink == "pending"
+        assert commit(mut d, lease.lease_id, "żółw 🐢 ok")?.sink == "keymap"
+        // The plain keymap is back.
+        assert daemon_error(mut d, "type", std.json.encode(TypeParams { win_id, text: " Then\n" }))? == 0
+        assert await_text(mut d, path, "\n")? == "żółw 🐢 ok Then\n"
+
+        let viewer = std.sys.Unix.connect(d.config.paths.admin_socket)?
+        defer std.sys.Net.close_quiet(move viewer)
+        std.sys.Net.set_nonblocking(viewer, true)?
+        assert viewer_call(mut d, viewer, "viewer_attach", "{}")?.is_ok()
+        let mixed = acquire(mut d, win_id, 5_000)?
+        assert viewer_call(mut d, viewer, "viewer_key", std.json.encode(ViewerKeyParams { win_id, key: 42, pressed: true }))?.is_ok()
+        assert d.leases.index(mixed.lease_id) is .Some(_)
+        assert viewer_call(mut d, viewer, "viewer_key", std.json.encode(ViewerKeyParams { win_id, key: 42, pressed: false }))?.is_ok()
+        assert viewer_call(mut d, viewer, "viewer_key", std.json.encode(ViewerKeyParams { win_id, key: 30, pressed: true }))?.is_ok()
+        assert viewer_call(mut d, viewer, "viewer_key", std.json.encode(ViewerKeyParams { win_id, key: 30, pressed: false }))?.is_ok()
+        assert await_end(mut d, mixed.lease_id)? == "preempted"
+
+        d.ping_every_ns = 50 * MS
+        d.anr_after_ns = 400 * MS
+        step_for(mut d, 800)?
+        assert !scene(mut d)?[0].anr
+        let pid = only_window(mut d)?.pid.to_u64()
+        std.sys.Process.kill(pid, 19)?
+        defer std.sys.Process.kill(pid, 18) ?? ()
+        // A size that is asked for shows as the target until the application takes it.
+        assert daemon_error(mut d, "resize", std.json.encode(ResizeParams { win_id, width: 640, height: 480 }))? == 0
+        step_for(mut d, 800)?
+        let stopped = scene(mut d)?[0].clone()
+        assert stopped.anr && stopped.rect.w == 1280 && stopped.target_rect.w == 640 && stopped.target_rect.h == 480
+        std.sys.Process.kill(pid, 18)?
+        step_for(mut d, 800)?
+        let resumed = scene(mut d)?[0].clone()
+        assert !resumed.anr && resumed.target_rect == resumed.rect && resumed.rect.w < 700
+    }
+}

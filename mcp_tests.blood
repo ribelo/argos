@@ -101,6 +101,29 @@ priv layer McpBackend.Mock: McpBackend needs { McpCalls, MockSessions } {
                     jsonrpc.encode_result_into(id, mock_window(1), mut out)
                 }
             }
+            "hello" => {
+                let reply = negotiate(HelloParams {}) catch { _ => fail .InvalidParams { detail: "hello" } }
+                jsonrpc.encode_result_into(id, reply, mut out)
+            }
+            "scene_graph" => jsonrpc.encode_result_into(id, SceneReply { windows: [] }, mut out)
+            "lease_acquire" => {
+                if params_json.contains("\"win_id\":2") {
+                    jsonrpc.encode_error_into(id, (AgentWmError.BackendFailed { detail: "Busy" }).to_rpc(), mut out)
+                } else {
+                    let lease = LeaseAcquireReply {
+                        lease_id: 4, win_id: 1, handle: "amber", delivery: "live", sink: "text_input", ttl_ms: 15_000,
+                    }
+                    jsonrpc.encode_result_into(id, lease, mut out)
+                }
+            }
+            "lease_commit" => {
+                let done = LeaseCommitReply { lease_id: 4, delivered: true, deferred: false, sink: "text_input" }
+                jsonrpc.encode_result_into(id, done, mut out)
+            }
+            "lease_events" => {
+                let event = LeaseEndedEvent { lease_id: 4, win_id: 1, reason: "committed", owner_world: 1 }
+                jsonrpc.encode_result_into(id, LeaseEventsReply { events: [event] }, mut out)
+            }
             "handoff_request" | "handoff_wait" => {
                 let status = HandoffStatusResult { win_id: 1, status: "pending", reason: .Some("log in"), human_control: true }
                 jsonrpc.encode_result_into(id, status, mut out)
@@ -167,10 +190,11 @@ priv fn is_tool_error(reply: str) -> bool {
     reply.contains("\"isError\":true")
 }
 
-priv const SESSION_TOOLS: [str; 21] = [
+priv const SESSION_TOOLS: [str; 29] = [
     "spawn", "windows", "shot", "click", "move", "drag", "scroll", "key", "type", "wait_window", "wait_damage", "wait_idle",
     "clipboard_get", "clipboard_set", "handoff_request", "handoff_wait", "handoff_cancel", "close_window", "resize",
-    "input_batch", "damage_rects",
+    "input_batch", "damage_rects", "hello", "scene_graph", "set_window_status", "lease_acquire", "lease_update", "lease_commit",
+    "lease_abort", "lease_events",
 ]
 
 test "mcp attached: the catalog neither starts nor stops sessions, and no tool takes one" {
@@ -473,6 +497,41 @@ test "mcp handoff: request, wait and cancel are three calls, and a pending wait 
             r#"s1 handoff_wait {"win_id":1,"timeout_ms":25000}"#,
             r#"s1 handoff_cancel {"win_id":1}"#,
         ]
+    }
+}
+
+test "mcp agent-wm: every method is a flat tool that hands its arguments to the agent socket" {
+    provide { McpCalls.Memory, MockSessions.Memory, McpBackend.Mock } {
+        let config = attached_config()
+        for config_of in [attached_config(), McpServerConfig {}] {
+            for tool in mcp_catalog(config_of)?.tools() {
+                let schema = std.json.Value.parse(tool.input_schema.as_str())?
+                assert schema.get("type")?.encode() == "\"object\"" && schema.get("additionalProperties")?.encode() == "false"
+                for combiner in ["oneOf", "anyOf", "allOf"] {
+                    assert (try schema.get(combiner)).is_err()
+                }
+            }
+        }
+        let session = ready_session(config)?
+        let calls: [(str, str, str, str); 8] = [
+            ("hello", r#"{"client":"c","wants":["scene_graph.v1"]}"#, r#"{"client":"c","wants":["scene_graph.v1"]}"#, "utterance_lease.v1"),
+            ("scene_graph", r#"{"include":["neighbors"]}"#, r#"{"world_id":null,"include":["neighbors"]}"#, r#""windows":[]"#),
+            ("set_window_status", r#"{"handle":"amber","status":null}"#, r#"{"win_id":null,"handle":"amber","status":null}"#, r#""ok":true"#),
+            ("lease_acquire", r#"{"handle":"amber"}"#, r#"{"win_id":null,"handle":"amber","ttl_ms":null}"#, r#""lease_id":4"#),
+            ("lease_update", r#"{"lease_id":4,"partial":"a"}"#, r#"{"lease_id":4,"partial":"a"}"#, r#""ok":true"#),
+            ("lease_commit", r#"{"lease_id":4,"text":"ab"}"#, r#"{"lease_id":4,"text":"ab"}"#, r#""delivered":true"#),
+            ("lease_abort", r#"{"lease_id":4}"#, r#"{"lease_id":4}"#, r#""ok":true"#),
+            ("lease_events", "{}", "{}", r#""reason":"committed""#),
+        ]
+        for (tool, args, params, want) in calls {
+            let reply = mcp_tool(config, mut session, tool, args)
+            assert !is_tool_error(reply) && reply.contains(want)
+            assert McpCalls.take() == ["s1 $tool $params"]
+            let extra = if args == "{}" { r#"{"force":true}"# } else { args.replace("{", "{\"force\":true,") }
+            assert is_tool_error(mcp_tool(config, mut session, tool, extra)) && McpCalls.take().is_empty()
+        }
+        let busy = mcp_tool(config, mut session, "lease_acquire", r#"{"win_id":2}"#)
+        assert is_tool_error(busy) && busy.contains("Busy")
     }
 }
 

@@ -1,0 +1,559 @@
+/// The Core Profile of the Agent-WM protocol v1 without its I/O: wire types, spoken handles, the scene graph's
+/// arithmetic and the table of utterance leases. [[ArgosDaemon]] serves it on the control sockets.
+///
+/// Names, fields and codes are those of the published specification, which other servers share. The older methods of
+/// argos keep the codes of [[ArgosError]], so nothing here goes through it.
+namespace argos
+
+/// The one World of a session. Its sockets belong to whoever started it, so every caller is that World's human.
+priv const SESSION_WORLD: u64 = 1
+
+/// The one output of a session.
+priv const SESSION_OUTPUT: u64 = 1
+
+priv const AGENT_WM_CAPABILITIES: [str; 3] = ["scene_graph.v1", "handles.phonetic.v1", "utterance_lease.v1"]
+
+/// The longest status of a window, in bytes.
+priv const MAX_STATUS_BYTES: u64 = 128
+
+/// How far back [[painting_fps]] looks.
+priv const FPS_WINDOW_NS: u64 = 1_000_000_000
+
+/// Why a call of the profile failed. It goes out whole as the `data` of the JSON-RPC error.
+@derive(std.Json, std.Eq, std.Show)
+pub enum AgentWmError {
+    InvalidParams { detail: str }
+    UnknownWindow { win_id: u64 }
+    BlockedByTakeover { client_id: u64 }
+    BackendFailed { detail: str }
+    UnknownWorld { world_id: u64 }
+}
+
+pub fn AgentWmError.code(e: AgentWmError) -> i32 {
+    match e {
+        .InvalidParams { .. } => jsonrpc.ERR_INVALID_PARAMS
+        .UnknownWindow { .. } => -32003
+        .BlockedByTakeover { .. } => -32004
+        .BackendFailed { .. } => -32006
+        .UnknownWorld { .. } => -32007
+    }
+}
+
+pub fn AgentWmError.to_rpc(e: AgentWmError) -> jsonrpc.RpcError {
+    let message = match e {
+        .InvalidParams { detail } => "invalid params: $detail"
+        .UnknownWindow { win_id } => "unknown window $win_id"
+        .BlockedByTakeover { client_id } => "input is blocked: client $client_id is under human control"
+        .BackendFailed { detail } => "backend failed: $detail"
+        .UnknownWorld { world_id } => "unknown world $world_id"
+    }
+    jsonrpc.RpcError.with_data(e.code(), message, e)
+}
+
+/// Whether `method` belongs to the profile.
+priv fn is_agent_wm_method(method: str) -> bool {
+    method is "hello" | "scene_graph" | "set_window_status" | "lease_acquire" | "lease_update" | "lease_commit"
+        | "lease_abort" | "lease_events"
+}
+
+/// The params of `req`. Absent ones read as `{}`.
+priv fn agent_wm_params<P: std.Json>(req: jsonrpc.Request) -> P fails { AgentWmError } {
+    std.json.decode<P>(req.params ?? "{}") catch { bad => fail .InvalidParams { detail: bad.format() } }
+}
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct NoParams {}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct HelloParams {
+    client: Option<str> = .None
+    wants: Vec<str> = []
+}
+
+@derive(std.Json, std.Eq, std.Show)
+priv struct HelloReply {
+    principal: str
+    world_id: u64
+    capabilities: Vec<str>
+}
+
+/// Fails unless argos has everything the client `wants`.
+priv fn negotiate(p: HelloParams) -> HelloReply fails { AgentWmError } {
+    let capabilities = AGENT_WM_CAPABILITIES.to_vec()
+    for cap in p.wants {
+        if !capabilities.contains(cap) {
+            fail .InvalidParams { detail: "unsupported capability: $cap" }
+        }
+    }
+    HelloReply { principal: "human", world_id: SESSION_WORLD, capabilities }
+}
+
+// Handles.
+
+/// The order is part of the protocol: slot `i` is word `i`, and slot `48 + i` is word `i / 48` with word `i % 48`.
+priv const HANDLE_WORDS: [str; 48] = [
+    "amber", "birch", "cedar", "delta", "ember", "flint", "grove", "heron", "ivory", "jasper", "kelp", "lark",
+    "maple", "north", "opal", "pine", "quartz", "river", "slate", "thorn", "umber", "vale", "willow", "xenon",
+    "yarrow", "zinc", "alder", "basil", "coral", "dune", "fern", "glint", "hazel", "indigo", "juniper", "kauri",
+    "lotus", "moss", "nova", "olive", "prism", "quill", "reed", "sage", "topaz", "verge", "wren", "yew",
+]
+priv const HANDLE_SLOTS: u64 = 2_352
+
+/// How many other handles are given out before that of a closed window may name another one.
+priv const HANDLE_QUARANTINE: u64 = 8
+
+@derive(Copy)
+priv struct RetiredHandle {
+    slot: u64
+    win_id: WinId
+    /// The value of `issued` from which on the slot is free.
+    free_at: u64
+}
+
+pub struct HandlePool {
+    pub issued: u64 = 0
+    /// The taken slots, those in quarantine included.
+    pub slots: Map<u64, WinId> = Map.new()
+    /// Those in quarantine, oldest first.
+    pub retired: Vec<RetiredHandle> = []
+}
+
+/// The spoken name of `slot`, or "" past the last one.
+priv fn spoken_handle(slot: u64) -> str {
+    let words = HANDLE_WORDS.len()
+    if slot < words {
+        return HANDLE_WORDS[slot].clone()
+    }
+    if slot >= HANDLE_SLOTS {
+        return ""
+    }
+    let pair = slot - words
+    "${HANDLE_WORDS[pair / words]}-${HANDLE_WORDS[pair % words]}"
+}
+
+/// Names the window `win_id` after the first free slot. No handle a window in `pinned` had is given out, and with
+/// every slot taken by live windows the name is "".
+pub fn HandlePool.allocate(mut pool: HandlePool, win_id: WinId, pinned: Vec<WinId>) -> str {
+    let kept: Vec<RetiredHandle> = []
+    for old in pool.retired {
+        if old.free_at > pool.issued || pinned.contains(old.win_id) {
+            kept.push(old)
+        } else {
+            pool.slots.remove(old.slot)
+        }
+    }
+    pool.retired = move kept
+    for slot in 0..HANDLE_SLOTS {
+        if !pool.slots.contains(slot) {
+            return pool.take(slot, win_id)
+        }
+    }
+    // With every slot taken the quarantine could never end, so the oldest name goes first.
+    let .Some(at) = pool.retired.find_index({ old => !pinned.contains(old.win_id) }) else { return "" }
+    let .Some(oldest) = pool.retired.try_remove(at) else { return "" }
+    pool.take(oldest.slot, win_id)
+}
+
+priv fn HandlePool.take(mut pool: HandlePool, slot: u64, win_id: WinId) -> str {
+    pool.slots.insert(slot, win_id)
+    pool.issued += 1
+    spoken_handle(slot)
+}
+
+/// Puts the handle of a closed window into quarantine.
+pub fn HandlePool.retire(mut pool: HandlePool, win_id: WinId) {
+    for slot in pool.slots.keys_view() {
+        if pool.slots.lookup(slot) == .Some(win_id) && !pool.retired.any({ old => old.slot == slot }) {
+            pool.retired.push(RetiredHandle { slot, win_id, free_at: pool.issued + HANDLE_QUARANTINE })
+            return
+        }
+    }
+}
+
+// Scene graph.
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct SceneQuery {
+    pub world_id: Option<u64> = .None
+    pub include: Vec<str> = []
+}
+
+pub fn SceneQuery.check(p: SceneQuery) fails { AgentWmError } {
+    for name in p.include {
+        if !(name is "neighbors" | "painting_fps") {
+            fail .InvalidParams { detail: "unknown include: $name" }
+        }
+    }
+    if p.world_id is .Some(world_id) && world_id != SESSION_WORLD {
+        fail .UnknownWorld { world_id }
+    }
+}
+
+/// Without a `status` the window has none any more, as with null.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct WindowStatusParams {
+    pub win_id: Option<u64> = .None
+    pub handle: Option<str> = .None
+    pub status: Option<str>
+}
+
+pub fn WindowStatusParams.check(p: WindowStatusParams) fails { AgentWmError } {
+    if p.status is .Some(text) && text.len() > MAX_STATUS_BYTES {
+        fail .InvalidParams { detail: "status exceeds $MAX_STATUS_BYTES bytes" }
+    }
+}
+
+@derive(Copy, std.Json, std.Eq, std.Show)
+priv struct GraphRect {
+    x: i32
+    y: i32
+    w: u32
+    h: u32
+}
+
+@derive(std.Json, std.Eq, std.Show)
+priv struct GraphLayout {
+    kind: str
+    column: Option<u64> = .None
+    slot: Option<u64> = .None
+    floating: bool = false
+    fullscreen: bool = false
+    minimized: bool = false
+    tabbed: bool = false
+}
+
+@derive(Copy, std.Json, std.Eq, std.Show)
+priv struct Neighbors {
+    left: Option<u64> = .None
+    right: Option<u64> = .None
+    up: Option<u64> = .None
+    down: Option<u64> = .None
+}
+
+@derive(std.Json, std.Eq, std.Show)
+priv struct GraphWindow {
+    win_id: u64
+    handle: str
+    world_id: u64
+    output_id: u64
+    workspace_id: Option<u64>
+    app_id: str
+    title: str
+    rect: GraphRect
+    target_rect: GraphRect
+    layout: GraphLayout
+    focused: bool
+    tags: Vec<str> = []
+    idle_ms: u64
+    ask_pending: bool
+    anr: bool
+    status: Option<str>
+    @std.Json(omit_empty)
+    neighbors: Option<Neighbors> = .None
+    @std.Json(omit_empty)
+    painting_fps: Option<u64> = .None
+}
+
+@derive(std.Json, std.Eq, std.Show)
+priv struct SceneReply {
+    windows: Vec<GraphWindow>
+}
+
+/// The nearest window on each side of `w`, by the distance between their centres.
+priv fn neighbors_of(windows: [GraphWindow], w: GraphWindow) -> Neighbors {
+    let found = Neighbors {}
+    let best = [std.u64.MAX, std.u64.MAX, std.u64.MAX, std.u64.MAX]
+    for other in windows {
+        // Twice the offsets, so that the centres stay whole.
+        let dx = centre_offset(w.rect.x, w.rect.w, other.rect.x, other.rect.w)
+        let dy = centre_offset(w.rect.y, w.rect.h, other.rect.y, other.rect.h)
+        let (across, along) = (if dx < 0 { -dx } else { dx }, if dy < 0 { -dy } else { dy })
+        let distance = (across + along).to_u64()
+        if other.win_id == w.win_id || distance == 0 {
+            continue
+        }
+        let side: u64 = if across >= along {
+            if dx < 0 { 0 } else { 1 }
+        } else if dy < 0 {
+            2
+        } else {
+            3
+        }
+        if distance >= best[side] {
+            continue
+        }
+        best[side] = distance
+        let id: Option<u64> = .Some(other.win_id)
+        match side {
+            0 => found.left = id
+            1 => found.right = id
+            2 => found.up = id
+            _ => found.down = id
+        }
+    }
+    found
+}
+
+priv fn centre_offset(from: i32, from_size: u32, to: i32, to_size: u32) -> i64 {
+    2 * (to.to_i64() - from.to_i64()) + to_size.to_i64() - from_size.to_i64()
+}
+
+/// How many of the times `paints` lie within the second before `now_ns`.
+priv fn painting_fps(paints: [u64], now_ns: u64) -> u64 {
+    let count: u64 = 0
+    for at in paints {
+        if at <= now_ns && now_ns - at < FPS_WINDOW_NS {
+            count += 1
+        }
+    }
+    count
+}
+
+// Utterance leases.
+
+priv const LEASE_TTL_DEFAULT_MS: u32 = 15_000
+priv const LEASE_TTL_MAX_MS: u32 = 60_000
+priv const LEASE_MAX_TEXT_BYTES: u64 = 16_384
+priv const LEASE_MAX_ENDED_EVENTS: u64 = 64
+
+/// How long typing in another window of the same application must pause before staged text goes in between, and how
+/// long a window that just got a lease has to enable its text input.
+priv const LEASE_IDLE_NS: u64 = 300_000_000
+
+@derive(Copy, std.Eq, std.Show)
+pub enum LeaseDelivery {
+    Live
+    Deferred
+}
+
+pub fn LeaseDelivery.name(d: LeaseDelivery) -> str {
+    match d {
+        .Live => "live"
+        .Deferred => "deferred"
+    }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum LeaseSink {
+    TextInput
+    Keymap
+    Pending
+}
+
+pub fn LeaseSink.name(s: LeaseSink) -> str {
+    match s {
+        .TextInput => "text_input"
+        .Keymap => "keymap"
+        .Pending => "pending"
+    }
+}
+
+/// How a lease ends here. A session has no lock screen, no other World and never freezes, so the protocol's
+/// `session_locked`, `revoked` and `world_frozen` cannot occur.
+@derive(Copy, std.Eq, std.Show)
+pub enum LeaseEndReason {
+    Committed
+    Aborted
+    Expired
+    TargetGone
+    Preempted
+    HumanBusy
+    NoTextSink
+    TakenOver
+}
+
+pub fn LeaseEndReason.name(r: LeaseEndReason) -> str {
+    match r {
+        .Committed => "committed"
+        .Aborted => "aborted"
+        .Expired => "expired"
+        .TargetGone => "target_gone"
+        .Preempted => "preempted"
+        .HumanBusy => "human_busy"
+        .NoTextSink => "no_text_sink"
+        .TakenOver => "taken_over"
+    }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct LeaseAcquireParams {
+    win_id: Option<u64> = .None
+    handle: Option<str> = .None
+    ttl_ms: Option<u32> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct LeaseUpdateParams {
+    lease_id: u64
+    partial: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct LeaseCommitParams {
+    lease_id: u64
+    text: str
+}
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct LeaseAbortParams {
+    lease_id: u64
+}
+
+@derive(std.Json, std.Eq, std.Show)
+priv struct LeaseAcquireReply {
+    lease_id: u64
+    win_id: u64
+    handle: str
+    delivery: str
+    sink: str
+    ttl_ms: u32
+}
+
+@derive(std.Json, std.Eq, std.Show)
+priv struct LeaseCommitReply {
+    lease_id: u64
+    delivered: bool
+    deferred: bool
+    sink: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+priv struct LeaseEndedEvent {
+    lease_id: u64
+    win_id: u64
+    reason: str
+    owner_world: u64
+}
+
+@derive(std.Json, std.Eq, std.Show)
+priv struct LeaseEventsReply {
+    events: Vec<LeaseEndedEvent>
+}
+
+@derive(std.Eq, std.Show)
+pub struct UtteranceLease {
+    pub id: u64
+    pub win_id: WinId
+    /// Live while the window has the lease on its seat, also for the moment staged text waits there.
+    pub delivery: LeaseDelivery
+    pub sink: LeaseSink
+    pub ttl_ms: u32
+    pub expires_ns: u64
+    /// What was heard so far, for a text input that is enabled only later.
+    pub partial: str = ""
+    /// The final text of a commit that could not be typed yet.
+    pub staged: Option<str> = .None
+    /// While live, when the staged text stops waiting for a text input. Else no try before this.
+    pub retry_ns: u64 = 0
+    /// Whether the staged text waits for another lease of the same application rather than for typing.
+    pub behind_lease: bool = false
+}
+
+/// How the lease ends when its time is up, or `.None` while it has some left.
+pub fn UtteranceLease.overdue(l: UtteranceLease, now_ns: u64) -> Option<LeaseEndReason> {
+    if now_ns < l.expires_ns {
+        return .None
+    }
+    .Some(if l.staged is .Some(_) && !l.behind_lease { .HumanBusy } else { .Expired })
+}
+
+priv fn UtteranceLease.renew(mut l: UtteranceLease, now_ns: u64) {
+    l.expires_ns = now_ns + l.ttl_ms.to_u64() * 1_000_000
+}
+
+/// The leases in force, at most one a window, and how the last [[LEASE_MAX_ENDED_EVENTS]] ended.
+pub struct UtteranceLeaseTable {
+    pub next_id: u64 = 1
+    pub leases: Vec<UtteranceLease> = []
+    pub ended: Vec<LeaseEndedEvent> = []
+}
+
+priv fn lease_ttl(ttl_ms: Option<u32>) -> u32 fails { AgentWmError } {
+    let ttl = ttl_ms ?? LEASE_TTL_DEFAULT_MS
+    if ttl == 0 || ttl > LEASE_TTL_MAX_MS {
+        fail .InvalidParams { detail: "ttl_ms must be from 1 to $LEASE_TTL_MAX_MS" }
+    }
+    ttl
+}
+
+priv fn check_utterance(text: str) fails { AgentWmError } {
+    if text.len() > LEASE_MAX_TEXT_BYTES {
+        fail .InvalidParams { detail: "utterance text exceeds $LEASE_MAX_TEXT_BYTES bytes" }
+    }
+    if text.contains("\0") {
+        fail .InvalidParams { detail: "utterance text holds a NUL" }
+    }
+}
+
+pub fn UtteranceLeaseTable.index(t: UtteranceLeaseTable, lease_id: u64) -> Option<u64> {
+    t.leases.find_index({ l => l.id == lease_id })
+}
+
+pub fn UtteranceLeaseTable.index_of_window(t: UtteranceLeaseTable, win_id: WinId) -> Option<u64> {
+    t.leases.find_index({ l => l.win_id == win_id })
+}
+
+/// The leased windows, whose handles must keep naming them.
+pub fn UtteranceLeaseTable.windows(t: UtteranceLeaseTable) -> Vec<WinId> {
+    [l.win_id for l in t.leases]
+}
+
+pub fn UtteranceLeaseTable.grant(
+    mut t: UtteranceLeaseTable,
+    win_id: WinId,
+    delivery: LeaseDelivery,
+    sink: LeaseSink,
+    ttl_ms: u32,
+    now_ns: u64,
+) -> UtteranceLease fails { AgentWmError } {
+    if t.index_of_window(win_id) is .Some(_) {
+        fail .BackendFailed { detail: "Busy" }
+    }
+    let lease = UtteranceLease { id: t.next_id, win_id, delivery, sink, ttl_ms, expires_ns: 0 }
+    lease.renew(now_ns)
+    t.next_id += 1
+    t.leases.push(lease.clone())
+    lease
+}
+
+/// Ends the lease of `win_id`, if it has one, and logs why.
+pub fn UtteranceLeaseTable.end(mut t: UtteranceLeaseTable, win_id: WinId, reason: LeaseEndReason) {
+    let .Some(at) = t.index_of_window(win_id) else { return }
+    let .Some(gone) = t.leases.try_remove(at) else { return }
+    if t.ended.len() == LEASE_MAX_ENDED_EVENTS {
+        let _ = t.ended.try_remove(0)
+    }
+    t.ended.push(LeaseEndedEvent {
+        lease_id: gone.id, win_id: gone.win_id.raw, reason: reason.name(), owner_world: SESSION_WORLD,
+    })
+}
+
+/// Keeps what was heard so far and starts the time of the lease again. One that ran out stays so.
+pub fn UtteranceLeaseTable.refresh(mut t: UtteranceLeaseTable, lease_id: u64, partial: str, now_ns: u64) -> bool {
+    let .Some(at) = t.index(lease_id) else { return false }
+    if t.leases[at].overdue(now_ns) is .Some(_) {
+        return false
+    }
+    t.leases[at].partial = partial.clone()
+    t.leases[at].renew(now_ns)
+    true
+}
+
+/// Keeps the final text until it can be typed, which gets the whole time of the lease anew.
+pub fn UtteranceLeaseTable.stage(mut t: UtteranceLeaseTable, lease_id: u64, text: str, now_ns: u64) -> bool {
+    if !t.refresh(lease_id, "", now_ns) {
+        return false
+    }
+    if t.index(lease_id) is .Some(at) {
+        t.leases[at].staged = .Some(text.clone())
+    }
+    true
+}

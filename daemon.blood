@@ -18,7 +18,7 @@ priv const FIRST_CLIENT_TOKEN: u64 = 3
 priv const RPC_BACKLOG: i32 = 64
 priv const RPC_READ_CHUNK: u64 = 65_536
 
-/// Longest wait of one step while an RPC wait or the final flush is pending.
+/// Longest wait of one step while an RPC wait, a lease or the final flush is pending.
 priv const ACTIVE_TICK_MS: u64 = 50
 
 /// How long a client that does not read its reply may hold up shutdown.
@@ -44,6 +44,13 @@ priv const PROFILE_REMOVAL_GAP_MS: u64 = 50
 
 /// How many commits of a window `damage_rects` and `wait_idle` can look back on.
 priv const DAMAGE_LOG_LEN: u64 = 64
+
+/// How many commits of the last second a window remembers, and so the highest `painting_fps` it reports.
+priv const PAINT_LOG_LEN: u64 = 240
+
+/// How often every application is asked whether it still answers, and how long it may take.
+priv const PING_EVERY_NS: u64 = 5_000_000_000
+priv const ANR_AFTER_NS: u64 = 10_000_000_000
 
 /// Pointer positions a drag passes through, its end included.
 priv const DRAG_STEPS: u32 = 8
@@ -98,6 +105,17 @@ priv struct ManagedWindow {
     /// The last damage that the journal does not hold yet, and when it may.
     unrecorded_damage: Option<u64>
     damage_record_due_ms: u64
+    client: bwl.ClientId
+    /// What people and agents may call the window instead of its ID.
+    handle: str
+    /// What an agent declared about the window.
+    status: Option<str>
+    /// When its last commits came, for [[painting_fps]].
+    paints_ns: Vec<u64>
+    /// A size that was asked for with a configure serial, until the application acknowledges it.
+    asked_size: Option<(u32, u32, u32)>
+    /// When a key or text last went to it, other than through a lease.
+    last_typed_ns: u64
 }
 
 /// What the poller watches a control client for.
@@ -182,6 +200,14 @@ pub linear struct ArgosDaemon {
     priv held_mods: Map<u64, u32>
     priv waits: Vec<TimedWait>
     priv redacted_paste: RedactedPaste
+    priv handles: HandlePool
+    priv leases: UtteranceLeaseTable
+    /// The window that was typed into last, or mapped after that. A lease never changes it.
+    priv focus: Option<WinId>
+    /// When each compositor client was last pinged.
+    priv last_ping_ns: Map<u64, u64>
+    priv ping_every_ns: u64
+    priv anr_after_ns: u64
     priv journal: JournalRecorder
     /// Encoded records that are not written yet, and when they are due.
     priv journal_buffer: str
@@ -252,6 +278,12 @@ pub fn ArgosDaemon.start(config: DaemonConfig) -> ArgosDaemon
         held_mods: Map.new(),
         waits: [],
         redacted_paste: .None,
+        handles: HandlePool {},
+        leases: UtteranceLeaseTable {},
+        focus: .None,
+        last_ping_ns: Map.new(),
+        ping_every_ns: PING_EVERY_NS,
+        anr_after_ns: ANR_AFTER_NS,
         journal: JournalRecorder.new(),
         journal_buffer: "",
         journal_due_ms: 0,
@@ -283,8 +315,8 @@ priv fn listen_control(path: str, token: u64, mut poller: std.sys.Poller) -> std
 /// Runs one turn: waits up to `timeout_ns` (`.None`: until something happens) for clients of any
 /// socket, handles what arrived and answers the waits that ended.
 ///
-/// Returns `false` once `shutdown` was asked for and every reply is sent. A pending wait shortens the
-/// turn to at most 50 ms, and redacted text on the clipboard to when it is cleared. Fails when the poller
+/// Returns `false` once `shutdown` was asked for and every reply is sent. A pending wait or a lease shortens
+/// the turn to at most 50 ms, and redacted text on the clipboard to when it is cleared. Fails when the poller
 /// or a listener does. A journal that cannot be written never ends the session: its records are dropped
 /// and counted.
 pub fn ArgosDaemon.step(mut d: ArgosDaemon, timeout_ns: Option<u64>) -> bool
@@ -318,6 +350,8 @@ pub fn ArgosDaemon.step(mut d: ArgosDaemon, timeout_ns: Option<u64>) -> bool
         d.clear_redacted_paste()
     }
     d.record_damage(false)
+    d.tick_leases()
+    d.probe_clients()
     d.resolve_waits()
     if !d.journal_buffer.is_empty() && now >= d.journal_due_ms {
         let _ = d.flush_journal()
@@ -417,7 +451,7 @@ priv fn remove_stale_socket(path: str) needs { std.sys.Unix, std.sys.Net, std.sy
 
 priv fn ArgosDaemon.capped_timeout(d: ArgosDaemon, timeout_ns: Option<u64>, now: u64) -> Option<u64> {
     let capped = timeout_ns
-    if !d.waits.is_empty() || d.shutdown_deadline_ms is .Some(_) {
+    if !d.waits.is_empty() || !d.leases.leases.is_empty() || d.shutdown_deadline_ms is .Some(_) {
         capped = capped_at(capped, ACTIVE_TICK_MS)
     }
     for wait in d.waits {
@@ -453,6 +487,7 @@ priv fn ArgosDaemon.on_event(mut d: ArgosDaemon, event: bwl.CompositorEvent, now
         .ClientConnected { .. } | .WindowAppIdChanged { .. } => ()
         .ClientDisconnected { client } => {
             let _ = d.held_mods.remove(client.raw)
+            let _ = d.last_ping_ns.remove(client.raw)
         }
         .WindowMapped { surface, .. } => d.map_window(surface, now)?
         .WindowUnmapped { surface, .. } => d.unmap_window(surface)
@@ -466,6 +501,7 @@ priv fn ArgosDaemon.on_event(mut d: ArgosDaemon, event: bwl.CompositorEvent, now
             if d.window_of_surface(surface) is .Some(at) {
                 d.windows[at].log_damage(damage_seq, rects)
                 d.windows[at].last_damage_ms = now
+                d.windows[at].log_paint(std.sys.Clock.now())
                 d.windows[at].unrecorded_damage = .Some(damage_seq)
                 let window = d.windows[at].clone()
                 d.fit_tile(window)
@@ -486,6 +522,14 @@ priv fn ManagedWindow.log_damage(mut w: ManagedWindow, seq: u64, rects: [bwl.Rec
         w.damage_log = w.damage_log.slice(1, DAMAGE_LOG_LEN)
     }
     w.damage_log.push(DamageEntry { seq, rects: kept })
+}
+
+priv fn ManagedWindow.log_paint(mut w: ManagedWindow, now_ns: u64) {
+    w.paints_ns.retain({ at => now_ns.saturating_sub(at) < FPS_WINDOW_NS })
+    if w.paints_ns.len() == PAINT_LOG_LEN {
+        let _ = w.paints_ns.try_remove(0)
+    }
+    w.paints_ns.push(now_ns)
 }
 
 /// The commits after `since_seq` up to `seq`, or `.None` when `log` does not hold all of them.
@@ -528,8 +572,10 @@ priv fn ArgosDaemon.map_window(mut d: ArgosDaemon, surface: bwl.SurfaceId, now: 
 {
     // The client may have gone within the same turn; its unmapping is a later event.
     let .Some(snapshot) = d.compositor.window_snapshot(surface) else { return }
+    let win_id = WinId { raw: d.next_win_id }
+    let pinned = d.leases.windows()
     let window = ManagedWindow {
-        win_id: WinId { raw: d.next_win_id },
+        win_id,
         surface,
         last_damage_ms: now,
         damage_log: [],
@@ -544,8 +590,15 @@ priv fn ArgosDaemon.map_window(mut d: ArgosDaemon, surface: bwl.SurfaceId, now: 
         human_locked: false,
         unrecorded_damage: .None,
         damage_record_due_ms: 0,
+        client: snapshot.client_id,
+        handle: d.handles.allocate(win_id, pinned),
+        status: .None,
+        paints_ns: [],
+        asked_size: .None,
+        last_typed_ns: 0,
     }
     d.next_win_id += 1
+    d.focus = .Some(win_id)
     d.windows.push(window.clone())
     let parent = d.parent_of(snapshot)
     let group = snapshot.client_id.raw.to_u32()
@@ -554,10 +607,25 @@ priv fn ArgosDaemon.map_window(mut d: ArgosDaemon, surface: bwl.SurfaceId, now: 
     d.record_event("window_mapped", window.win_id, .Some(info.damage_seq), std.json.encode(info))
 }
 
-priv fn ArgosDaemon.unmap_window(mut d: ArgosDaemon, surface: bwl.SurfaceId) needs { std.sys.Fs, std.sys.Clock } {
+priv fn ArgosDaemon.unmap_window(mut d: ArgosDaemon, surface: bwl.SurfaceId)
+    needs { std.sys.Fs, std.sys.Clock, bwl.SocketIo }
+{
     let .Some(at) = d.window_of_surface(surface) else { return }
-    let win_id = d.windows[at].win_id
+    let (win_id, client) = (d.windows[at].win_id, d.windows[at].client)
+    d.end_lease(win_id, .TargetGone)
+    d.handles.retire(win_id)
     d.windows.retain({ w => w.win_id != win_id })
+    let siblings = [w.win_id for w in d.windows if w.client == client]
+    if siblings.is_empty() {
+        // Only applications with a window are pinged, so an old question must not count against a later one.
+        let _ = d.last_ping_ns.remove(client.raw)
+        d.compositor.reset_client_ping(client)
+    }
+    if d.focus == .Some(win_id) {
+        // The application gives the focus to its newest other window.
+        let heirs = if siblings.is_empty() { [w.win_id for w in d.windows] } else { siblings }
+        d.focus = if heirs.is_empty() { .None } else { .Some(heirs[heirs.len() - 1]) }
+    }
     d.layout.remove_window(win_id)
     d.takeover.apply_control(HumanControlParams { win_id: .Some(win_id.raw), active: false })
     d.record_event("window_unmapped", win_id, .None, "{}")
@@ -1198,6 +1266,14 @@ priv fn ArgosDaemon.run_request(
         bwl.DmabufBackend
     }
 {
+    if is_agent_wm_method(req.method) {
+        try {
+            d.answer_agent_wm(req, mut out)?
+        } catch {
+            e => jsonrpc.encode_error_into(req.id, e.to_rpc(), mut out)
+        }
+        return
+    }
     let reply = std.bytes.Bytes.new()
     let outcome: Result<Handled, ArgosError> = try {
         d.authorize(fd, req.method)?
@@ -1297,7 +1373,12 @@ priv fn ArgosDaemon.dispatch(mut d: ArgosDaemon, fd: i32, req: jsonrpc.Request, 
             let p: ResizeParams = decode_params(req)?
             check_resize(p)?
             let window = d.input_window(p.win_id)?
-            d.compositor.resize_window(window.surface, p.width, p.height) catch { e => fail compositor_error(p.win_id, e) }
+            let serial = d.compositor.resize_window(window.surface, p.width, p.height) catch {
+                e => fail compositor_error(p.win_id, e)
+            }
+            if serial is .Some(asked) && d.window_of_surface(window.surface) is .Some(at) {
+                d.windows[at].asked_size = .Some((asked, p.width, p.height))
+            }
             jsonrpc.encode_result_null_into(req.id, mut out)
         }
         "clipboard_get" => {
@@ -1402,6 +1483,11 @@ priv fn ArgosDaemon.dispatch(mut d: ArgosDaemon, fd: i32, req: jsonrpc.Request, 
         "viewer_key" => {
             let p: ViewerKeyParams = decode_params(req)?
             let window = d.window(p.win_id)?
+            if p.pressed && !is_modifier_key(p.key) {
+                // What the human types must not mix with an utterance.
+                d.end_lease(window.win_id, .Preempted)
+            }
+            d.note_typed(window.win_id)
             d.compositor.inject_key(window.surface, monotonic_ms().to_u32(), p.key, p.pressed) catch {
                 e => fail compositor_error(p.win_id, e)
             }
@@ -1595,6 +1681,7 @@ priv fn compositor_error(win_id: u64, e: bwl.CompositorError) -> ArgosError {
     match e {
         .WindowNotFound { .. } => ArgosError.WindowNotFound { win_id }
         .InvalidInput { detail } => ArgosError.InvalidParams { detail: detail.clone() }
+        .WorldFrozen { .. } => ArgosError.BackendError { detail: "WorldFrozen" }
         .Io { .. } | .NoCommittedBuffer { .. } | .Shm { .. } => ArgosError.BackendError { detail: "$e" }
     }
 }
@@ -1869,6 +1956,7 @@ priv fn ArgosDaemon.type_text(mut d: ArgosDaemon, w: ManagedWindow, text: str, r
     if text.is_empty() {
         return
     }
+    d.note_typed(w.win_id)
     if keys_of_text(text) is .Some(keys) {
         return d.press_keys(w, keys)?
     }
@@ -1990,6 +2078,24 @@ priv fn modifier_bit(name: str) -> u32 {
     0
 }
 
+/// Whether the evdev key `code` is one of [[MODIFIERS]].
+priv fn is_modifier_key(code: u32) -> bool {
+    for (name, _) in MODIFIERS {
+        if bwl.evdev_key_from_name(name) == .Some(code) {
+            return true
+        }
+    }
+    false
+}
+
+/// Remembers that `win_id` is typed into, which also gives it the focus of its application.
+priv fn ArgosDaemon.note_typed(mut d: ArgosDaemon, win_id: WinId) needs { std.sys.Clock } {
+    d.focus = .Some(win_id)
+    if d.windows.find_index({ w => w.win_id == win_id }) is .Some(at) {
+        d.windows[at].last_typed_ns = std.sys.Clock.now()
+    }
+}
+
 /// Sends the key event or chord `p`. `down` leaves its key and modifiers held for later input to the
 /// same client, until `up` names them.
 priv fn ArgosDaemon.press_key(mut d: ArgosDaemon, w: ManagedWindow, p: KeyParams)
@@ -2010,6 +2116,7 @@ priv fn ArgosDaemon.press_key(mut d: ArgosDaemon, w: ManagedWindow, p: KeyParams
         _ => held
     }
     let time_ms = monotonic_ms().to_u32()
+    d.note_typed(w.win_id)
     try {
         if p.action != "up" {
             change_mods(mut d.compositor, w.surface, time_ms, held, held | wanted)?
@@ -2149,4 +2256,416 @@ priv fn inject_pointer(mut c: bwl.Compositor, surface: bwl.SurfaceId, time_ms: u
             }
         }
     }
+}
+
+/// Runs a method of the Agent-WM protocol and appends its response. On failure `out` is untouched.
+///
+/// The journal gets the text of a lease as the `type` that a replay can repeat, once it reached the window. The rest
+/// changes nothing an application sees.
+priv fn ArgosDaemon.answer_agent_wm(mut d: ArgosDaemon, req: jsonrpc.Request, mut out: std.bytes.Bytes)
+    needs { std.sys.Fs, std.sys.Clock, bwl.ScmSys, bwl.SocketIo }
+    fails { AgentWmError }
+{
+    match req.method {
+        "hello" => jsonrpc.encode_result_into(req.id, negotiate(agent_wm_params(req)?)?, mut out)
+        "scene_graph" => jsonrpc.encode_result_into(req.id, d.scene_graph(agent_wm_params(req)?)?, mut out)
+        "set_window_status" => {
+            let p: WindowStatusParams = agent_wm_params(req)?
+            p.check()?
+            let at = d.addressed(p.win_id, p.handle)?
+            d.windows[at].status = p.status.clone()
+            jsonrpc.encode_result_null_into(req.id, mut out)
+        }
+        "lease_acquire" => jsonrpc.encode_result_into(req.id, d.acquire_lease(agent_wm_params(req)?)?, mut out)
+        "lease_update" => {
+            let p: LeaseUpdateParams = agent_wm_params(req)?
+            d.update_lease(p.lease_id, p.partial)?
+            jsonrpc.encode_result_null_into(req.id, mut out)
+        }
+        "lease_commit" => {
+            let p: LeaseCommitParams = agent_wm_params(req)?
+            jsonrpc.encode_result_into(req.id, d.commit_lease(p.lease_id, p.text)?, mut out)
+        }
+        "lease_abort" => {
+            let p: LeaseAbortParams = agent_wm_params(req)?
+            let win_id = d.lease(p.lease_id)?.win_id
+            d.end_lease(win_id, .Aborted)
+            jsonrpc.encode_result_null_into(req.id, mut out)
+        }
+        _ => {
+            let _: NoParams = agent_wm_params(req)?
+            jsonrpc.encode_result_into(req.id, LeaseEventsReply { events: d.leases.ended.clone() }, mut out)
+        }
+    }
+}
+
+/// The index of the window that `win_id` or `handle` names, of which there must be exactly one.
+priv fn ArgosDaemon.addressed(d: ArgosDaemon, win_id: Option<u64>, handle: Option<str>) -> u64 fails { AgentWmError } {
+    if win_id.is_some() == handle.is_some() {
+        fail .InvalidParams { detail: "give either win_id or handle" }
+    }
+    for at in 0..d.windows.len() {
+        let named = handle is .Some(name) && !name.is_empty() && d.windows[at].handle == name
+        if named || win_id == .Some(d.windows[at].win_id.raw) {
+            return at
+        }
+    }
+    fail .UnknownWindow { win_id: win_id ?? 0 }
+}
+
+priv fn ArgosDaemon.scene_graph(d: ArgosDaemon, p: SceneQuery) -> SceneReply needs { std.sys.Clock } fails { AgentWmError } {
+    p.check()?
+    let now_ns = std.sys.Clock.now()
+    let windows: Vec<GraphWindow> = []
+    for w in d.windows {
+        // An application that just left has no window any more, although the event that says so is still to come.
+        let .Ok(info) = try d.window_info(w) else { continue }
+        let rect = GraphRect {
+            x: info.canvas_x.round().to_i32(), y: info.canvas_y.round().to_i32(), w: info.width, h: info.height,
+        }
+        let node = GraphWindow {
+            win_id: info.win_id,
+            handle: w.handle.clone(),
+            world_id: SESSION_WORLD,
+            output_id: SESSION_OUTPUT,
+            workspace_id: .None,
+            app_id: info.app_id.clone(),
+            title: info.title.clone(),
+            rect,
+            target_rect: d.target_rect(w, rect),
+            // The canvas places windows side by side and none over another. It has no columns to number.
+            layout: GraphLayout { kind: "Scrolling" },
+            focused: d.focus == .Some(w.win_id),
+            idle_ms: (now_ns / 1_000_000).saturating_sub(w.last_damage_ms),
+            ask_pending: w.handoff_reason is .Some(_),
+            anr: d.compositor.client_unresponsive(w.client, now_ns, d.anr_after_ns),
+            status: w.status.clone(),
+        }
+        if info.human_control {
+            node.tags.push("human_control")
+        }
+        if p.include.contains("painting_fps") {
+            node.painting_fps = .Some(painting_fps(w.paints_ns, now_ns))
+        }
+        windows.push(move node)
+    }
+    if p.include.contains("neighbors") {
+        let sides = [neighbors_of(windows, w) for w in windows]
+        for at in 0..windows.len() {
+            windows[at].neighbors = .Some(sides[at])
+        }
+    }
+    SceneReply { windows }
+}
+
+/// Where `w`, now at `rect`, will be once its application takes the size it was asked to.
+priv fn ArgosDaemon.target_rect(d: ArgosDaemon, w: ManagedWindow, rect: GraphRect) -> GraphRect {
+    let .Some((serial, width, height)) = w.asked_size else { return rect }
+    let .Some(snapshot) = d.compositor.window_snapshot(w.surface) else { return rect }
+    if snapshot.acked_serial >= serial { rect } else { GraphRect { w: width, h: height, ..rect } }
+}
+
+/// Asks every application with a window whether it still answers, unless it was asked lately.
+priv fn ArgosDaemon.probe_clients(mut d: ArgosDaemon) needs { std.sys.Clock, bwl.SocketIo } {
+    let now_ns = std.sys.Clock.now()
+    for client in [w.client for w in d.windows] {
+        if d.last_ping_ns.lookup(client.raw) is .Some(at) && now_ns.saturating_sub(at) < d.ping_every_ns {
+            continue
+        }
+        if d.compositor.ping_client(client, now_ns) is .Some(_) {
+            d.last_ping_ns.insert(client.raw, now_ns)
+        }
+    }
+}
+
+priv fn lease_backend_error(win_id: WinId, e: bwl.CompositorError) -> AgentWmError {
+    match e {
+        .WindowNotFound { .. } => AgentWmError.UnknownWindow { win_id: win_id.raw }
+        .WorldFrozen { .. } => AgentWmError.BackendFailed { detail: "WorldFrozen" }
+        .Io { .. } | .NoCommittedBuffer { .. } | .Shm { .. } | .InvalidInput { .. } => AgentWmError.BackendFailed { detail: "$e" }
+    }
+}
+
+/// The lease `lease_id`. Whoever asks for one that was taken away learns why.
+priv fn ArgosDaemon.lease(d: ArgosDaemon, lease_id: u64) -> UtteranceLease fails { AgentWmError } {
+    if d.leases.index(lease_id) is .Some(at) {
+        return d.leases.leases[at].clone()
+    }
+    if d.leases.ended.find_index({ e => e.lease_id == lease_id }) is .Some(at) {
+        let gone = d.leases.ended[at].clone()
+        for reason in [LeaseEndReason.TargetGone, .TakenOver] {
+            if gone.reason == reason.name() {
+                fail d.lease_error(lease_id, WinId { raw: gone.win_id }, reason)
+            }
+        }
+    }
+    fail .InvalidParams { detail: "unknown lease $lease_id" }
+}
+
+/// What to tell who used a lease that ended, or has to end, for `reason`.
+priv fn ArgosDaemon.lease_error(d: ArgosDaemon, lease_id: u64, win_id: WinId, reason: LeaseEndReason) -> AgentWmError {
+    match reason {
+        .TargetGone => AgentWmError.UnknownWindow { win_id: win_id.raw }
+        .TakenOver => d.takeover_error(win_id)
+        _ => AgentWmError.InvalidParams { detail: "lease $lease_id has expired" }
+    }
+}
+
+priv fn ArgosDaemon.takeover_error(d: ArgosDaemon, win_id: WinId) -> AgentWmError {
+    let at = d.windows.find_index({ w => w.win_id == win_id })
+    AgentWmError.BlockedByTakeover { client_id: if at is .Some(i) { d.windows[i].client.raw } else { 0 } }
+}
+
+/// Why no lease on `win_id` may go on: its window can close and the human can take it at any moment.
+priv fn ArgosDaemon.lease_fault(d: ArgosDaemon, win_id: WinId) -> Option<LeaseEndReason> {
+    if !d.windows.any({ w => w.win_id == win_id }) {
+        return .Some(.TargetGone)
+    }
+    if d.takeover.is_locked(win_id) { .Some(.TakenOver) } else { .None }
+}
+
+/// The lease `lease_id`, about to take text. One that may not go on ends here, before its time could start again.
+priv fn ArgosDaemon.open_lease(mut d: ArgosDaemon, lease_id: u64) -> UtteranceLease
+    needs { std.sys.Clock, bwl.SocketIo }
+    fails { AgentWmError }
+{
+    let lease = d.lease(lease_id)?
+    let ending = match d.lease_fault(lease.win_id) {
+        .Some(reason) => Option.Some(reason)
+        .None => lease.overdue(std.sys.Clock.now())
+    }
+    if ending is .Some(reason) {
+        let error = d.lease_error(lease_id, lease.win_id, reason)
+        d.end_lease(lease.win_id, reason)
+        fail error
+    }
+    if lease.staged is .Some(_) {
+        fail .InvalidParams { detail: "lease $lease_id is already committed" }
+    }
+    lease
+}
+
+priv fn ArgosDaemon.acquire_lease(mut d: ArgosDaemon, p: LeaseAcquireParams) -> LeaseAcquireReply
+    needs { std.sys.Clock, bwl.SocketIo }
+    fails { AgentWmError }
+{
+    let ttl_ms = lease_ttl(p.ttl_ms)?
+    let window = d.windows[d.addressed(p.win_id, p.handle)?].clone()
+    let win_id = window.win_id
+    if d.takeover.is_locked(win_id) {
+        fail d.takeover_error(win_id)
+    }
+    if d.leases.index_of_window(win_id) is .Some(_) {
+        fail .BackendFailed { detail: "Busy" }
+    }
+    let (delivery, sink) = d.enter_lease(window.surface) catch { e => fail lease_backend_error(win_id, e) }
+    let lease = d.leases.grant(win_id, delivery, sink, ttl_ms, std.sys.Clock.now())?
+    LeaseAcquireReply {
+        lease_id: lease.id, win_id: win_id.raw, handle: window.handle.clone(), delivery: delivery.name(), sink: sink.name(), ttl_ms,
+    }
+}
+
+/// Puts a lease on the seat of `surface`, or finds the one there, and tells how text would get in now.
+priv fn ArgosDaemon.enter_lease(mut d: ArgosDaemon, surface: bwl.SurfaceId) -> (LeaseDelivery, LeaseSink)
+    needs { bwl.SocketIo }
+    fails { bwl.CompositorError }
+{
+    if d.compositor.lease_enter(surface)? == .SameClientConflict {
+        return (.Deferred, .Pending)
+    }
+    (.Live, if d.compositor.lease_has_text_input(surface) { .TextInput } else { .Pending })
+}
+
+/// Looks again at how the lease of `win_id` stands. The compositor drops it by itself when its application gets the
+/// focus on another window, and a text input may be enabled at any time, which then shows what was heard so far.
+priv fn ArgosDaemon.sync_lease(mut d: ArgosDaemon, win_id: WinId) needs { bwl.SocketIo } {
+    if d.lease_fault(win_id) is .Some(reason) {
+        d.end_lease(win_id, reason)
+        return
+    }
+    let .Some(at) = d.leases.index_of_window(win_id) else { return }
+    let was = d.leases.leases[at].clone()
+    let .Some(surface) = d.surface_of(win_id) else { return }
+    if was.staged is .Some(_) {
+        return
+    }
+    let .Ok((delivery, sink)) = try d.enter_lease(surface) else { return }
+    if was.delivery == delivery && was.sink == sink {
+        return
+    }
+    d.leases.leases[at].delivery = delivery
+    d.leases.leases[at].sink = sink
+    if sink == .TextInput && !was.partial.is_empty() {
+        let _ = d.compositor.lease_preedit(surface, was.partial) ?? false
+    }
+}
+
+priv fn ArgosDaemon.surface_of(d: ArgosDaemon, win_id: WinId) -> Option<bwl.SurfaceId> {
+    let .Some(at) = d.windows.find_index({ w => w.win_id == win_id }) else { return .None }
+    .Some(d.windows[at].surface)
+}
+
+/// Ends the lease of `win_id`, if it has one: takes its preedit and its focus back from the window.
+priv fn ArgosDaemon.end_lease(mut d: ArgosDaemon, win_id: WinId, reason: LeaseEndReason) needs { bwl.SocketIo } {
+    if d.leases.index_of_window(win_id) is .None {
+        return
+    }
+    if d.surface_of(win_id) is .Some(surface) {
+        if d.compositor.lease_has_text_input(surface) {
+            let _ = d.compositor.lease_preedit(surface, "") ?? false
+        }
+        d.compositor.lease_leave(surface)
+    }
+    d.leases.end(win_id, reason)
+}
+
+priv fn ArgosDaemon.update_lease(mut d: ArgosDaemon, lease_id: u64, partial: str)
+    needs { std.sys.Clock, bwl.SocketIo }
+    fails { AgentWmError }
+{
+    let win_id = d.open_lease(lease_id)?.win_id
+    check_utterance(partial)?
+    d.sync_lease(win_id)
+    let _ = d.leases.refresh(lease_id, partial, std.sys.Clock.now())
+    if d.surface_of(win_id) is .Some(surface) && d.compositor.lease_has_text_input(surface) {
+        let _ = d.compositor.lease_preedit(surface, partial) catch { e => fail lease_backend_error(win_id, e) }
+    }
+}
+
+priv fn ArgosDaemon.commit_lease(mut d: ArgosDaemon, lease_id: u64, text: str) -> LeaseCommitReply
+    needs { std.sys.Fs, std.sys.Clock, bwl.ScmSys, bwl.SocketIo }
+    fails { AgentWmError }
+{
+    let win_id = d.open_lease(lease_id)?.win_id
+    check_utterance(text)?
+    d.sync_lease(win_id)
+    if d.lease(lease_id)?.delivery == .Deferred {
+        let _ = d.leases.stage(lease_id, text, std.sys.Clock.now())
+        return LeaseCommitReply { lease_id, delivered: false, deferred: true, sink: LeaseSink.Pending.name() }
+    }
+    let .Some(surface) = d.surface_of(win_id) else { fail .UnknownWindow { win_id: win_id.raw } }
+    let .Some(sink) = d.type_leased(surface, text) else {
+        d.end_lease(win_id, .NoTextSink)
+        fail .BackendFailed { detail: "NoTextSink" }
+    }
+    d.finish_lease(win_id, text)
+    LeaseCommitReply { lease_id, delivered: true, deferred: false, sink: sink.name() }
+}
+
+/// Ends a lease whose `text` its window got.
+priv fn ArgosDaemon.finish_lease(mut d: ArgosDaemon, win_id: WinId, text: str)
+    needs { std.sys.Fs, std.sys.Clock, bwl.SocketIo }
+{
+    d.end_lease(win_id, .Committed)
+    if !text.is_empty() {
+        d.record_action(.AgentRpc, "type", std.json.encode(TypeParams { win_id: win_id.raw, text: text.clone() }))
+    }
+}
+
+/// Types into a window that has the lease on its seat, and returns the way that took. The clipboard is never one.
+priv fn ArgosDaemon.type_leased(mut d: ArgosDaemon, surface: bwl.SurfaceId, text: str) -> Option<LeaseSink>
+    needs { bwl.ScmSys, bwl.SocketIo }
+{
+    if d.compositor.lease_has_text_input(surface) {
+        let _ = d.compositor.lease_preedit(surface, "") ?? false
+        return if d.compositor.lease_commit_text(surface, text) ?? false { .Some(.TextInput) } else { .None }
+    }
+    if d.compositor.lease_commit_keymap(surface, text) ?? false { .Some(.Keymap) } else { .None }
+}
+
+/// Ends the leases that may not go on, brings the others up to date and types staged text whose moment came.
+priv fn ArgosDaemon.tick_leases(mut d: ArgosDaemon)
+    needs { std.sys.Fs, std.sys.Clock, bwl.ScmSys, bwl.SocketIo }
+{
+    for win_id in d.leases.windows() {
+        // Ends it first if its window is gone or taken, which says more than that its time is up.
+        d.sync_lease(win_id)
+    }
+    for lease in d.leases.leases.clone() {
+        if lease.overdue(std.sys.Clock.now()) is .Some(reason) {
+            d.end_lease(lease.win_id, reason)
+        } else if lease.staged is .Some(text) {
+            d.deliver_staged(lease, text)
+        }
+    }
+}
+
+/// Tries to type the staged `text` of `lease`.
+///
+/// Its application had another window in use. Behind another lease the text waits for the end of that one, and else
+/// for a pause in the typing. A try that fails, as while a key is held down, gives the seat back and waits. The time
+/// of the lease bounds all of it.
+priv fn ArgosDaemon.deliver_staged(mut d: ArgosDaemon, lease: UtteranceLease, text: str)
+    needs { std.sys.Fs, std.sys.Clock, bwl.ScmSys, bwl.SocketIo }
+{
+    let now_ns = std.sys.Clock.now()
+    let .Some(at) = d.leases.index(lease.id) else { return }
+    let .Some(place) = d.windows.find_index({ w => w.win_id == lease.win_id }) else { return }
+    if lease.delivery == .Deferred && now_ns < lease.retry_ns {
+        return
+    }
+    let (surface, client) = (d.windows[place].surface, d.windows[place].client)
+    let siblings = [w.win_id for w in d.windows if w.client == client && w.win_id != lease.win_id]
+    let behind = d.leases.leases.any({ l => l.delivery == .Live && siblings.contains(l.win_id) })
+    d.leases.leases[at].behind_lease = behind
+    if behind {
+        d.leases.leases[at].delivery = .Deferred
+        return
+    }
+    let sent = false
+    if (try d.compositor.lease_enter(surface)) is .Ok(.Entered) {
+        if !d.compositor.lease_has_text_input(surface) && lease.sink != .Keymap {
+            // The application enables its text input only in answer. One that lets the moment pass has none.
+            if lease.delivery == .Deferred {
+                d.leases.leases[at].delivery = .Live
+                d.leases.leases[at].retry_ns = now_ns + LEASE_IDLE_NS
+                return
+            }
+            if now_ns < lease.retry_ns {
+                return
+            }
+        }
+        sent = d.type_leased(surface, text) is .Some(_)
+        d.leases.leases[at].sink = .Keymap
+    } else {
+        d.leases.leases[at].delivery = .Deferred
+        if d.windows.any({ w => w.client == client && now_ns.saturating_sub(w.last_typed_ns) < LEASE_IDLE_NS }) {
+            return
+        }
+        let .Some(holder) = d.focus_holder(siblings) else { return }
+        sent = d.type_between(surface, holder, text)
+    }
+    if sent {
+        d.finish_lease(lease.win_id, text)
+        return
+    }
+    d.compositor.lease_leave(surface)
+    d.leases.leases[at].delivery = .Deferred
+    d.leases.leases[at].retry_ns = now_ns + LEASE_IDLE_NS
+}
+
+/// Which of `windows`, all of one application without a lease in force, has its focus. A lease on that one is taken and
+/// given back without a word to the application, so asking changes nothing.
+priv fn ArgosDaemon.focus_holder(mut d: ArgosDaemon, windows: [WinId]) -> Option<bwl.SurfaceId> needs { bwl.SocketIo } {
+    for win_id in windows {
+        let .Some(surface) = d.surface_of(win_id) else { continue }
+        if (try d.compositor.lease_enter(surface)) is .Ok(.Entered) {
+            d.compositor.lease_leave(surface)
+            return .Some(surface)
+        }
+    }
+    .None
+}
+
+/// Gives `surface` the focus of its application for just this text, and back to `holder` before anything else runs.
+priv fn ArgosDaemon.type_between(mut d: ArgosDaemon, surface: bwl.SurfaceId, holder: bwl.SurfaceId, text: str) -> bool
+    needs { bwl.ScmSys, bwl.SocketIo }
+{
+    let typed = try {
+        d.compositor.focus_surface(surface)?
+        d.compositor.lease_enter(surface)? == .Entered && d.type_leased(surface, text) is .Some(_)
+    }
+    d.compositor.lease_leave(surface)
+    d.compositor.focus_surface(holder) ?? ()
+    typed is .Ok(true)
 }
