@@ -248,7 +248,7 @@ priv fn exchange_attach(sock: std.os.Fd, mut poller: std.sys.Poller, request_id:
         while !receive_with_files(sock, mut rx, mut fds)? {
             let now = monotonic_ms()
             if now >= deadline {
-                fail ArgosError.Timeout { op: method.clone() }
+                fail ArgosError.Timeout { op: method }
             }
             let _ = std.sys.Poll.wait(mut poller, mut ready, .Some((deadline - now) * 1_000_000))?
         }
@@ -280,8 +280,8 @@ priv fn receive_with_files(sock: std.os.Fd, mut rx: std.bytes.Bytes, mut fds: Ve
                 fail std.sys.io_of(code, "")
             }
         }
-        for i in 0..got.fds {
-            fds.push(files[i])
+        for file in files[0..got.fds] {
+            fds.push(file)
         }
         if got.bytes == 0 {
             fail ArgosError.BackendError { detail: "the session has ended" }

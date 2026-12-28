@@ -20,7 +20,7 @@ priv fn socket_dir(tag: str) -> SocketDir needs { std.sys.Env, std.sys.Fs } fail
         let path = std.path.join(parent, "$tag$n")
         match (try std.sys.Fs.create_dir_mode(path, 0o700)) {
             .Ok(_) => return SocketDir { path }
-            .Err(e) => if !(e.kind is .Exists) { fail e.clone() }
+            .Err(e) => if !(e.kind is .Exists) { fail e }
         }
     }
     fail std.sys.io(.Exists, parent)
@@ -41,7 +41,7 @@ priv fn daemon_exchange(mut d: ArgosDaemon, payload: str, half_close: bool) -> s
     }
     fails { ArgosError, std.sys.IoError, std.Malformed }
 {
-    exchange_on(mut d, d.config.paths.rpc_socket.clone(), payload, half_close)?
+    exchange_on(mut d, d.config.paths.rpc_socket, payload, half_close)?
 }
 
 priv fn exchange_on(mut d: ArgosDaemon, socket: str, payload: str, half_close: bool) -> str
@@ -105,7 +105,7 @@ priv fn admin_call(mut d: ArgosDaemon, method: str, params_json: str) -> jsonrpc
 {
     let request = jsonrpc.Request.with_params_raw(.Int { value: 6 }, method.clone(), params_json.clone())?
     let line = jsonrpc.encode_request(request)?
-    jsonrpc.parse_response(exchange_on(mut d, d.config.paths.admin_socket.clone(), line, false)?)?
+    jsonrpc.parse_response(exchange_on(mut d, d.config.paths.admin_socket, line, false)?)?
 }
 
 /// Like [[daemon_call]], on the connection `fd` that a viewer keeps open.
@@ -302,7 +302,7 @@ test "daemon live: foot is spawned, seen, captured and typed into, and its journ
 
             let windows: Vec<WindowInfo> = daemon_call(mut d, "windows", "{}")?.decode_result()?
             assert windows.len() == 1
-            let window = windows[0].clone()
+            let window = windows[0]
             std.sys.Stdio.eprintln("foot window: $window")
             assert window.win_id == win_id && window.app_id == "foot" && window.mapped && !window.human_control
             assert window.pid > 0 && window.width > 0 && window.height > 0 && window.damage_seq > 0
@@ -345,7 +345,7 @@ test "daemon live: foot is spawned, seen, captured and typed into, and its journ
                 assert !hashes.contains(next.pixel_hash)
                 std.sys.Stdio.eprintln("foot $method: seq $seq -> ${next.damage_seq}")
                 seq = next.damage_seq
-                hashes.push(next.pixel_hash.clone())
+                hashes.push(next.pixel_hash)
             }
 
             let clip: ClipboardResult = daemon_call(mut d, "clipboard_get", "{}")?.decode_result()?
@@ -364,7 +364,7 @@ test "daemon live: foot is spawned, seen, captured and typed into, and its journ
             assert gone == -32001
 
             let journal = d.config.paths.journal_path.clone()
-            let admin = d.config.paths.admin_socket.clone()
+            let admin = d.config.paths.admin_socket
             let sockets: Vec<str> = [d.config.paths.rpc_socket.clone(), admin.clone(), d.config.paths.wayland_socket.clone()]
             for socket in sockets {
                 assert std.sys.Fs.exists(socket)?
@@ -372,7 +372,7 @@ test "daemon live: foot is spawned, seen, captured and typed into, and its journ
             let shutdown = r#"{"jsonrpc":"2.0","id":1,"method":"shutdown"}"#
             assert exchange_on(mut d, admin, shutdown, false)?.contains(r#""result":{"ok":true}"#)
             assert !d.step(.Some(0))?
-            ([spawned.pid, window.pid], sockets, journal, shot.pixel_hash.clone())
+            ([spawned.pid, window.pid], sockets, journal, shot.pixel_hash)
         }
         for socket in sockets {
             assert !std.sys.Fs.exists(socket)?
@@ -536,7 +536,7 @@ test "daemon live: a viewer controls a locked window, and its lock ends with its
             }
 
             // The first press types "a", the second one, under Shift, "A".
-            let hashes: Vec<str> = [shot.pixel_hash.clone()]
+            let hashes: Vec<str> = [shot.pixel_hash]
             let seq = frame.damage_seq
             for shift in [0u32, 1] {
                 let mods = ViewerModifiersParams { win_id, depressed: shift, latched: 0, locked: 0, group: 0 }
@@ -682,7 +682,7 @@ test "argos start: SIGTERM, SIGINT and the end of its lifeline end the session c
             }
             std.sys.Stdio.eprintln("signal ${signal.number()}: $exit")
             assert exit is .Some(.Code { code: 0 })
-            for socket in [paths.rpc_socket.clone(), paths.admin_socket.clone(), paths.wayland_socket.clone()] {
+            for socket in [paths.rpc_socket, paths.admin_socket, paths.wayland_socket] {
                 assert !std.sys.Fs.exists(socket)?
             }
             // Init reaps foot, whose parent was the D-Bus wrapper.
@@ -692,7 +692,7 @@ test "argos start: SIGTERM, SIGINT and the end of its lifeline end the session c
         let paths = SessionPaths.resolve("lifeline", dir.path)?
         let argv: Vec<str> = [
             "env", "GTK_IM_MODULE=fcitx", "QT_IM_MODULE=fcitx", "XMODIFIERS=@im=fcitx",
-            program.clone(), "start", "--session", paths.session.clone(), "--runtime-dir", dir.path.clone(), "--exit-on-stdin-eof",
+            program, "start", "--session", paths.session.clone(), "--runtime-dir", dir.path.clone(), "--exit-on-stdin-eof",
         ]
         let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }
         let daemon = std.sys.spawn_io(std.sys.argv_command(argv), options)?
@@ -716,7 +716,7 @@ test "argos start: SIGTERM, SIGINT and the end of its lifeline end the session c
         }
         std.sys.Stdio.eprintln("lifeline: $exit")
         assert exit is .Some(.Code { code: 0 }) && await_true(2_000) { test_pid_gone(sleeper) }
-        for path in [paths.rpc_socket.clone(), paths.admin_socket.clone(), paths.wayland_runtime_dir.clone()] {
+        for path in [paths.rpc_socket, paths.admin_socket, paths.wayland_runtime_dir] {
             assert !std.sys.Fs.exists(path)?
         }
         // The null device cannot be watched, so it is refused instead of never ending the session.
@@ -766,7 +766,8 @@ test "daemon: only the user may connect to its control sockets" {
         defer close_socket_dir(move dir)
         let d = test_daemon(dir.path)?
         defer ArgosDaemon.close(move d)
-        for socket in [d.config.paths.rpc_socket.clone(), d.config.paths.admin_socket.clone()] {
+        let sockets: [view str; 2] = [d.config.paths.rpc_socket, d.config.paths.admin_socket]
+        for socket in sockets {
             assert std.sys.Fs.stat(socket)?.mode & 0o777 == 0o600
         }
     }
@@ -938,7 +939,7 @@ test "daemon: agents cannot act as the human, and human input needs an attached 
         }
         // The file for frames needs a reply of its own, so nobody attaches in a batch or without wanting a reply.
         let attach = r#"{"jsonrpc":"2.0","id":1,"method":"viewer_attach"}"#
-        assert exchange_on(mut d, d.config.paths.admin_socket.clone(), "[$attach]", false)?.contains("-32602")
+        assert exchange_on(mut d, d.config.paths.admin_socket, "[$attach]", false)?.contains("-32602")
         let note = r#"{"jsonrpc":"2.0","method":"viewer_attach"}"#
         assert viewer_call(mut d, viewer, "session_info", "{}")?.is_ok()
         std.sys.Net.send(viewer, "$note\n")?
@@ -1005,7 +1006,7 @@ read line; printf '\033]52;c;%s\a' "$(printf 'copied by foot: żółw' | base64 
             let asked = std.sys.Clock.now()
             while copied.is_empty() && std.sys.Clock.now() - asked < 10_000_000_000 {
                 let clip: ClipboardResult = daemon_call(mut d, "clipboard_get", "{}")?.decode_result()?
-                copied = clip.text.clone()
+                copied = clip.text
                 d.step(.Some(50_000_000))?
             }
             std.sys.Stdio.eprintln("application's clipboard: '$copied'")
@@ -1042,7 +1043,7 @@ read line; printf '\033]52;c;%s\a' "$(printf 'copied by foot: żółw' | base64 
             assert daemon_error(mut d, "key", enter)? == 0
 
             // Releasing the window, or the whole session, ends a handoff as well.
-            for release in [unlocked.clone(), std.json.encode(HumanControlParams { active: false })] {
+            for release in [unlocked, std.json.encode(HumanControlParams { active: false })] {
                 begin_handoff(mut d, agent, captcha)?
                 assert error_code(admin_call(mut d, "human_control", release)?) == 0
                 let done: WindowInfo = jsonrpc.parse_response(await_reply(mut d, agent, "handoff")?)?.decode_result()?
@@ -1246,7 +1247,7 @@ test "daemon live: a shot of an unchanged window costs no image, by damage and b
         assert daemon_error(mut d, "key", std.json.encode(KeyParams { win_id, key: "a" }))? == 0
         assert daemon_error(mut d, "wait_damage", std.json.encode(WaitDamageParams { win_id, since_seq: seq }))? == 0
         await_idle(mut d, std.json.encode(WaitIdleParams { win_id }))?
-        for p in [ShotParams { out_path: .None, ..since.clone() }, ShotParams { out_path: .None, ..hash.clone() }] {
+        for p in [ShotParams { out_path: .None, ..since }, ShotParams { out_path: .None, ..hash }] {
             let after: ShotResult = daemon_call(mut d, "shot", std.json.encode(p))?.decode_result()?
             assert after.changed && after.base64 is .Some(_) && after.pixel_hash != full.pixel_hash && after.damage_seq > seq
         }
@@ -1490,7 +1491,7 @@ priv fn clipboard_text(mut d: ArgosDaemon) -> str
     fails { ArgosError, std.sys.IoError, std.Malformed, jsonrpc.Error }
 {
     let clip: ClipboardResult = daemon_call(mut d, "clipboard_get", "{}")?.decode_result()?
-    clip.text.clone()
+    clip.text
 }
 
 /// Steps the daemon for `ms` milliseconds.
@@ -1743,7 +1744,7 @@ priv fn session_globals(root: str) -> str
 {
     let d = test_daemon(root)?
     defer ArgosDaemon.close(move d)
-    let paths = d.config.paths.clone()
+    let paths = d.config.paths
     let child = std.sys.spawn_io(
         std.sys.argv_command([
             "env", "-u", "WAYLAND_SOCKET", "XDG_RUNTIME_DIR=${paths.wayland_runtime_dir}",
@@ -1932,7 +1933,7 @@ test "daemon live: input is refused for a window that drew since, and a batch en
         let text = BatchInputEvent { kind: "type", text: "y", expect_seq: .Some(now) }
         let enter = BatchInputEvent { kind: "key", key: "Return" }
         let late = BatchInputEvent { kind: "type", text: "LATE", expect_seq: .Some(seq) }
-        let events: Vec<BatchInputEvent> = [text.clone(), enter.clone(), late.clone(), text.clone()]
+        let events: Vec<BatchInputEvent> = [text.clone(), enter.clone(), late.clone(), text]
         let batch = std.json.encode(InputBatchParams { win_id, events: events.clone() })
         assert admin_call(mut d, "human_control", std.json.encode(HumanControlParams { win_id: .Some(win_id), active: true }))?.is_ok()
         assert daemon_error(mut d, "input_batch", batch)? == -32002 && daemon_error(mut d, "type", met)? == -32002
@@ -1947,7 +1948,7 @@ test "daemon live: input is refused for a window that drew since, and a batch en
         let quiet = await_idle(mut d, std.json.encode(WaitIdleParams { win_id }))?.seq
         let secret = BatchInputEvent { kind: "type", text: "s3cret", redact: true }
         let click = BatchInputEvent { kind: "pointer", x: 300.0, y: 300.0 }
-        let rest: Vec<BatchInputEvent> = [click, late.clone(), secret, enter.clone()]
+        let rest: Vec<BatchInputEvent> = [click, late, secret, enter.clone()]
         let skipping = std.json.encode(InputBatchParams { win_id, events: rest, stop_on_stale: false })
         let skipped: InputBatchResult = daemon_call(mut d, "input_batch", skipping)?.decode_result()?
         assert skipped == InputBatchResult { win_id, applied: 3, total: 4, stopped_stale: false, seq: quiet, expected_seq: .None }
@@ -1961,7 +1962,7 @@ test "daemon live: input is refused for a window that drew since, and a batch en
             [enter.clone(), BatchInputEvent { kind: "key", key: "a", mods: ["Hyper"] }],
             [enter.clone(), BatchInputEvent { kind: "key", key: "a", action: "hold" }],
             [enter.clone(), BatchInputEvent { kind: "pointer", pointer_kind: "drag" }],
-            [enter.clone(), BatchInputEvent { kind: "type", text: "a".repeat(4097) }],
+            [enter, BatchInputEvent { kind: "type", text: "a".repeat(4097) }],
         ]
         for events in bad {
             assert daemon_error(mut d, "input_batch", std.json.encode(InputBatchParams { win_id, events: events.clone() }))? == -32602
@@ -2073,12 +2074,12 @@ test "daemon live: damage is told by its rectangles, and a masked blink keeps no
         let wait = WaitIdleParams { win_id, quiet_ms: 300, timeout_ms: 1000 }
         let elsewhere = DamageRect { x: 0, y: 400, width: 1280, height: 60 }
         for mask in [Vec.new<DamageRect>(), [elsewhere]] {
-            let params = std.json.encode(WaitIdleParams { ignore_rects: mask.clone(), ..wait.clone() })
+            let params = std.json.encode(WaitIdleParams { ignore_rects: mask.clone(), ..wait })
             let busy: WaitIdleResult = daemon_call(mut d, "wait_idle", params)?.decode_result()?
             assert !busy.idle && busy.reason == "timeout" && busy.ignored_commits == 0 && busy.seq > since
             assert busy.damage_seq == busy.seq
         }
-        let masked = await_idle(mut d, std.json.encode(WaitIdleParams { ignore_rects: [elsewhere, top], ..wait.clone() }))?
+        let masked = await_idle(mut d, std.json.encode(WaitIdleParams { ignore_rects: [elsewhere, top], ..wait }))?
         std.sys.Stdio.eprintln("masked: $masked")
         assert masked.ignored_commits > 0 && masked.seq > since
 

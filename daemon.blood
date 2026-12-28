@@ -228,8 +228,9 @@ pub fn ArgosDaemon.start(config: DaemonConfig) -> ArgosDaemon
     }
     fails { ArgosError }
 {
-    let paths = config.paths.clone()
-    for dir in [paths.runtime_dir.clone(), paths.wayland_runtime_dir.clone()] {
+    let paths = config.paths
+    let dirs: [view str; 2] = [paths.runtime_dir, paths.wayland_runtime_dir]
+    for dir in dirs {
         make_private_dir(dir) catch { e => fail io_error("create '$dir'", e) }
     }
     remove_stale_socket(paths.wayland_socket)?
@@ -503,7 +504,7 @@ priv fn ArgosDaemon.on_event(mut d: ArgosDaemon, event: bwl.CompositorEvent, now
                 d.windows[at].last_damage_ms = now
                 d.windows[at].log_paint(std.sys.Clock.now())
                 d.windows[at].unrecorded_damage = .Some(damage_seq)
-                let window = d.windows[at].clone()
+                let window = d.windows[at]
                 d.fit_tile(window)
             }
         }
@@ -654,8 +655,8 @@ priv fn ArgosDaemon.window_info(d: ArgosDaemon, w: ManagedWindow) -> WindowInfo 
     WindowInfo {
         win_id,
         pid: snapshot.pid,
-        app_id: snapshot.app_id.clone(),
-        title: snapshot.title.clone(),
+        app_id: snapshot.app_id,
+        title: snapshot.title,
         parent_win_id: d.parent_of(snapshot).map { move id => id.raw },
         width: snapshot.width,
         height: snapshot.height,
@@ -736,19 +737,19 @@ priv fn journaled_params(method: str, params_json: str) -> str {
                     return std.json.encode(TypeParams { win_id: p.win_id, text: REDACTED_TEXT, redact: true })
                 }
                 if p.expect_seq is .Some(_) {
-                    return std.json.encode(TypeParams { expect_seq: .None, ..p.clone() })
+                    return std.json.encode(TypeParams { expect_seq: .None, ..p })
                 }
             }
             "key" => {
                 let p: KeyParams = std.json.decode(params_json)?
                 if p.expect_seq is .Some(_) {
-                    return std.json.encode(KeyParams { expect_seq: .None, ..p.clone() })
+                    return std.json.encode(KeyParams { expect_seq: .None, ..p })
                 }
             }
             "pointer" => {
                 let p: PointerParams = std.json.decode(params_json)?
                 if p.expect_seq is .Some(_) {
-                    return std.json.encode(PointerParams { expect_seq: .None, ..p.clone() })
+                    return std.json.encode(PointerParams { expect_seq: .None, ..p })
                 }
             }
             _ => ()
@@ -1304,7 +1305,7 @@ priv fn ArgosDaemon.run_request(
         .Ok(.Unknown) => jsonrpc.encode_error_into(req.id, jsonrpc.RpcError.method_not_found_name(req.method), mut out)
         .Ok(.Waiting { kind, timeout_ms }) => {
             let deadline_ms = wait_deadline(timeout_ms)
-            let pending = PendingWait { rpc_client_fd: fd, rpc_id: req.id.clone(), kind: kind.clone(), deadline_ms }
+            let pending = PendingWait { rpc_client_fd: fd, rpc_id: req.id.clone(), kind, deadline_ms }
             d.waits.push(TimedWait { pending, timeout_ms })
         }
         .Err(e) => encode_argos_error(req.id, e, mut out)
@@ -1418,7 +1419,7 @@ priv fn ArgosDaemon.dispatch(mut d: ArgosDaemon, fd: i32, req: jsonrpc.Request, 
             let p: HandoffParams = decode_params(req)?
             let win_id = d.window(p.win_id)?.win_id
             d.begin_handoff(win_id, p.reason)
-            return .Waiting { kind: .Handoff { win_id, reason: p.reason.clone() }, timeout_ms: p.timeout_ms }
+            return .Waiting { kind: .Handoff { win_id, reason: p.reason }, timeout_ms: p.timeout_ms }
         }
         "handoff_request" => {
             let p: HandoffRequestParams = decode_params(req)?
@@ -1539,13 +1540,13 @@ priv fn ArgosDaemon.dispatch(mut d: ArgosDaemon, fd: i32, req: jsonrpc.Request, 
                 quiet_ms: p.quiet_ms,
                 last_seq: d.window_info(window)?.damage_seq,
                 quiet_since_ms: monotonic_ms(),
-                ignore_rects: p.ignore_rects.clone(),
+                ignore_rects: p.ignore_rects,
             }
             return .Waiting { kind, timeout_ms: p.timeout_ms }
         }
         "wait_window" => {
             let p: WaitWindowParams = if req.params is .None { WaitWindowParams {} } else { decode_params(req)? }
-            let kind = WaitKind.Window { app_id: p.app_id.clone(), title: p.title.clone() }
+            let kind = WaitKind.Window { app_id: p.app_id, title: p.title }
             return .Waiting { kind, timeout_ms: p.timeout_ms }
         }
         "shutdown" => {
@@ -1675,7 +1676,7 @@ priv fn ArgosDaemon.check_wait(d: ArgosDaemon, mut wait: PendingWait, now: u64) 
         }
     }
     if now >= wait.deadline_ms {
-        fail .Timeout { op: op.clone() }
+        fail .Timeout { op }
     }
     .None
 }
@@ -2340,13 +2341,12 @@ priv fn ArgosDaemon.addressed(d: ArgosDaemon, win_id: Option<u64>, handle: Optio
     if win_id.is_some() == handle.is_some() {
         fail .InvalidParams { detail: "give either win_id or handle" }
     }
-    for at in 0..d.windows.len() {
-        let named = handle is .Some(name) && !name.is_empty() && d.windows[at].handle == name
-        if named || win_id == .Some(d.windows[at].win_id.raw) {
-            return at
-        }
-    }
-    fail .UnknownWindow { win_id: win_id ?? 0 }
+    let found = d.windows.find_index({ w =>
+        let named = handle is .Some(name) && !name.is_empty() && w.handle == name
+        named || win_id == .Some(w.win_id.raw)
+    })
+    let .Some(at) = found else { fail .UnknownWindow { win_id: win_id ?? 0 } }
+    at
 }
 
 priv fn ArgosDaemon.scene_graph(d: ArgosDaemon, p: SceneQuery) -> SceneReply needs { std.sys.Clock } fails { AgentWmError } {
@@ -2365,8 +2365,8 @@ priv fn ArgosDaemon.scene_graph(d: ArgosDaemon, p: SceneQuery) -> SceneReply nee
             world_id: SESSION_WORLD,
             output_id: SESSION_OUTPUT,
             workspace_id: .None,
-            app_id: info.app_id.clone(),
-            title: info.title.clone(),
+            app_id: info.app_id,
+            title: info.title,
             rect,
             target_rect: d.target_rect(w, rect),
             // The canvas places windows side by side and none over another. It has no columns to number.
@@ -2428,7 +2428,7 @@ priv fn ArgosDaemon.lease(d: ArgosDaemon, lease_id: u64) -> UtteranceLease fails
         return d.leases.leases[at].clone()
     }
     if d.leases.ended.find_index({ e => e.lease_id == lease_id }) is .Some(at) {
-        let gone = d.leases.ended[at].clone()
+        let gone = d.leases.ended[at]
         for reason in [LeaseEndReason.TargetGone, .TakenOver, .SessionLocked] {
             if gone.reason == reason.name() {
                 fail d.lease_error(lease_id, WinId { raw: gone.win_id }, reason)
@@ -2508,7 +2508,7 @@ priv fn ArgosDaemon.acquire_lease(mut d: ArgosDaemon, p: LeaseAcquireParams) -> 
     if d.takeover.session_locked {
         fail .BackendFailed { detail: "SessionLocked" }
     }
-    let window = d.windows[d.addressed(p.win_id, p.handle)?].clone()
+    let window = d.windows[d.addressed(p.win_id, p.handle)?]
     let win_id = window.win_id
     if d.takeover.is_locked(win_id) {
         fail d.takeover_error(win_id)
@@ -2539,7 +2539,7 @@ priv fn ArgosDaemon.enter_lease(mut d: ArgosDaemon, surface: bwl.SurfaceId) -> (
 /// Only for a lease that may go on and has time left.
 priv fn ArgosDaemon.sync_lease(mut d: ArgosDaemon, win_id: WinId) needs { bwl.SocketIo } {
     let .Some(at) = d.leases.index_of_window(win_id) else { return }
-    let was = d.leases.leases[at].clone()
+    let was = d.leases.leases[at]
     let .Some(surface) = d.surface_of(win_id) else { return }
     if was.staged is .Some(_) {
         return
@@ -2550,8 +2550,9 @@ priv fn ArgosDaemon.sync_lease(mut d: ArgosDaemon, win_id: WinId) needs { bwl.So
     }
     d.leases.leases[at].delivery = delivery
     d.leases.leases[at].sink = sink
-    if sink == .TextInput && !was.partial.is_empty() {
-        let _ = d.compositor.lease_preedit(surface, was.partial) ?? false
+    let partial = d.leases.leases[at].partial
+    if sink == .TextInput && !partial.is_empty() {
+        let _ = d.compositor.lease_preedit(surface, partial) ?? false
     }
 }
 

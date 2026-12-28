@@ -7,7 +7,7 @@ priv fn parse_words(line: str) -> CliCommand fails { ArgosError } {
 /// The `InvalidParams` detail that parsing `args` fails with, or `""` when it does not.
 priv fn parse_error(args: [str]) -> str {
     match (try parse_cli_args(args)) {
-        .Err(.InvalidParams { detail }) => detail.clone()
+        .Err(.InvalidParams { detail }) => detail
         _ => ""
     }
 }

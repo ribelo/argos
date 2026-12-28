@@ -249,7 +249,7 @@ priv fn session_call(socket: str, method: str, params_json: str) -> jsonrpc.Resp
         let request = jsonrpc.Request.with_params_raw(.Int { value: 1 }, method.clone(), params_json.clone())?
         jsonrpc.parse_response(send_rpc_line(socket, jsonrpc.encode_request(request)?)?)?
     } catch {
-        jsonrpc.Error { message, .. } => fail .BackendError { detail: message.clone() }
+        jsonrpc.Error { message, .. } => fail .BackendError { detail: message }
         _ => ?
     }
 }
@@ -861,7 +861,7 @@ priv fn capture_host(host: bwl.Compositor, window: bwl.SurfaceId) -> CapturedFra
     fails { bwl.CompositorError }
 {
     let shown = host.capture_window(window, true)?.canvas
-    CapturedFrame { width: shown.width, height: shown.height, damage_seq: 0, rgba: shown.rgba.clone() }
+    CapturedFrame { width: shown.width, height: shown.height, damage_seq: 0, rgba: shown.rgba }
 }
 
 /// How many pixels show the empty canvas.
@@ -908,7 +908,7 @@ test "live: attach --all shows both sessions in one host window, routes input to
         defer bwl.Compositor.close(move host, mut poller)
         let track_path = std.path.join(dir.path, "track.json")
         let argv: Vec<str> = [
-            program.clone(), "attach", "--all", "--runtime-dir", root.clone(), "--display", display.clone(),
+            program.clone(), "attach", "--all", "--runtime-dir", root.clone(), "--display", display,
             "--follow-handoff", "--camera-track", track_path.clone(),
         ]
         let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }
@@ -1023,7 +1023,7 @@ test "live: attach --all opened before any session shows the one that starts lat
         let host = bwl.Compositor.bind(display, bwl.CompositorConfig { focus_policy: .SingleActive }, mut poller)?
         defer bwl.Compositor.close(move host, mut poller)
         let argv: Vec<str> = [
-            program.clone(), "attach", "--all", "--runtime-dir", root.clone(), "--display", display.clone(), "--follow-handoff",
+            program.clone(), "attach", "--all", "--runtime-dir", root.clone(), "--display", display, "--follow-handoff",
         ]
         let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }
         // Sessions that are named must be there.

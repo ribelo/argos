@@ -123,7 +123,7 @@ priv fn scene(mut d: ArgosDaemon) -> Vec<GraphWindow>
     fails { ArgosError, std.sys.IoError, std.Malformed, jsonrpc.Error }
 {
     let reply: SceneReply = daemon_call(mut d, "scene_graph", r#"{"include":["neighbors","painting_fps"]}"#)?.decode_result()?
-    reply.windows.clone()
+    reply.windows
 }
 
 /// Takes a lease that must be granted.
@@ -317,7 +317,7 @@ test "agent-wm live: an utterance is shown and typed into foot by handle, withou
             assert daemon_error(mut d, "lease_update", std.json.encode(LeaseUpdateParams { lease_id: taken.lease_id, partial: "x" }))? == -32004
             assert await_end(mut d, taken.lease_id)? == "taken_over"
             assert daemon_error(mut d, "lease_acquire", "{\"win_id\":$target}")? == -32004
-            let held = scene(mut d)?[0].clone()
+            let held = scene(mut d)?[0]
             assert held.ask_pending && held.tags == ["human_control"]
             assert daemon_error(mut d, "handoff_cancel", "{\"win_id\":$target}")? == 0
 
@@ -460,11 +460,11 @@ test "agent-wm live: without a text input the keymap types, a human key preempts
         // A size that is asked for shows as the target until the application takes it.
         assert daemon_error(mut d, "resize", std.json.encode(ResizeParams { win_id, width: 640, height: 480 }))? == 0
         step_for(mut d, 800)?
-        let stopped = scene(mut d)?[0].clone()
+        let stopped = scene(mut d)?[0]
         assert stopped.anr && stopped.rect.w == 1280 && stopped.target_rect.w == 640 && stopped.target_rect.h == 480
         std.sys.Process.kill(pid, 18)?
         step_for(mut d, 800)?
-        let resumed = scene(mut d)?[0].clone()
+        let resumed = scene(mut d)?[0]
         assert !resumed.anr && resumed.target_rect == resumed.rect && resumed.rect.w < 700
     }
 }
@@ -507,7 +507,7 @@ test "agent-wm live: a session-wide lock ends leases as session_locked, and a lo
 
         // A lock that is gone before the next tick ends the lease all the same.
         let brief = acquire(mut d, win_id, 60_000)?
-        assert !exchange_on(mut d, d.config.paths.admin_socket.clone(), BRIEF_LOCK, false)?.contains("error")
+        assert !exchange_on(mut d, d.config.paths.admin_socket, BRIEF_LOCK, false)?.contains("error")
         assert await_end(mut d, brief.lease_id)? == "session_locked"
 
         let taken = acquire(mut d, win_id, 60_000)?

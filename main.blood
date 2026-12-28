@@ -73,7 +73,7 @@ pub fn main() -> u8
                 run_attach_multi(MultiSessionAttachConfig {
                     sessions: discover_session_targets(root, sessions)?,
                     // Whoever names sessions wants those and no others.
-                    watch_runtime_dir: if sessions.is_empty() { .Some(root.clone()) } else { .None },
+                    watch_runtime_dir: if sessions.is_empty() { .Some(root) } else { .None },
                     host_display: display.clone(),
                     fps,
                     width,
@@ -166,11 +166,11 @@ priv fn serve_session(session: str, runtime_dir: Option<str>, exit_on_stdin_eof:
     let daemon = ArgosDaemon.start(DaemonConfig { paths: paths.clone(), exit_on_stdin_eof })?
     defer ArgosDaemon.close(move daemon)
     let banner = ReadyBanner {
-        session: paths.session.clone(),
-        wayland_display: paths.wayland_display.clone(),
-        wayland_socket: paths.wayland_socket.clone(),
-        rpc_socket: paths.rpc_socket.clone(),
-        admin_socket: paths.admin_socket.clone(),
+        session: paths.session,
+        wayland_display: paths.wayland_display,
+        wayland_socket: paths.wayland_socket,
+        rpc_socket: paths.rpc_socket,
+        admin_socket: paths.admin_socket,
         journal_path: paths.journal_path.clone(),
     }
     print_out("${std.json.encode(banner)}\n")?
@@ -202,7 +202,7 @@ priv fn send_command(command: CliCommand) -> bool
     let request = try {
         jsonrpc.encode_request(jsonrpc.Request.with_params_raw(.Int { value: 1 }, method, params)?)?
     } catch {
-        jsonrpc.Error { message, .. } => fail .InvalidParams { detail: message.clone() }
+        jsonrpc.Error { message, .. } => fail .InvalidParams { detail: message }
     }
     let reply = send_rpc_line(command_socket(command)?, request)?
     print_out("$reply\n")?

@@ -124,7 +124,7 @@ pub struct HandlePool {
 priv fn spoken_handle(slot: u64) -> str {
     let words = HANDLE_WORDS.len()
     if slot < words {
-        return HANDLE_WORDS[slot].clone()
+        return HANDLE_WORDS[slot]
     }
     if slot >= HANDLE_SLOTS {
         return ""

@@ -64,7 +64,7 @@ pub fn parse_cli_args(args: [str]) -> CliCommand fails { ArgosError } {
     if scan.operands.is_empty() {
         fail .InvalidParams { detail: "missing command" }
     }
-    let name = scan.operands[0].clone()
+    let name = scan.operands[0]
     let command = parse_command(mut scan, name)?
     for option in scan.options.keys_view() {
         fail .InvalidParams { detail: "option '$option' does not apply to '$name'" }
@@ -136,7 +136,7 @@ priv fn parse_command(mut scan: CliScan, name: str) -> CliCommand fails { ArgosE
             }
             let action = take_choice(mut scan, "--action", base.action, ["tap", "down", "up"])?
             let expect_seq = take_seq(mut scan)?
-            .Key { session, socket, win_id: base.win_id, key: base.key.clone(), mods, action, expect_seq }
+            .Key { session, socket, win_id: base.win_id, key: base.key, mods, action, expect_seq }
         }
         "click" => {
             check_operands(scan, ["WIN_ID", "X", "Y"])?
@@ -207,19 +207,19 @@ priv fn parse_command(mut scan: CliScan, name: str) -> CliCommand fails { ArgosE
         "clipboard-get" => {
             check_operands(scan, [])?
             let base = ClipboardGetParams {}
-            .ClipboardGet { session, socket, mime: scan.options.remove("--mime") ?? base.mime.clone() }
+            .ClipboardGet { session, socket, mime: scan.options.remove("--mime") ?? base.mime }
         }
         "clipboard-set" => {
             check_operands(scan, ["TEXT"])?
             let base = ClipboardSetParams { text: scan.operands[1].clone() }
-            let mime = scan.options.remove("--mime") ?? base.mime.clone()
-            .ClipboardSet { session, socket, mime, text: base.text.clone() }
+            let mime = scan.options.remove("--mime") ?? base.mime
+            .ClipboardSet { session, socket, mime, text: base.text }
         }
         "handoff" => {
             check_operands(scan, ["WIN_ID"])?
             let base = HandoffParams { win_id: parse_count("WIN_ID", scan.operands[1])? }
             let timeout_ms = take_count(mut scan, "--timeout-ms", base.timeout_ms)?
-            let reason = scan.options.remove("--reason") ?? base.reason.clone()
+            let reason = scan.options.remove("--reason") ?? base.reason
             .Handoff { session, socket, win_id: base.win_id, reason, timeout_ms }
         }
         "resume" => {
@@ -298,7 +298,7 @@ priv fn parse_record_canvas(mut scan: CliScan) -> CliCommand fails { ArgosError 
         runtime_dir: scan.options.remove("--runtime-dir"),
         sessions: take_sessions(mut scan)?,
         storyboard_path: scan.options.remove("--storyboard"),
-        out_mp4: base.out_mp4.clone(),
+        out_mp4: base.out_mp4,
         fps: take_positive(mut scan, "--fps", base.fps)?,
         width: take_positive(mut scan, "--width", base.width)?,
         height: take_positive(mut scan, "--height", base.height)?,
@@ -335,7 +335,7 @@ priv fn scan_args(args: [str]) -> CliScan fails { ArgosError } {
             fail .InvalidParams { detail: "unknown option '$arg'; put -- before an operand that starts with '-'" }
         }
         let value = match inline_value {
-            .Some(v) => v.clone()
+            .Some(v) => v
             .None => {
                 if i == args.len() || args[i].starts_with("--") {
                     fail .InvalidParams { detail: "option '$name' needs a value" }
@@ -525,7 +525,7 @@ priv fn take_choice(mut scan: CliScan, option: str, fallback: str, choices: [str
 pub fn resolve_rpc_socket(session: str, socket: Option<str>) -> str needs { std.sys.Env } fails { ArgosError } {
     match socket {
         .Some(path) => path.clone()
-        .None => default_session_paths(session)?.rpc_socket.clone()
+        .None => default_session_paths(session)?.rpc_socket
     }
 }
 
@@ -533,7 +533,7 @@ pub fn resolve_rpc_socket(session: str, socket: Option<str>) -> str needs { std.
 pub fn resolve_admin_socket(session: str, socket: Option<str>) -> str needs { std.sys.Env } fails { ArgosError } {
     match socket {
         .Some(path) => path.clone()
-        .None => default_session_paths(session)?.admin_socket.clone()
+        .None => default_session_paths(session)?.admin_socket
     }
 }
 

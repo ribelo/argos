@@ -46,10 +46,7 @@ priv fn CanvasLayout.row_allows(layout: CanvasLayout, x: f64, w: f64) -> bool {
 }
 
 priv fn CanvasLayout.index_of(layout: CanvasLayout, win_id: WinId) -> Option<u64> {
-    for i in 0..layout.nodes.len() {
-        if layout.nodes[i].win_id == win_id { return .Some(i) }
-    }
-    .None
+    layout.nodes.find_index({ node => node.win_id == win_id })
 }
 
 /// The first tile marked in `settled` that stands closer than the gap to `rect`.
@@ -176,8 +173,8 @@ priv fn CanvasLayout.resize_at(mut layout: CanvasLayout, index: u64, w: f64, h: 
         layout.nodes[index].rect = CanvasRect { x: old.x, y: old.y, w, h }
         layout.push_clear(index)
     } else {
-        let settled: Vec<bool> = []
-        for i in 0..layout.nodes.len() { settled.push(i != index) }
+        let settled = Vec.filled(layout.nodes.len(), true)
+        settled[index] = false
         layout.nodes[index].rect = layout.place(w, h, layout.nodes[index].parent, settled)
     }
     layout.nodes[index].rect
@@ -228,8 +225,7 @@ pub fn CanvasLayout.insert_window(
         layout.nodes[index].group = group
         return layout.resize_at(index, cw, ch)
     }
-    let settled: Vec<bool> = []
-    for _ in 0..layout.nodes.len() { settled.push(true) }
+    let settled = Vec.filled(layout.nodes.len(), true)
     let rect = layout.place(cw, ch, known, settled)
     layout.nodes.push(TileNode { win_id, rect, parent: known, group })
     rect
@@ -251,17 +247,12 @@ pub fn CanvasLayout.resize_window(mut layout: CanvasLayout, win_id: WinId, new_w
 pub fn CanvasLayout.remove_window(mut layout: CanvasLayout, win_id: WinId) -> bool {
     let .Some(index) = layout.index_of(win_id) else { return false }
     let heir = layout.nodes[index].parent
-    let kept: Vec<TileNode> = []
-    for i in 0..layout.nodes.len() {
-        if i != index {
-            let node = layout.nodes[i]
-            if node.parent == .Some(win_id) {
-                node.parent = if heir == .Some(node.win_id) { .None } else { heir }
-            }
-            kept.push(node)
+    layout.nodes.retain({ node => node.win_id != win_id })
+    for node in mut layout.nodes {
+        if node.parent == .Some(win_id) {
+            node.parent = if heir == .Some(node.win_id) { .None } else { heir }
         }
     }
-    layout.nodes = kept
     true
 }
 
@@ -273,8 +264,7 @@ pub fn CanvasLayout.window_rect(layout: CanvasLayout, win_id: WinId) -> Option<C
 
 /// The tile under a world point, and the point in that tile's own coordinates.
 pub fn CanvasLayout.hit_test(layout: CanvasLayout, world_x: f64, world_y: f64) -> Option<CanvasHit> {
-    for i in 0..layout.nodes.len() {
-        let node = layout.nodes[i]
+    for node in layout.nodes {
         if node.rect.contains(world_x, world_y) {
             return .Some(CanvasHit { win_id: node.win_id, local_x: world_x - node.rect.x, local_y: world_y - node.rect.y })
         }

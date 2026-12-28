@@ -252,8 +252,8 @@ test "random zooms keep the hovered point and fit shows every tile" {
             l.insert_window(id(i), quarter(mut t, 10, 30000), quarter(mut t, 10, 20000), .None, 0)
         }
         let fit = l.fit_camera(1920.0, 1080.0, 16.0)
-        for i in 0..l.nodes.len() {
-            let r = l.nodes[i].rect
+        for node in l.nodes {
+            let r = node.rect
             let (left, top) = fit.world_to_screen(r.x, r.y, 1920.0, 1080.0)
             let (right, bottom) = fit.world_to_screen(r.x + r.w, r.y + r.h, 1920.0, 1080.0)
             if left < 15.999 || top < 15.999 || right > 1904.001 || bottom > 1064.001 { held = false }
@@ -353,8 +353,8 @@ priv fn CanvasModel.apply(m: CanvasModel, s: CanvasState, a: CanvasAct, shift: f
             let (w, h) = MODEL_SIZES[size]
             let .Some(old) = before.window_rect(id(win)) else { return .None }
             if m.skip_reflow {
-                for i in 0..l.nodes.len() {
-                    if l.nodes[i].win_id == id(win) { l.nodes[i].rect = rect(old.x, old.y, w, h) }
+                for node in mut l.nodes {
+                    if node.win_id == id(win) { node.rect = rect(old.x, old.y, w, h) }
                 }
                 return .Some(save_layout(l, false))
             }

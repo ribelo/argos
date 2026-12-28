@@ -589,7 +589,7 @@ priv fn run_mcp_tool(config: McpServerConfig, name: str, args: str) -> mcp.Tool.
     try {
         call_mcp_tool(config, name, args)?
     } catch {
-        McpToolError { message, .. } => mcp.Tool.Result.error(message.clone())
+        McpToolError { message, .. } => mcp.Tool.Result.error(message)
     }
 }
 
@@ -601,7 +601,7 @@ priv fn call_mcp_tool(config: McpServerConfig, name: str, args: str) -> mcp.Tool
         "session_start" => {
             let _: McpNoArgs = decode_args(args)?
             let info = McpBackend.start_session() catch { e => fail tool_error(e) }
-            structured(McpStarted { session: info.session.clone(), wayland_display: info.wayland_display.clone() })?
+            structured(McpStarted { session: info.session, wayland_display: info.wayland_display })?
         }
         "session_stop" => {
             let a: McpStopArgs = decode_args(args)?
@@ -629,7 +629,7 @@ priv fn call_mcp_tool(config: McpServerConfig, name: str, args: str) -> mcp.Tool
                 mods.push(modifier_name(held)?)
             }
             point(config, a.session, PointerParams {
-                win_id: a.win_id, kind: "click", x: a.x, y: a.y, button: a.button.clone(), clicks: a.clicks, mods,
+                win_id: a.win_id, kind: "click", x: a.x, y: a.y, button: a.button, clicks: a.clicks, mods,
                 expect_seq: a.expect_seq,
             })?
         }
@@ -642,7 +642,7 @@ priv fn call_mcp_tool(config: McpServerConfig, name: str, args: str) -> mcp.Tool
         "drag" => {
             let a: McpDragArgs = decode_args(args)?
             point(config, a.session, PointerParams {
-                win_id: a.win_id, kind: "drag", x: a.x, y: a.y, button: a.button.clone(),
+                win_id: a.win_id, kind: "drag", x: a.x, y: a.y, button: a.button,
                 to_x: .Some(a.to_x), to_y: .Some(a.to_y),
             })?
         }
@@ -663,7 +663,7 @@ priv fn call_mcp_tool(config: McpServerConfig, name: str, args: str) -> mcp.Tool
         "type" => {
             let a: McpTypeArgs = decode_args(args)?
             let session = target_session(config, a.session)?
-            let params = TypeParams { win_id: a.win_id, text: a.text.clone(), redact: a.redact, expect_seq: a.expect_seq }
+            let params = TypeParams { win_id: a.win_id, text: a.text, redact: a.redact, expect_seq: a.expect_seq }
             tell_agent(session, "type", std.json.encode(params))?
             if a.submit {
                 tell_agent(session, "key", std.json.encode(KeyParams { win_id: a.win_id, key: "Return" })) catch {
@@ -706,7 +706,7 @@ priv fn call_mcp_tool(config: McpServerConfig, name: str, args: str) -> mcp.Tool
         "wait_window" => {
             let a: McpWaitWindowArgs = decode_args(args)?
             let params = WaitWindowParams {
-                app_id: a.app_id.clone(), title: a.title.clone(), timeout_ms: wait_limit(a.timeout_ms),
+                app_id: a.app_id, title: a.title, timeout_ms: wait_limit(a.timeout_ms),
             }
             await_window(target_session(config, a.session)?, "wait_window", std.json.encode(params))?
         }
@@ -718,26 +718,26 @@ priv fn call_mcp_tool(config: McpServerConfig, name: str, args: str) -> mcp.Tool
         "wait_idle" => {
             let a: McpWaitIdleArgs = decode_args(args)?
             let params = WaitIdleParams {
-                win_id: a.win_id, quiet_ms: a.quiet_ms, timeout_ms: wait_limit(a.timeout_ms), ignore_rects: a.ignore_rects.clone(),
+                win_id: a.win_id, quiet_ms: a.quiet_ms, timeout_ms: wait_limit(a.timeout_ms), ignore_rects: a.ignore_rects,
             }
             let waited: WaitIdleResult = ask_agent(target_session(config, a.session)?, "wait_idle", std.json.encode(params))?
             structured(waited)?
         }
         "clipboard_get" => {
             let a: McpClipboardGetArgs = decode_args(args)?
-            let params = std.json.encode(ClipboardGetParams { mime: a.mime.clone() })
+            let params = std.json.encode(ClipboardGetParams { mime: a.mime })
             let clip: ClipboardResult = ask_agent(target_session(config, a.session)?, "clipboard_get", params)?
             structured(clip)?
         }
         "clipboard_set" => {
             let a: McpClipboardSetArgs = decode_args(args)?
-            let params = std.json.encode(ClipboardSetParams { mime: a.mime.clone(), text: a.text.clone() })
+            let params = std.json.encode(ClipboardSetParams { mime: a.mime, text: a.text })
             tell_agent(target_session(config, a.session)?, "clipboard_set", params)?
             structured(McpDone { ok: true })?
         }
         "handoff_request" => {
             let a: McpHandoffRequestArgs = decode_args(args)?
-            let params = std.json.encode(HandoffRequestParams { win_id: a.win_id, reason: a.reason.clone() })
+            let params = std.json.encode(HandoffRequestParams { win_id: a.win_id, reason: a.reason })
             handoff_step(target_session(config, a.session)?, name, params)?
         }
         "handoff_wait" => {
@@ -752,37 +752,37 @@ priv fn call_mcp_tool(config: McpServerConfig, name: str, args: str) -> mcp.Tool
         }
         "hello" => {
             let a: McpHelloArgs = decode_args(args)?
-            let params = std.json.encode(HelloParams { client: a.client.clone(), wants: a.wants.clone() })
+            let params = std.json.encode(HelloParams { client: a.client, wants: a.wants })
             let reply: HelloReply = ask_agent(target_session(config, a.session)?, name, params)?
             structured(reply)?
         }
         "scene_graph" => {
             let a: McpSceneGraphArgs = decode_args(args)?
-            let params = std.json.encode(SceneQuery { world_id: a.world_id, include: a.include.clone() })
+            let params = std.json.encode(SceneQuery { world_id: a.world_id, include: a.include })
             let reply: SceneReply = ask_agent(target_session(config, a.session)?, name, params)?
             structured(reply)?
         }
         "set_window_status" => {
             let a: McpWindowStatusArgs = decode_args(args)?
-            let params = std.json.encode(WindowStatusParams { win_id: a.win_id, handle: a.handle.clone(), status: a.status.clone() })
+            let params = std.json.encode(WindowStatusParams { win_id: a.win_id, handle: a.handle, status: a.status })
             let reply: WindowStatusReply = ask_agent(target_session(config, a.session)?, name, params)?
             structured(reply)?
         }
         "lease_acquire" => {
             let a: McpLeaseAcquireArgs = decode_args(args)?
-            let params = std.json.encode(LeaseAcquireParams { win_id: a.win_id, handle: a.handle.clone(), ttl_ms: a.ttl_ms })
+            let params = std.json.encode(LeaseAcquireParams { win_id: a.win_id, handle: a.handle, ttl_ms: a.ttl_ms })
             let reply: LeaseAcquireReply = ask_agent(target_session(config, a.session)?, name, params)?
             structured(reply)?
         }
         "lease_update" => {
             let a: McpLeaseUpdateArgs = decode_args(args)?
-            let params = std.json.encode(LeaseUpdateParams { lease_id: a.lease_id, partial: a.partial.clone() })
+            let params = std.json.encode(LeaseUpdateParams { lease_id: a.lease_id, partial: a.partial })
             tell_agent(target_session(config, a.session)?, name, params)?
             structured(McpDone { ok: true })?
         }
         "lease_commit" => {
             let a: McpLeaseCommitArgs = decode_args(args)?
-            let params = std.json.encode(LeaseCommitParams { lease_id: a.lease_id, text: a.text.clone() })
+            let params = std.json.encode(LeaseCommitParams { lease_id: a.lease_id, text: a.text })
             let reply: LeaseCommitReply = ask_agent(target_session(config, a.session)?, name, params)?
             structured(reply)?
         }
@@ -806,7 +806,7 @@ priv fn decode_args<A: std.Json>(args: str) -> A fails { McpToolError } {
 
 priv fn structured<T: std.Json>(value: T) -> mcp.Tool.Result fails { McpToolError } {
     mcp.Tool.Result.structured<T>(value) catch {
-        mcp.Error { message, .. } => fail tool_error(ArgosError.BackendError { detail: message.clone() })
+        mcp.Error { message, .. } => fail tool_error(ArgosError.BackendError { detail: message })
     }
 }
 
@@ -848,7 +848,7 @@ priv fn tell_agent(session: str, method: str, params_json: str) -> jsonrpc.Respo
         jsonrpc.Error { message, .. } => fail tool_error(ArgosError.BackendError { detail: "malformed reply: $message" })
     }
     if response.error() is .Some(e) {
-        fail McpToolError { code: e.code.to_i64(), message: e.message.clone() }
+        fail McpToolError { code: e.code.to_i64(), message: e.message }
     }
     response
 }
@@ -895,7 +895,7 @@ priv fn await_window(session: str, method: str, params_json: str) -> mcp.Tool.Re
     } catch {
         McpToolError { code, message } => {
             if code != (ArgosError.Timeout { op: "" }).rpc_code() {
-                fail McpToolError { code, message: message.clone() }
+                fail McpToolError { code, message }
             }
             .None
         }
@@ -920,14 +920,14 @@ priv fn mcp_shot(config: McpServerConfig, a: McpShotArgs) -> mcp.Tool.Result nee
         width: shot.width,
         height: shot.height,
         damage_seq: shot.damage_seq,
-        pixel_hash: shot.pixel_hash.clone(),
+        pixel_hash: shot.pixel_hash,
         format: shot.format.clone(),
     })?
     if shot.changed {
         let .Some(data) = shot.base64 else {
             fail tool_error(ArgosError.BackendError { detail: "the session sent no image" })
         }
-        result.content.push(.Image { data_base64: data.clone(), mime_type: "image/${shot.format}" })
+        result.content.push(.Image { data_base64: data, mime_type: "image/${shot.format}" })
     }
     result
 }
@@ -951,7 +951,7 @@ priv fn spawn_params(config: McpServerConfig, a: McpSpawnArgs) -> SpawnParams fa
         "alacritty" => ("alacritty", false)
         _ => fail bad_argument("unknown app '$app', expected chrome, chromium, foot or alacritty")
     }
-    let argv: Vec<str> = [program.clone()]
+    let argv: Vec<str> = [program]
     if a.url is .Some(url) {
         if !is_browser {
             fail bad_argument("'$app' opens no 'url'")
@@ -1060,7 +1060,8 @@ priv struct OwnedSession {
 
 /// Fails when a socket of the session would have a longer path than the system takes.
 priv fn check_socket_paths(paths: SessionPaths) fails { ArgosError } {
-    for path in [paths.wayland_socket.clone(), paths.rpc_socket.clone(), paths.admin_socket.clone()] {
+    let sockets: [view str; 3] = [paths.wayland_socket, paths.rpc_socket, paths.admin_socket]
+    for path in sockets {
         if path.len() > MAX_SOCKET_PATH {
             fail .InvalidParams {
                 detail: "the socket path '$path' has ${path.len()} bytes, over the $MAX_SOCKET_PATH-byte limit of Unix sockets; start this server with a shorter --runtime-dir",
@@ -1091,13 +1092,13 @@ priv fn open_owned_session(base_dir: str) -> (OwnedSession, SessionInfoResult)
     }
     let info = SessionInfoResult {
         session: name.clone(),
-        wayland_display: banner.wayland_display.clone(),
+        wayland_display: banner.wayland_display,
         rpc_socket: banner.rpc_socket.clone(),
         runtime_dir: std.path.join(base_dir, name),
         window_count: 0,
         human_attached: false,
     }
-    (OwnedSession { name, rpc_socket: banner.rpc_socket.clone(), child: move child }, info)
+    (OwnedSession { name, rpc_socket: banner.rpc_socket, child: move child }, info)
 }
 
 /// Reads the line a daemon prints once it serves.
@@ -1218,7 +1219,7 @@ priv layer McpBackend.Live(attached: Option<str>, base_dir: str): McpBackend
             let id = jsonrpc.Id.Int { value: AGENT_REQUEST_ID }
             jsonrpc.encode_request(jsonrpc.Request.with_params_raw(id, method.clone(), params_json.clone())?)?
         } catch {
-            jsonrpc.Error { message, .. } => fail .InvalidParams { detail: message.clone() }
+            jsonrpc.Error { message, .. } => fail .InvalidParams { detail: message }
         }
         send_rpc_line(socket, request)?
     }
@@ -1234,7 +1235,7 @@ priv fn attached_socket(config: McpServerConfig) -> Option<str> needs { std.sys.
         return .None
     }
     let paths = SessionPaths.resolve(session, runtime_root(config.runtime_dir)?)?
-    let socket = config.socket.clone() ?? paths.rpc_socket.clone()
+    let socket = config.socket.clone() ?? paths.rpc_socket
     if socket.ends_with("/admin.sock") {
         fail .InvalidParams { detail: "'$socket' is the human's socket; pass the session's agent.sock" }
     }
@@ -1258,8 +1259,8 @@ pub fn run_mcp_stdio(config: McpServerConfig)
                 answer_mcp_event(config, mut session, move event)
             }
         } catch {
-            mcp.Error { message, .. } => fail ArgosError.BackendError { detail: message.clone() }
-            mcp.stdio.Error { message, .. } => fail ArgosError.BackendError { detail: message.clone() }
+            mcp.Error { message, .. } => fail ArgosError.BackendError { detail: message }
+            mcp.stdio.Error { message, .. } => fail ArgosError.BackendError { detail: message }
         }
     }
 }

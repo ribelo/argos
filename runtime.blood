@@ -53,8 +53,8 @@ pub fn SessionPaths.resolve_with_state(session: str, runtime_root: str, state_ro
     let wayland_dir = std.path.join(dir, "wayland")
     SessionPaths {
         session: session.clone(),
-        runtime_dir: dir.clone(),
-        wayland_runtime_dir: wayland_dir.clone(),
+        runtime_dir: dir,
+        wayland_runtime_dir: wayland_dir,
         wayland_display: display,
         wayland_socket: std.path.join(wayland_dir, display),
         rpc_socket: std.path.join(dir, "agent.sock"),
@@ -189,16 +189,9 @@ pub fn is_chromium_like(program: str) -> bool {
         || base == "spotify"
 }
 
-priv fn basename_of(path: str) -> str {
-    let n = path.len()
-    let last_slash: Option<u64> = .None
-    for i in 0..n {
-        if path.byte(i) == '/' {
-            last_slash = .Some(i)
-        }
-    }
-    match last_slash {
-        .Some(pos) => path[pos + 1..n].clone()
-        .None => path.clone()
+priv fn basename_of(path: str) -> view str {
+    match (try path.rfind("/")) {
+        .Ok(at) => path[at + 1..]
+        .Err(_) => path
     }
 }

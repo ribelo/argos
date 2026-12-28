@@ -363,7 +363,7 @@ priv fn batch_inputs(p: InputBatchParams) -> Vec<BatchInput> fails { ArgosError 
     for i in 0..p.events.len() {
         let input = batch_input(p.win_id, p.events[i]) catch {
             ArgosError.InvalidParams { detail } => fail .InvalidParams { detail: "event $i: $detail" }
-            other => fail other.clone()
+            other => fail other
         }
         if input is .Type { p: typed } {
             text_bytes += typed.text.len()

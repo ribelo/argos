@@ -75,14 +75,14 @@ priv fn sets_same_switch(flags: [str], arg: str) -> bool {
 }
 
 /// Name of a Chromium switch, which may start with `--` or `-`; empty when `arg` is not a switch.
-priv fn switch_name(arg: str) -> str {
+priv fn switch_name(arg: str) -> view str {
     let start: u64 = if arg.starts_with("--") { 2 } else if arg.starts_with("-") { 1 } else { return "" }
     for i in start..arg.len() {
         if arg.byte(i) == '=' {
-            return arg[start..i].clone()
+            return arg[start..i]
         }
     }
-    arg[start..arg.len()].clone()
+    arg[start..arg.len()]
 }
 
 /// Variables that point Wayland toolkits at the session's compositor. The runtime directory they name holds

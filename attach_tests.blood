@@ -62,8 +62,8 @@ priv fn NestedSessions.respond(mut n: NestedSessions, side: Side, method: str, p
     fails { ArgosError, std.sys.IoError, std.Malformed, jsonrpc.Error }
 {
     let path = match side {
-        .Outer => n.outer.config.paths.rpc_socket.clone()
-        .Inner => n.inner.config.paths.rpc_socket.clone()
+        .Outer => n.outer.config.paths.rpc_socket
+        .Inner => n.inner.config.paths.rpc_socket
     }
     let request = jsonrpc.Request.with_params_raw(.Int { value: 5 }, method.clone(), params_json.clone())?
     let line = jsonrpc.encode_request(request)?
@@ -388,7 +388,7 @@ test "attach live: argos in argos shows foot and Chrome, takes a window over, an
             n.await_windows(.Inner, "takeover of Chrome") { all => is_held(all, chrome_id) }?
             std.sys.Process.kill(second.pid.to_u64(), std.os.SIGTERM)?
             assert n.viewer_status(killed_path)? == ("0", "")
-            assert_unharmed(mut n, [foot.clone(), chrome.clone()])?
+            assert_unharmed(mut n, [foot, chrome])?
 
             let missing_path = std.path.join(dir.path, "status-3")
             n.start_viewer(program, missing_path, ["--win-id", "999"])?
@@ -527,7 +527,7 @@ priv fn cli_output(program: str, root: str, args: [str]) -> str
     let ended = std.sys.IoChild.close(move cli_process(program, root, args)?)?
     std.sys.Stdio.eprintln("argos ${std.text.join(args.to_vec(), " ")}: ${ended.stdout.trim()}${ended.stderr}")
     assert ended.status is .Code { code: 0 }
-    ended.stdout.clone()
+    ended.stdout
 }
 
 @timeout(ms: 120000)

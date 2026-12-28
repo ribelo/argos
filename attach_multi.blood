@@ -136,7 +136,7 @@ pub fn discover_session_targets(runtime_root: str, names: [str]) -> Vec<AttachSe
 {
     let targets: Vec<AttachSessionTarget> = []
     for name in names {
-        targets.push(AttachSessionTarget { session: name.clone(), admin_socket: SessionPaths.resolve(name, runtime_root)?.admin_socket.clone() })
+        targets.push(AttachSessionTarget { session: name.clone(), admin_socket: SessionPaths.resolve(name, runtime_root)?.admin_socket })
     }
     if !names.is_empty() {
         return targets
@@ -151,7 +151,7 @@ pub fn discover_session_targets(runtime_root: str, names: [str]) -> Vec<AttachSe
         let .Ok(paths) = try SessionPaths.resolve(entry.name, runtime_root) else { continue }
         let found = std.sys.Fs.exists(paths.admin_socket) catch { e => fail io_error("look for '${paths.admin_socket}'", e) }
         if found {
-            targets.push(AttachSessionTarget { session: entry.name.clone(), admin_socket: paths.admin_socket.clone() })
+            targets.push(AttachSessionTarget { session: entry.name.clone(), admin_socket: paths.admin_socket })
         }
     }
     targets.sort_by { a, b => std.Ord.cmp(a.session, b.session) }
@@ -743,7 +743,7 @@ priv fn MultiSessionScene.pump_row(mut m: MultiSessionScene, at: u64, within: Op
             }
         }
     } else if now_ms > sent_ms + SESSION_REPLY_LIMIT_MS {
-        fail .Timeout { op: method.clone() }
+        fail .Timeout { op: method }
     }
     if m.rows[at].poll is .Idle && !m.paused && now_ms >= m.rows[at].last_poll_ms + SESSION_POLL_MS {
         m.rows[at].links[0].send_request("windows", "{}")?
