@@ -88,6 +88,8 @@ priv struct ManagedWindow {
     damage_log: Vec<DamageEntry>
     /// Where the corner of the last `viewer_frame` lies on the root surface.
     viewer_origin: Option<(i32, i32)>
+    /// A generation for viewer caches only. The surface sequence is not HUD damage.
+    hud_generation: u64 = 0
     /// The pixels of the last full capture, popups included, and the damage it showed.
     last_pixel_hash: Option<str>
     last_pixel_seq: u64
@@ -194,6 +196,7 @@ pub linear struct ArgosDaemon {
     priv next_token: u64
     priv windows: Vec<ManagedWindow>
     priv next_win_id: u64
+    priv hud_marks: Map<u64, Vec<TimedHudMark>>
     priv layout: CanvasLayout
     priv takeover: TakeoverState
     /// Modifiers that `key` with action `down` holds, by compositor client.
@@ -277,6 +280,7 @@ pub fn ArgosDaemon.start(config: DaemonConfig) -> ArgosDaemon
         layout: CanvasLayout.new(config.canvas),
         takeover: TakeoverState.new(),
         held_mods: Map.new(),
+        hud_marks: Map.new(),
         waits: [],
         redacted_paste: .None,
         handles: HandlePool {},
@@ -615,6 +619,8 @@ priv fn ArgosDaemon.unmap_window(mut d: ArgosDaemon, surface: bwl.SurfaceId)
     let (win_id, client) = (d.windows[at].win_id, d.windows[at].client)
     d.end_lease(win_id, .TargetGone)
     d.handles.retire(win_id)
+    let _ = d.hud_marks.remove(win_id.raw)
+    if !d.hud_marks.is_empty() { d.prune_hud(monotonic_ms()) }
     d.windows.retain({ w => w.win_id != win_id })
     let siblings = [w.win_id for w in d.windows if w.client == client]
     if siblings.is_empty() {
@@ -1267,7 +1273,7 @@ priv fn ArgosDaemon.run_request(
         bwl.DmabufBackend
     }
 {
-    if is_agent_wm_method(req.method) {
+    if is_agent_wm_method(req.method) || req.method == "set_hud_marks" {
         let actor = d.actor_of(fd, req.method)
         try {
             d.answer_agent_wm(actor, req, mut out)?
@@ -1322,9 +1328,13 @@ priv fn ArgosDaemon.dispatch(mut d: ArgosDaemon, fd: i32, req: jsonrpc.Request, 
 {
     match req.method {
         "windows" => {
+            let viewer = !d.hud_marks.is_empty() && d.actor_of(fd, req.method) == .HumanAttach
+            if viewer { d.prune_hud(monotonic_ms()) }
             let infos: Vec<WindowInfo> = []
             for window in d.windows {
-                infos.push(d.window_info(window)?)
+                let info = d.window_info(window)?
+                if viewer { info.damage_seq = d.viewer_sequence(window, info.damage_seq) }
+                infos.push(info)
             }
             jsonrpc.encode_result_into(req.id, infos, mut out)
         }
@@ -1482,7 +1492,7 @@ priv fn ArgosDaemon.dispatch(mut d: ArgosDaemon, fd: i32, req: jsonrpc.Request, 
         }
         "viewer_frame" | "frame" => {
             let p: ViewerFrameParams = decode_params(req)?
-            jsonrpc.encode_result_into(req.id, d.write_frame(fd, p)?, mut out)
+            jsonrpc.encode_result_into(req.id, d.write_frame(fd, p, req.method == "viewer_frame")?, mut out)
         }
         "viewer_key" => {
             let p: ViewerKeyParams = decode_params(req)?
@@ -1756,18 +1766,47 @@ priv fn ArgosDaemon.damage_since(d: ArgosDaemon, p: DamageRectsParams) -> Damage
     DamageRectsResult { win_id: p.win_id, seq, overflowed: known is .None, rects }
 }
 
+/// Attach and record-canvas cache tiles by sequence. A mark, including partial expiry, must
+/// refresh a still window. Once the last mark disappears the original sequence returns.
+priv fn ArgosDaemon.viewer_sequence(d: ArgosDaemon, window: ManagedWindow, seq: u64) -> u64 {
+    if !d.hud_marks.contains(window.win_id.raw) { return seq }
+    seq.wrapping_add(window.hud_generation) | 0x4000_0000_0000_0000
+}
+
+/// The viewer transport carries one tile at native resolution. The viewer then applies its
+/// own camera to these pixels. Neither a shot nor an agent frame takes this route.
+priv fn capture_canvas(win_id: WinId, width: u32, height: u32, move rgba: Vec<u8>, move marks: Vec<HudMark>) -> CapturedFrame {
+    let (w, h) = (width.to_f64(), height.to_f64())
+    let cam = Camera { x: w / 2.0, y: h / 2.0, zoom: 1.0 }
+    let tile = CanvasTileFrame {
+        win_id, rect: CanvasRect { x: 0.0, y: 0.0, w, h }, human_control: false, focused: false,
+        frame: CapturedFrame { width, height, damage_seq: 0, rgba },
+    }
+    render_canvas(width, height, cam, [tile], CanvasTheme {}, [CanvasHud { win_id, hud_marks: marks }])
+}
+
 /// Writes the raw pixels of one window to the start of the file that the client on `fd` holds as well. The client
 /// reads them before it asks for the next frame, so it never sees half a one.
-priv fn ArgosDaemon.write_frame(mut d: ArgosDaemon, fd: i32, p: ViewerFrameParams) -> ViewerFrameResult
-    needs { bwl.ScmSys, bwl.DmabufBackend }
+priv fn ArgosDaemon.write_frame(mut d: ArgosDaemon, fd: i32, p: ViewerFrameParams, viewer: bool) -> ViewerFrameResult
+    needs { std.sys.Clock, bwl.ScmSys, bwl.DmabufBackend }
     fails { ArgosError }
 {
     let attached = d.clients.find_index({ c => c.fd == fd && c.frame_fd.is_some() })
     let file: Option<i32> = if attached is .Some(at) { d.clients[at].frame_fd } else { .None }
     let .Some(frame_fd) = file else { fail .Unauthorized { detail: "'frame' needs 'frame_attach' on the same connection" } }
+    if viewer && !d.hud_marks.is_empty() { d.prune_hud(monotonic_ms()) }
     let window = d.window(p.win_id)?
     let captured = d.compositor.capture_window(window.surface, p.include_popups) catch {
         e => fail compositor_error(p.win_id, e)
+    }
+    let seq = captured.damage_seq
+    if viewer && !d.hud_marks.is_empty() {
+        seq = d.viewer_sequence(window, seq)
+        if d.hud_marks.get_view(p.win_id) is .Some(entries) {
+            let marks = [e.mark.clone() for e in entries]
+            let pixels = std.mem.replace(mut captured.canvas.rgba, [])
+            captured.canvas.rgba = capture_canvas(window.win_id, captured.canvas.width, captured.canvas.height, move pixels, move marks).rgba
+        }
     }
     bwl.scm_pwrite_exact(frame_fd, captured.canvas.rgba, 0) catch {
         std.os.Errno { code } => fail io_error("hand over a frame", std.sys.io_of(code, ""))
@@ -1784,7 +1823,7 @@ priv fn ArgosDaemon.write_frame(mut d: ArgosDaemon, fd: i32, p: ViewerFrameParam
         height: captured.canvas.height,
         origin_x,
         origin_y,
-        damage_seq: captured.damage_seq,
+        damage_seq: seq,
     }
 }
 
@@ -2266,6 +2305,37 @@ priv fn inject_pointer(mut c: bwl.Compositor, surface: bwl.SurfaceId, time_ms: u
     }
 }
 
+/// A viewer poll is also an expiry tick, including for tiles outside the viewport.
+priv fn ArgosDaemon.prune_hud(mut d: ArgosDaemon, now: u64) {
+    for id in d.hud_marks.keys_view().to_vec() {
+        let .Some(entries) = d.hud_marks.remove(id) else { continue }
+        let before = entries.len()
+        entries.retain({ e => now - e.added_ms < e.mark.ttl_ms })
+        if before != entries.len() && d.windows.find_index({ w => w.win_id.raw == id }) is .Some(at) {
+            d.windows[at].hud_generation += 1
+        }
+        if !entries.is_empty() { d.hud_marks.insert(id, entries) }
+    }
+}
+
+priv fn ArgosDaemon.set_hud_marks(mut d: ArgosDaemon, move p: HudMarksParams) -> HudMarksReply
+    needs { std.sys.Clock }
+    fails { AgentWmError }
+{
+    let at = d.addressed(.Some(p.win_id), .None)?
+    p.check()?
+    let now = monotonic_ms()
+    d.prune_hud(now)
+    let entries = d.hud_marks.remove(p.win_id) ?? []
+    if p.clear || !p.marks.is_empty() { d.windows[at].hud_generation += 1 }
+    if p.clear { entries.clear() }
+    for mark in move p.marks { entries.push(TimedHudMark { added_ms: now, mark }) }
+    if entries.len() > 128 { entries = entries.slice(entries.len() - 128, entries.len()) }
+    let active_marks = entries.len()
+    if active_marks > 0 { d.hud_marks.insert(p.win_id, entries) }
+    HudMarksReply { active_marks }
+}
+
 /// Runs a method of the Agent-WM protocol and appends its response. On failure `out` is untouched.
 ///
 /// The journal gets the text of a lease as the `type` that a replay can repeat, once it reached the window. What else
@@ -2282,6 +2352,8 @@ priv fn ArgosDaemon.answer_agent_wm(
     match req.method {
         "hello" => jsonrpc.encode_result_into(req.id, negotiate(agent_wm_params(req)?)?, mut out)
         "scene_graph" => jsonrpc.encode_result_into(req.id, d.scene_graph(agent_wm_params(req)?)?, mut out)
+        // Like lease_update, this only changes a transient preview, not the journal.
+        "set_hud_marks" => jsonrpc.encode_result_into(req.id, d.set_hud_marks(agent_wm_params(req)?)?, mut out)
         "set_window_status" => {
             let p: WindowStatusParams = agent_wm_params(req)?
             p.check()?

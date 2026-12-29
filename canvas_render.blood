@@ -329,6 +329,174 @@ priv fn Raster.draw_frame(mut raster: Raster, r: ScreenRect, frame: CapturedFram
     }
 }
 
+/// Straight RGBA, little endian. Thin marks have a dark keyline on bright windows.
+priv const HUD_PADS: [f64; 2] = [1.0, 0.0]
+priv const HUD_INK: u32 = 0xdf211912
+priv const HUD_MINT: u32 = 0xffcae09d
+priv const HUD_OCHRE: u32 = 0xff83bff4
+priv const HUD_PAPER: u32 = 0xfff7f6f2
+
+/// Every quad is clipped to the tile *and* viewport before it can address the raster.
+priv fn Raster.quad(mut r: Raster, tile: ScreenRect, x: f64, y: f64, w: f64, h: f64, color: u32) {
+    let span = r.clip(ScreenRect {
+        left: std.f64.max(tile.left, snap(x)), top: std.f64.max(tile.top, snap(y)),
+        right: std.f64.min(tile.right, snap(x + w)), bottom: std.f64.min(tile.bottom, snap(y + h)),
+    })
+    if span.is_empty() { return }
+    for row in span.top..span.bottom {
+        for col in span.left..span.right {
+            let at = (row * r.width + col) * 4
+            let pixel = blend_over(color, std.bytes.load_u32_le(r.rgba, at))
+            r.rgba.put_u32_le(at, pixel)
+        }
+    }
+}
+
+/// The Reflex Sight 5x7 alphabet, five column bytes per glyph, low bit on top.
+priv const HUD_FONT: [u64; 64] = [
+    0, 0x00005f0000, 0x0007000700, 0x147f147f14, 0x242a7f2a12, 0x2313086462, 0x3649552250, 0x0003000000,
+    0x001c224100, 0x0041221c00, 0x14083e0814, 0x08083e0808, 0x0050300000, 0x0808080808, 0x0060600000, 0x2010080402,
+    0x3e5149453e, 0x00427f4000, 0x4261514946, 0x2141454b31, 0x1814127f10, 0x2745454539, 0x3c4a494930, 0x0171090503,
+    0x3649494936, 0x064949291e, 0x0036360000, 0x0056360000, 0x0814224100, 0x1414141414, 0x0041221408, 0x0201510906,
+    0x3e415d551e, 0x7e0909097e, 0x7f49494936, 0x3e41414122, 0x7f4141221c, 0x7f49494941, 0x7f09090901, 0x3e4149497a,
+    0x7f0808087f, 0x00417f4100, 0x2040413f01, 0x7f08142241, 0x7f40404040, 0x7f020c027f, 0x7f0408107f, 0x3e4141413e,
+    0x7f09090906, 0x3e4151215e, 0x7f09192946, 0x2649494932, 0x01017f0101, 0x3f4040403f, 0x1f2040201f, 0x7f2018207f,
+    0x6314081463, 0x0304780403, 0x6151494543, 0x007f414100, 0x0204081020, 0x0041417f00, 0x0402010204, 0x4040404040,
+]
+
+priv fn Raster.hud_label(mut r: Raster, tile: ScreenRect, x: f64, y: f64, label: str, scale: f64) {
+    let text = [ch for ch in label.chars()]
+    let w = (6.0 * text.len().to_f64() + 7.0) * scale
+    for row in 0..13 {
+        let inset = std.f64.max(0.0, 3.0 - std.num.min(row, 12 - row).to_f64()) * scale
+        r.quad(tile, x + inset, y + row.to_f64() * scale, w - 2.0 * inset, scale, HUD_INK)
+    }
+    for i in 0..text.len() {
+        let code: u32 = text[i]
+        let key = if code >= 97 && code <= 122 { code - 32 } else { code }
+        let bits = HUD_FONT[if key >= 32 && key <= 95 { key.to_u64() - 32 } else { 31 }]
+        for col in 0..5 {
+            for row in 0..7 {
+                if (bits >> (32 - col * 8 + row)) & 1 == 1 {
+                    r.quad(tile, x + (4 + i * 6 + col).to_f64() * scale, y + (3 + row).to_f64() * scale, scale, scale, HUD_PAPER)
+                }
+            }
+        }
+    }
+}
+
+/// Lines follow frame-pixel intervals. Decimate labels, not coordinates, at overview zoom.
+priv fn Raster.hud_grid(mut r: Raster, tile: ScreenRect, step: u32, sx: f64, sy: f64, frame: CapturedFrame) {
+    if step < 8 { return }
+    let dx = step.to_u64()
+    let w = frame.width.to_u64()
+    let h = frame.height.to_u64()
+    let pitch = dx * std.f64.ceil(64.0 / (step.to_f64() * std.f64.min(sx, sy))).to_u64()
+    let x: u64 = 0
+    while x < w {
+        let left = tile.left + sx * x.to_f64()
+        r.quad(tile, left, tile.top, 1.0, tile.bottom - tile.top, 0xaa342615)
+        r.quad(tile, left + 1.0, tile.top, 1.0, tile.bottom - tile.top, 0x77e0e8b9)
+        x += dx
+    }
+    let y: u64 = 0
+    while y < h {
+        let top = tile.top + sy * y.to_f64()
+        r.quad(tile, tile.left, top, tile.right - tile.left, 1.0, 0xaa342615)
+        r.quad(tile, tile.left, top + 1.0, tile.right - tile.left, 1.0, 0x77e0e8b9)
+        y += dx
+    }
+    y = 0
+    while y < h {
+        x = 0
+        while x < w {
+            if x == 0 || y == 0 || (x % (pitch * 2) == 0 && y % (pitch * 2) == 0) {
+                let label = if x == 0 { "$y" } else if y == 0 { "$x" } else { "$x,$y" }
+                r.hud_label(tile, tile.left + x.to_f64() * sx + 4.0, tile.top + y.to_f64() * sy + 4.0, label, 1.0)
+            }
+            x += pitch
+        }
+        y += pitch
+    }
+}
+
+/// Quadratic Bezier with its control point above the midpoint. Restrict t to the visible
+/// chord plus the bend, so even extreme i32 endpoints take work proportional to the viewport.
+priv fn Raster.hud_trail(mut r: Raster, tile: ScreenRect, x: f64, y: f64, dx: f64, dy: f64) {
+    let span = std.f64.max(std.f64.abs(dx), std.f64.abs(dy))
+    let bend = std.f64.min(100.0, span / 5.0)
+    let lo = 0.0
+    let hi = 1.0
+    for (p, delta, end) in [(x, dx, r.width.to_f64()), (y, dy, r.height.to_f64() + bend)] {
+        if delta != 0.0 {
+            let a = (-2.0 - p) / delta
+            let b = (end + 2.0 - p) / delta
+            lo = std.f64.max(lo, std.f64.min(a, b))
+            hi = std.f64.min(hi, std.f64.max(a, b))
+        }
+    }
+    if hi < lo { return }
+    let steps = std.num.max(1, std.f64.ceil(2.0 * span * (hi - lo)).to_u64())
+    for pad in HUD_PADS {
+        let color = if pad == 0.0 { HUD_MINT } else { HUD_INK }
+        for i in 0..=steps {
+            let t = lo + (hi - lo) * i.to_f64() / steps.to_f64()
+            let py = y + dy * t - 4.0 * bend * t * (1.0 - t)
+            r.quad(tile, x + dx * t - pad, py - pad, 1.0 + pad * 2.0, 1.0 + pad * 2.0, color)
+        }
+    }
+}
+
+priv fn Raster.draw_hud(mut r: Raster, tile: ScreenRect, frame: CapturedFrame, marks: [HudMark]) {
+    if r.clip(tile).is_empty() || frame.width == 0 || frame.height == 0 { return }
+    if frame.width.to_u64() * frame.height.to_u64() > frame.rgba.len() / 4 { return }
+    let sx = (tile.right - tile.left) / frame.width.to_f64()
+    let sy = (tile.bottom - tile.top) / frame.height.to_f64()
+    for m in marks {
+        let x = tile.left + m.x.to_f64() * sx
+        let y = tile.top + m.y.to_f64() * sy
+        match m.kind {
+            "Box" => if m.w > 0 && m.h > 0 {
+                let w = std.f64.max(1.0, m.w.to_f64() * sx)
+                let h = std.f64.max(1.0, m.h.to_f64() * sy)
+                for pad in HUD_PADS {
+                    let color = if pad == 0.0 { HUD_MINT } else { HUD_INK }
+                    for edge in [x, x + w - 1.0] { r.quad(tile, edge - pad, y - pad, 1.0 + 2.0 * pad, h + 2.0 * pad, color) }
+                    for edge in [y, y + h - 1.0] { r.quad(tile, x - pad, edge - pad, w + 2.0 * pad, 1.0 + 2.0 * pad, color) }
+                }
+            }
+            "Crosshair" => {
+                for pad in HUD_PADS {
+                    let color = if pad == 0.0 { HUD_PAPER } else { HUD_INK }
+                    r.quad(tile, x - 11.0, y - pad, 23.0, 1.0 + 2.0 * pad, color)
+                    r.quad(tile, x - pad, y - 11.0, 1.0 + 2.0 * pad, 23.0, color)
+                }
+                r.quad(tile, x - 1.0, y - 1.0, 3.0, 3.0, HUD_OCHRE)
+            }
+            "Ripple" => for row in 0..29 {
+                for col in 0..29 {
+                    let dx = col.to_f64() - 14.0
+                    let dy = row.to_f64() - 14.0
+                    let dist = std.f64.abs(dx * dx + dy * dy - 144.0)
+                    if dist <= 48.0 { r.quad(tile, x + dx, y + dy, 1.0, 1.0, if dist <= 24.0 { HUD_OCHRE } else { HUD_INK }) }
+                }
+            }
+            "Trail" => if m.to_x is .Some(tx) && m.to_y is .Some(ty) {
+                r.hud_trail(tile, x, y, (tx.to_f64() - m.x.to_f64()) * sx, (ty.to_f64() - m.y.to_f64()) * sy)
+            }
+            "Chip" => r.hud_label(tile, x, y, m.label ?? "", 2.0)
+            "Grid" => r.hud_grid(tile, m.step, sx, sy, frame)
+            _ => ()
+        }
+    }
+}
+
+/// Decorations are separate from the captured pixels. Only a viewer supplies this layer.
+pub struct CanvasHud {
+    pub win_id: WinId
+    pub hud_marks: Vec<HudMark> = []
+}
+
 /// Draws the canvas seen through `cam` as an opaque `viewport_w` by `viewport_h` frame whose
 /// `damage_seq` is zero.
 ///
@@ -336,7 +504,9 @@ priv fn Raster.draw_frame(mut raster: Raster, r: ScreenRect, frame: CapturedFram
 /// nearest-neighbor sampling where it does not, so it is copied unchanged at zoom one. Borders lie
 /// outside their tiles and under every tile's pixels, so a border wider than a zoomed-out gap never
 /// hides content. Human control outranks focus for the color.
-pub fn render_canvas(viewport_w: u32, viewport_h: u32, cam: Camera, tiles: [CanvasTileFrame], theme: CanvasTheme) -> CapturedFrame {
+pub fn render_canvas(
+    viewport_w: u32, viewport_h: u32, cam: Camera, tiles: [CanvasTileFrame], theme: CanvasTheme, hud: [CanvasHud] = [],
+) -> CapturedFrame {
     let width = viewport_w.to_u64()
     let height = viewport_h.to_u64()
     let vw = viewport_w.to_f64()
@@ -351,7 +521,13 @@ pub fn render_canvas(viewport_w: u32, viewport_h: u32, cam: Camera, tiles: [Canv
         raster.stroke_around(project(cam, tile.rect, vw, vh), theme.border_px.to_f64(), color)
     }
     for tile in tiles {
-        raster.draw_frame(project(cam, tile.rect, vw, vh), tile.frame)
+        let rect = project(cam, tile.rect, vw, vh)
+        raster.draw_frame(rect, tile.frame)
+        for layer in hud {
+            if layer.win_id == tile.win_id && !layer.hud_marks.is_empty() {
+                raster.draw_hud(rect, tile.frame, layer.hud_marks)
+            }
+        }
     }
     let Raster { rgba, .. } = move raster
     CapturedFrame { width: viewport_w, height: viewport_h, damage_seq: 0, rgba }

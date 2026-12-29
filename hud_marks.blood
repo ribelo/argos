@@ -1,0 +1,50 @@
+/// Transient viewer decorations in full, uncropped frame pixels. They are never surface damage.
+namespace argos
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(deny_unknown_fields)
+pub struct HudMark {
+    pub x: i32
+    pub y: i32
+    pub w: i32 = 0
+    pub h: i32 = 0
+    pub to_x: Option<i32> = .None
+    pub to_y: Option<i32> = .None
+    pub kind: str = "Box"
+    pub label: Option<str> = .None
+    pub ttl_ms: u64 = 800
+    pub step: u32 = 100
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct HudMarksParams {
+    pub win_id: u64
+    pub clear: bool = false
+    pub marks: Vec<HudMark> = []
+}
+
+@derive(Copy, std.Json)
+pub struct HudMarksReply {
+    pub active_marks: u64
+}
+
+priv struct TimedHudMark {
+    added_ms: u64
+    mark: HudMark
+}
+
+pub fn HudMarksParams.check(p: HudMarksParams) fails { AgentWmError } {
+    if p.marks.len() > 128 { fail .InvalidParams { detail: "at most 128 marks per request" } }
+    for m in p.marks {
+        if m.w < 0 || m.h < 0 { fail .InvalidParams { detail: "negative HUD extent" } }
+        if m.ttl_ms == 0 || m.ttl_ms > 86_400_000 { fail .InvalidParams { detail: "ttl_ms must be 1..86400000" } }
+        if m.label is .Some(text) && text.len() > 48 { fail .InvalidParams { detail: "label exceeds 48 bytes" } }
+        match m.kind {
+            "Box" | "Chip" | "Crosshair" | "Ripple" => ()
+            "Grid" => if m.step < 8 { fail .InvalidParams { detail: "Grid needs step >= 8" } }
+            "Trail" => if m.to_x.is_none() || m.to_y.is_none() { fail .InvalidParams { detail: "Trail needs to_x and to_y" } }
+            _ => fail .InvalidParams { detail: "unknown HUD kind" }
+        }
+    }
+}

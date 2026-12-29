@@ -2180,3 +2180,83 @@ test "argos links bwl scm_rights FFI cleanly" {
         std.sys.Fs.close_quiet(move std.os.from_raw(rfds[0]))
     }
 }
+
+@timeout(ms: 60000)
+test "HUD live: validate both sockets, expire and clear still viewer tiles without changing agent frames" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live,
+        bwl.DmabufBackend.Disabled
+    } {
+        let dir = socket_dir("hud")?
+        defer close_socket_dir(move dir)
+        let d = test_daemon(dir.path)?
+        defer ArgosDaemon.close(move d)
+        let method = "set_hud_marks"
+        assert daemon_error(mut d, method, r#"{"win_id":99}"#)? == -32003
+        let win_id = foot_running(mut d, "printf 'HUD\\n'; exec cat", "sh")?
+        let params = std.json.encode(ViewerFrameParams { win_id })
+        let viewer = std.sys.Unix.connect(d.config.paths.admin_socket)?
+        defer std.sys.Net.close_quiet(move viewer)
+        std.sys.Net.set_nonblocking(viewer, true)?
+        let file = viewer_file(mut d, viewer)?
+        defer std.sys.Net.close_quiet(move file)
+        let agent = std.sys.Unix.connect(d.config.paths.rpc_socket)?
+        defer std.sys.Net.close_quiet(move agent)
+        std.sys.Net.set_nonblocking(agent, true)?
+        let (_, raw) = file_reply(mut d, agent, "frame_attach")?
+        defer std.sys.Net.close_quiet(move raw)
+        let before: ViewerFrameResult = viewer_call(mut d, agent, "frame", params)?.decode_result()?
+        let clean = pixels_in(raw, before)?
+        let first = HudMark { x: 60, y: 60, w: 30, h: 30, ttl_ms: 86_400_000 }
+        let one = std.json.encode(HudMarksParams { win_id, marks: [first.clone()] })
+        assert daemon_call(mut d, method, one)?.decode_result<HudMarksReply>()?.active_marks == 1
+        for bad in [
+            HudMark { kind: "bad", ..first.clone() }, HudMark { w: -1, ..first.clone() }, HudMark { h: -1, ..first.clone() },
+            HudMark { ttl_ms: 0, ..first.clone() }, HudMark { ttl_ms: 86_400_001, ..first.clone() }, HudMark { label: .Some("ą".repeat(25)), ..first.clone() },
+            HudMark { kind: "Grid", step: 7, ..first.clone() }, HudMark { kind: "Trail", to_x: .Some(5), ..first.clone() },
+            HudMark { kind: "Trail", to_y: .Some(5), ..first.clone() },
+        ] {
+            let invalid = HudMarksParams { win_id, clear: true, marks: [first.clone(), bad.clone()] }
+            assert daemon_error(mut d, method, std.json.encode(invalid))? == -32602
+        }
+        let too_many = HudMarksParams { win_id, marks: Vec.filled(129, first.clone()) }
+        assert daemon_error(mut d, method, std.json.encode(too_many))? == -32602
+        let add = HudMarksParams { win_id, marks: [
+            HudMark { kind: "Crosshair", x: 150, y: 75, ttl_ms: 30000 },
+            HudMark { kind: "Ripple", x: 250, y: 75, ttl_ms: 30000 },
+            HudMark { kind: "Trail", x: 350, y: 75, to_x: .Some(450), to_y: .Some(75), ttl_ms: 30000 },
+            HudMark { kind: "Chip", x: 550, y: 75, label: .Some("A"), ttl_ms: 30000 },
+            HudMark { kind: "Grid", x: 0, y: 0, ttl_ms: 30000 },
+        ] }
+        assert admin_call(mut d, method, std.json.encode(add))?.decode_result<HudMarksReply>()?.active_marks == 6
+        let infos: Vec<WindowInfo> = viewer_call(mut d, viewer, "windows", "{}")?.decode_result()?
+        let frame: ViewerFrameResult = viewer_call(mut d, viewer, "viewer_frame", params)?.decode_result()?
+        assert frame.damage_seq == infos[0].damage_seq && frame.damage_seq != before.damage_seq
+        let seen = pixels_in(file, frame)?
+        let width = frame.width.to_u64()
+        for (x, y, color) in [(60u64, 60u64, 0xffcae09du32), (150, 75, 0xff83bff4), (262, 75, 0xff83bff4), (560, 81, 0xfff7f6f2)] {
+            assert std.bytes.load_u32_le(seen, (y * width + x) * 4) == color
+        }
+        assert std.bytes.load_u32_le(seen, (55 * width + 399) * 4) == 0xffcae09d
+        let grid_at = (75 * width + 700) * 4
+        assert std.bytes.load_u32_le(seen, grid_at) != std.bytes.load_u32_le(clean, grid_at)
+        let after: ViewerFrameResult = viewer_call(mut d, agent, "frame", params)?.decode_result()?
+        assert after.damage_seq == before.damage_seq && pixels_in(raw, after)? == clean
+        let shot: ShotResult = daemon_call(mut d, "shot", std.json.encode(ShotParams { win_id }))?.decode_result()?
+        assert shot.pixel_hash == hash_rgba_hex(clean) && shot.damage_seq == before.damage_seq
+        let clear = std.json.encode(HudMarksParams { win_id, clear: true })
+        assert daemon_call(mut d, method, clear)?.decode_result<HudMarksReply>()?.active_marks == 0
+        let cleared: ViewerFrameResult = viewer_call(mut d, viewer, "viewer_frame", params)?.decode_result()?
+        assert cleared.damage_seq == before.damage_seq && pixels_in(file, cleared)? == clean && d.hud_marks.is_empty()
+        let brief = HudMarksParams { win_id, marks: [HudMark { ttl_ms: 400, ..first }] }
+        assert daemon_call(mut d, method, std.json.encode(brief))?.decode_result<HudMarksReply>()?.active_marks == 1
+        let active: ViewerFrameResult = viewer_call(mut d, viewer, "viewer_frame", params)?.decode_result()?
+        assert pixels_in(file, active)? != clean
+        step_for(mut d, 410)?
+        let expired: Vec<WindowInfo> = viewer_call(mut d, viewer, "windows", "{}")?.decode_result()?
+        assert expired[0].damage_seq == before.damage_seq && d.hud_marks.is_empty()
+        let gone: ViewerFrameResult = viewer_call(mut d, viewer, "viewer_frame", params)?.decode_result()?
+        assert pixels_in(file, gone)? == clean
+    }
+}

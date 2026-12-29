@@ -590,3 +590,36 @@ test "downscaling preserves exact blue channel at fractional zoom (no green->blu
         assert or == r && og == g && ob == b && oa == 255
     }
 }
+
+test "HUD projects all six shapes from frame pixels, clips at the tile and preserves source bytes" {
+    let source = painted(400, 200) { _, _ => (20, 40, 60, 255) }
+    let tile = tile_of(7, CanvasRect { x: 100.0, y: 80.0, w: 400.0, h: 200.0 }, source.clone())
+    let cam = Camera { x: 300.0, y: 180.0, zoom: 0.5 }
+    // Tile origin (20, 20), half resolution. All probes are in viewport pixels.
+    let tiles = [tile]
+    let plain = render_canvas(240, 140, cam, tiles, CanvasTheme {})
+    let hud = CanvasHud { win_id: tiles[0].win_id, hud_marks: [
+        HudMark { kind: "Grid", x: 0, y: 0, step: 128 },
+        HudMark { x: 40, y: 40, w: 40, h: 40 },
+        HudMark { kind: "Crosshair", x: 0, y: 84 },
+        HudMark { kind: "Ripple", x: 200, y: 70 },
+        HudMark { kind: "Trail", x: 260, y: 160, to_x: .Some(380), to_y: .Some(160) },
+        HudMark { kind: "Chip", x: 280, y: 40, label: .Some("A") },
+    ] }
+    let f = render_canvas(240, 140, cam, tiles, CanvasTheme {}, [hud.clone()])
+    assert pixel(f, 40, 40) == (157, 224, 202, 255) && pixel(f, 59, 59) == pixel(f, 40, 40)
+    assert pixel(f, 50, 50) == pixel(plain, 50, 50)
+    assert pixel(f, 20, 62) == (244, 191, 131, 255) && pixel(f, 29, 62) == (242, 246, 247, 255)
+    assert pixel(f, 132, 55) == (244, 191, 131, 255) && pixel(f, 120, 55) == pixel(plain, 120, 55)
+    assert pixel(f, 180, 88) == (157, 224, 202, 255) && pixel(f, 180, 100) == pixel(plain, 180, 100)
+    assert pixel(f, 170, 46) == (242, 246, 247, 255) && pixel(f, 168, 46) != pixel(plain, 168, 46)
+    assert pixel(f, 84, 55) == (21, 39, 55, 255) && pixel(f, 94, 27) == (242, 246, 247, 255)
+    for y in 0..140 {
+        for x in 0..240 {
+            if x < 20 || y < 20 || x >= 220 || y >= 120 { assert pixel(f, x, y) == pixel(plain, x, y) }
+        }
+    }
+    assert tiles[0].frame.rgba == source.rgba
+    let other = CanvasHud { win_id: WinId { raw: 8 }, ..hud }
+    assert render_canvas(240, 140, cam, tiles, CanvasTheme {}, [other]).rgba == plain.rgba
+}
