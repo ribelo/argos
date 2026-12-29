@@ -1,0 +1,132 @@
+foot separate windows [1, 2]
+clients [1, 2] text [['AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', []], ['bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', []]]
+after [['AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', ['\x1b[<0;22;16M', '\x1b[<32;34;16M', '\x1b[<32;41;16M', '\x1b[<0;41;16m']], ['bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', ['\x1b[<0;26;16M', '\x1b[<32;37;16M', '\x1b[<32;44;16M', '\x1b[<0;44;16m']]]
+RESULT foot separate clients [1, 2] sent=120 A/b 60 60 wrong 0 exact True drag [True, True]
+0.log [22:04:24.293296] {Default Queue}  -> wl_registry#2.bind(5, "wl_seat", 8, new id [unknown]#8)
+0.log [22:04:24.295278] {Default Queue}  -> wl_registry#2.bind(256, "wl_seat", 8, new id [unknown]#16)
+0.log [22:04:24.296873] {Default Queue} wl_seat#8.name("seat0")
+0.log [22:04:24.296928] {Default Queue} wl_seat#16.name("seat1")
+0.log [22:04:24.495448] {Default Queue} wl_keyboard#19.enter(9, wl_surface#3, array[0])
+0.log [22:04:24.603758] {Default Queue} wl_pointer#22.button(259, 3414545433, 272, 1)
+0.log [22:04:24.603792] {Default Queue} wl_pointer#22.button(261, 3414545439, 272, 0)
+1.log [22:04:24.411993] {Default Queue}  -> wl_registry#2.bind(5, "wl_seat", 8, new id [unknown]#8)
+1.log [22:04:24.417964] {Default Queue}  -> wl_registry#2.bind(256, "wl_seat", 8, new id [unknown]#16)
+1.log [22:04:24.420652] {Default Queue} wl_seat#8.name("seat0")
+1.log [22:04:24.420706] {Default Queue} wl_seat#16.name("seat1")
+1.log [22:04:24.496820] {Default Queue} wl_keyboard#23.enter(11, wl_surface#3, array[0])
+1.log [22:04:24.601486] {Default Queue} wl_pointer#26.button(260, 3414545435, 272, 1)
+1.log [22:04:24.601519] {Default Queue} wl_pointer#26.button(262, 3414545441, 272, 0)
+foot shared windows [1, 2]
+clients [1, 1] text [['AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', []], ['bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', []]]
+after [['AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', ['\x1b[<0;22;16M', '\x1b[<32;34;16M', '\x1b[<32;41;16M', '\x1b[<0;41;16m']], ['bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', ['\x1b[<0;26;16M', '\x1b[<32;37;16M', '\x1b[<32;44;16M', '\x1b[<0;44;16m']]]
+RESULT foot shared clients [1, 1] sent=120 A/b 60 60 wrong 0 exact True drag [True, True]
+0.log [22:04:24.933512] {Default Queue}  -> wl_registry#2.bind(5, "wl_seat", 8, new id [unknown]#8)
+0.log [22:04:24.935405] {Default Queue}  -> wl_registry#2.bind(256, "wl_seat", 8, new id [unknown]#16)
+0.log [22:04:24.937452] {Default Queue} wl_seat#8.name("seat0")
+0.log [22:04:24.937503] {Default Queue} wl_seat#16.name("seat1")
+0.log [22:04:25.116435] {Default Queue} wl_keyboard#19.enter(6, wl_surface#3, array[0])
+0.log [22:04:25.117704] {Default Queue} wl_keyboard#23.enter(8, wl_surface#37, array[0])
+0.log [22:04:25.197985] {Default Queue} wl_pointer#22.button(256, 3414546013, 272, 1)
+0.log [22:04:25.198026] {Default Queue} wl_pointer#26.button(257, 3414546013, 272, 1)
+0.log [22:04:25.198055] {Default Queue} wl_pointer#22.button(258, 3414546014, 272, 0)
+0.log [22:04:25.198060] {Default Queue} wl_pointer#26.button(259, 3414546014, 272, 0)
+mousepad separate windows [1, 2]
+clients [1, 2] text [['AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', 0], ['bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 0]]
+after [['AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAz', 12], ['bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbx', 12]]
+RESULT mousepad separate clients [1, 2] sent=120 A/b 60 60 wrong 0 exact True drag [True, True]
+0.log [22:04:25.601407] {Default Queue}  -> wl_registry#2.bind(5, "wl_seat", 5, new id [unknown]#10)
+0.log [22:04:25.608058] {Default Queue}  -> wl_registry#2.bind(256, "wl_seat", 5, new id [unknown]#15)
+0.log [22:04:25.610901] {Default Queue} wl_seat#10.name("seat0")
+0.log [22:04:25.610918] {Default Queue} wl_seat#15.name("seat1")
+0.log [22:04:26.809722] {Default Queue} wl_keyboard#20.enter(13, wl_surface#23, array[0])
+0.log [22:04:26.933453] {Default Queue} wl_pointer#9.button(275, 3414547744, 272, 1)
+0.log [22:04:26.933477] {Default Queue} wl_pointer#9.button(277, 3414547744, 272, 0)
+1.log [22:04:26.422085] {Default Queue}  -> wl_registry#2.bind(5, "wl_seat", 5, new id [unknown]#10)
+1.log [22:04:26.430821] {Default Queue}  -> wl_registry#2.bind(256, "wl_seat", 5, new id [unknown]#15)
+1.log [22:04:26.434738] {Default Queue} wl_seat#10.name("seat0")
+1.log [22:04:26.434757] {Default Queue} wl_seat#15.name("seat1")
+1.log [22:04:26.818660] {Default Queue} wl_keyboard#21.enter(15, wl_surface#23, array[0])
+1.log [22:04:26.901118] {Default Queue} wl_pointer#14.button(276, 3414547744, 272, 1)
+1.log [22:04:26.901143] {Default Queue} wl_pointer#14.button(278, 3414547745, 272, 0)
+mousepad shared windows [1, 2]
+clients [1, 1] text [['AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', 0], ['bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 0]]
+after [['AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAz', 0], ['bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbx', 4]]
+RESULT mousepad shared clients [1, 1] sent=120 A/b 60 60 wrong 0 exact True drag [False, True]
+0.log [22:04:27.392262] {Default Queue}  -> wl_registry#2.bind(5, "wl_seat", 5, new id [unknown]#10)
+0.log [22:04:27.394745] {Default Queue}  -> wl_registry#2.bind(256, "wl_seat", 5, new id [unknown]#15)
+0.log [22:04:27.397617] {Default Queue} wl_seat#10.name("seat0")
+0.log [22:04:27.397637] {Default Queue} wl_seat#15.name("seat1")
+0.log [22:04:28.629096] {Default Queue} wl_keyboard#20.enter(8, wl_surface#23, array[0])
+0.log [22:04:28.629190] {Default Queue} wl_keyboard#21.enter(10, wl_surface#34, array[0])
+0.log [22:04:28.777488] {Default Queue} wl_pointer#9.button(270, 3414549595, 272, 1)
+0.log [22:04:28.777506] {Default Queue} wl_pointer#14.button(271, 3414549597, 272, 1)
+0.log [22:04:28.777535] {Default Queue} wl_pointer#9.button(272, 3414549601, 272, 0)
+0.log [22:04:28.777545] {Default Queue} wl_pointer#14.button(273, 3414549602, 272, 0)
+featherpad separate windows [1, 2]
+clients [1, 2] text [['AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', 0], ['bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 0]]
+after [['AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAz', 16], ['bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbx', 15]]
+RESULT featherpad separate clients [1, 2] sent=120 A/b 60 60 wrong 0 exact True drag [True, True]
+0.log [22:04:29.274566] {Default Queue}  -> wl_registry#2.bind(5, "wl_seat", 9, new id [unknown]#7)
+0.log [22:04:29.274685] {Default Queue}  -> wl_registry#2.bind(256, "wl_seat", 9, new id [unknown]#14)
+0.log [22:04:29.274922] {Default Queue} wl_seat#7.name("seat0")
+0.log [22:04:29.275000] {Default Queue} wl_seat#14.name("seat1")
+0.log [22:04:29.779672] {Default Queue} wl_keyboard#17.enter(9, wl_surface#22, array[0])
+0.log [22:04:29.940635] {Default Queue} wl_pointer#18.button(273, 3414550768, 272, 1)
+0.log [22:04:29.940662] {Default Queue} wl_pointer#18.button(275, 3414550770, 272, 0)
+1.log [22:04:29.550292] {Default Queue}  -> wl_registry#2.bind(5, "wl_seat", 9, new id [unknown]#7)
+1.log [22:04:29.550398] {Default Queue}  -> wl_registry#2.bind(256, "wl_seat", 9, new id [unknown]#14)
+1.log [22:04:29.552585] {Default Queue} wl_seat#7.name("seat0")
+1.log [22:04:29.552697] {Default Queue} wl_seat#14.name("seat1")
+1.log [22:04:29.802348] {Default Queue} wl_keyboard#19.enter(12, wl_surface#22, array[0])
+1.log [22:04:29.938267] {Default Queue} wl_pointer#20.button(274, 3414550769, 272, 1)
+1.log [22:04:29.938287] {Default Queue} wl_pointer#20.button(276, 3414550771, 272, 0)
+featherpad shared windows [1, 2]
+clients [1, 1] text [['', 0], ['bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 0]]
+after [['', 0], ['bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbx', 15]]
+RESULT featherpad shared clients [1, 1] sent=120 A/b 0 60 wrong 0 exact False drag [False, True]
+0.log [22:04:30.322413] {Default Queue}  -> wl_registry#2.bind(5, "wl_seat", 9, new id [unknown]#7)
+0.log [22:04:30.322530] {Default Queue}  -> wl_registry#2.bind(256, "wl_seat", 9, new id [unknown]#14)
+0.log [22:04:30.323324] {Default Queue} wl_seat#7.name("seat0")
+0.log [22:04:30.323415] {Default Queue} wl_seat#14.name("seat1")
+0.log [22:04:30.736795] {Default Queue} wl_keyboard#17.enter(8, wl_surface#22, array[0])
+0.log [22:04:30.736832] {Default Queue} wl_keyboard#19.enter(10, wl_surface#30, array[0])
+0.log [22:04:32.367719] {Default Queue} wl_pointer#18.button(271, 3414553183, 272, 1)
+0.log [22:04:32.367762] {Default Queue} wl_pointer#20.button(272, 3414553184, 272, 1)
+0.log [22:04:32.367783] {Default Queue} wl_pointer#18.button(273, 3414553194, 272, 0)
+0.log [22:04:32.367787] {Default Queue} wl_pointer#20.button(274, 3414553195, 272, 0)
+1.log [22:04:30.673556] {Default Queue}  -> wl_registry#2.bind(5, "wl_seat", 9, new id [unknown]#7)
+1.log [22:04:30.673693] {Default Queue}  -> wl_registry#2.bind(256, "wl_seat", 9, new id [unknown]#14)
+1.log [22:04:30.675395] {Default Queue} wl_seat#7.name("seat0")
+1.log [22:04:30.675516] {Default Queue} wl_seat#14.name("seat1")
+chrome separate windows [1, 2]
+clients [1, 3] text [['AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', ''], ['', '']]
+after [['AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', 'DMU'], ['', '']]
+RESULT chrome separate clients [1, 3] sent=120 A/b 60 0 wrong 0 exact False drag [True, False]
+0.log [22:04:34.489130]  -> wl_registry#2.bind(5, "wl_seat", 9, new id [unknown]#8)
+0.log [22:04:34.489441] wl_seat#8.name("seat0")
+0.log [22:04:35.568677] {Default Queue}  -> wl_registry#2.bind(5, "wl_seat", 5, new id [unknown]#10)
+0.log [22:04:35.577123] {Default Queue}  -> wl_registry#2.bind(256, "wl_seat", 5, new id [unknown]#15)
+0.log [22:04:35.581329] {Default Queue} wl_seat#10.name("seat0")
+0.log [22:04:35.581350] {Default Queue} wl_seat#15.name("seat1")
+0.log [22:04:38.048222] wl_keyboard#15.enter(17, wl_surface#3, array[0])
+0.log [22:04:39.608186] wl_pointer#16.button(265, 3414560457, 272, 1)
+0.log [22:04:39.614904] wl_pointer#16.button(267, 3414560464, 272, 0)
+1.log [22:04:37.130626]  -> wl_registry#2.bind(5, "wl_seat", 9, new id [unknown]#8)
+1.log [22:04:37.131603] wl_seat#8.name("seat0")
+1.log [22:04:37.206780] {Default Queue}  -> wl_registry#2.bind(5, "wl_seat", 5, new id [unknown]#10)
+1.log [22:04:37.214700] {Default Queue}  -> wl_registry#2.bind(256, "wl_seat", 5, new id [unknown]#15)
+1.log [22:04:37.217266] {Default Queue} wl_seat#10.name("seat0")
+1.log [22:04:37.217279] {Default Queue} wl_seat#15.name("seat1")
+chrome shared windows [1, 2]
+clients [1, 1] text [['AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', ''], ['', '']]
+after [['AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', 'DMU'], ['', '']]
+RESULT chrome shared clients [1, 1] sent=120 A/b 60 0 wrong 0 exact False drag [True, False]
+0.log [22:04:41.315970]  -> wl_registry#2.bind(5, "wl_seat", 9, new id [unknown]#8)
+0.log [22:04:41.316244] wl_seat#8.name("seat0")
+0.log [22:04:42.025020] {Default Queue}  -> wl_registry#2.bind(5, "wl_seat", 5, new id [unknown]#10)
+0.log [22:04:42.028364] {Default Queue}  -> wl_registry#2.bind(256, "wl_seat", 5, new id [unknown]#15)
+0.log [22:04:42.031484] {Default Queue} wl_seat#10.name("seat0")
+0.log [22:04:42.031496] {Default Queue} wl_seat#15.name("seat1")
+0.log [22:04:42.964748] wl_keyboard#15.enter(10, wl_surface#3, array[0])
+0.log [22:04:44.551548] wl_pointer#16.button(258, 3414565393, 272, 1)
+0.log [22:04:44.552196] wl_pointer#16.button(260, 3414565396, 272, 0)

@@ -163,7 +163,8 @@ priv fn serve_session(session: str, runtime_dir: Option<str>, exit_on_stdin_eof:
     // Watched from before the first child and socket exist, so that a signal always cleans up both.
     let signals = std.sys.Signals.open([.Int, .Term]) catch { e => fail io_error("watch signals", e) }
     defer { std.sys.Signals.close(move signals) ?? () }
-    let daemon = ArgosDaemon.start(DaemonConfig { paths: paths.clone(), exit_on_stdin_eof })?
+    let seat_probe = (std.sys.Env.var("ARGOS_SEAT_PROBE") ?? "") == "1"
+    let daemon = ArgosDaemon.start(DaemonConfig { paths: paths.clone(), exit_on_stdin_eof, seat_probe })?
     defer ArgosDaemon.close(move daemon)
     let banner = ReadyBanner {
         session: paths.session,
