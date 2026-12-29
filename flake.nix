@@ -3,32 +3,26 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-    blood-nix.url = "github:sakompella/blood.nix";
-    blood-nix.inputs.blood-nightly.url = "github:anomalyco/blood/dev";
-  };
-
-  nixConfig = {
-    extra-substituters = [ "https://sakompella.cachix.org" ];
-    extra-trusted-public-keys = [
-      "sakompella.cachix.org-1:OjPugcb7pcTP4SjrmPXLV1TdP8v6XvoetfHnigyDtiA="
-    ];
+    bwl.url = "github:ribelo/bwl/adc0c26489b02338330f77c25d0a47924d110cfd";
+    bwl.inputs.nixpkgs.follows = "nixpkgs";
   };
 
   outputs =
     {
       self,
       nixpkgs,
-      blood-nix,
+      bwl,
       ...
     }:
     let
       system = "x86_64-linux";
       pkgs = import nixpkgs { inherit system; };
-      blood = blood-nix.packages.${system}.blood-nightly;
+      blood = bwl.packages.${system}.blood;
     in
     {
       devShells.${system}.default = pkgs.mkShellNoCC {
         hardeningDisable = [ "fortify" ];
+        BLOOD_TOOLCHAIN = "local";
         packages = [
           blood
           pkgs.clang

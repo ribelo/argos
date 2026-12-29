@@ -489,7 +489,7 @@ priv fn ArgosDaemon.on_event(mut d: ArgosDaemon, event: bwl.CompositorEvent, now
     fails { ArgosError }
 {
     match event {
-        .ClientConnected { .. } | .WindowAppIdChanged { .. } => ()
+        .ClientConnected { .. } | .WindowAppIdChanged { .. } | .WindowTagChanged { .. } => ()
         .ClientDisconnected { client } => {
             let _ = d.held_mods.remove(client.raw)
             let _ = d.last_ping_ns.remove(client.raw)
