@@ -400,7 +400,11 @@ pub fn ArgosDaemon.run_until_shutdown(mut d: ArgosDaemon, signals: std.sys.Signa
 pub fn ArgosDaemon.close(move d: ArgosDaemon)
     needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, bwl.SocketIo, bwl.DmabufBackend }
 {
-    for l in d.inputs.live.clone() { revoke_grant(mut d, l, "owner_gone") }
+    // No more compositor steps will drain an already-ended grant's event.
+    for l in d.inputs.live.clone() {
+        let _ = d.compositor.revoke_input_grant(l.engine)
+        finish_grant(mut d, l.engine, "owner_gone")
+    }
     d.record_damage(true)
     let _ = d.flush_journal()
     let ArgosDaemon { config, poller, compositor, spawner, agent_listener, admin_listener, clients, .. } = move d

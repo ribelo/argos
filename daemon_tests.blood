@@ -2337,6 +2337,31 @@ test "daemon input leases: two control connections, silent admission, release an
         step_for(mut d, 30)?
         let next: InputLeaseAcquireReply = viewer_call(mut d, b, "input_lease_acquire", acquire)?.decode_result()?
         assert next.grant_id > again.grant_id
+        // Force a real NotHeld after the first character, before the next tap.
+        for (text, redact, expected) in [("ab", false, "a"), ("Ab", false, "A"), ("Ab", true, "<redacted>")] {
+            let lease = d.inputs.live[0].clone()
+            let ev = LeasedEvent { kind: "type", text: text.clone(), redact }
+            let plan = InputPlan { spec: lease.spec, keys: [], time_ms: 0 }
+            assert compile_input(mut plan, ev, 0, 0)?
+            let steps: Vec<InputPrimitive> = []
+            for step in plan.steps {
+                if step is .Send { input: .Key { key: 48, pressed: true, .. } } { break }
+                steps.push(step.clone())
+            }
+            steps.push(.Send { input: .Key { key: 48, pressed: false, time_ms: 1 } })
+            let tail = EmittedTail {}
+            let reply = InputLeaseBatchReply { applied: 0, total: 1, seq: 0, held: InputHolds {}, released: InputHolds {} }
+            emit_input(mut d.compositor, lease, [steps], mut reply, mut tail)
+            assert reply.applied == 0 && reply.refused is .Some(reason) && reason.reason == "not_held"
+            let request = InputLeaseBatchParams { grant_id: lease.grant_id, events: [ev] }
+            let r = JournalRecorder.new()
+            assert bind_input_ref(mut r.refs, 1, lease.grant_id)
+            let .Some(rec) = input_applied(mut r, 1, lease.owner, request, reply, tail) else { fail std.NotFound {} }
+            let .Action { params_json, .. } = rec.entry else { fail std.NotFound {} }
+            let recorded: RecordedBatch = std.json.decode(params_json)?
+            assert recorded.events.len() == 1 && recorded.events[0].kind == "type"
+            assert recorded.events[0].text == expected && recorded.events[0].redact == redact
+        }
         let short = std.json.encode(InputLeaseRenewParams { grant_id: next.grant_id, ttl_ms: 10 })
         assert error_code(viewer_call(mut d, b, "input_lease_renew", short)?) == 0
         step_for(mut d, 50)?

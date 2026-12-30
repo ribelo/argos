@@ -412,14 +412,43 @@ priv fn append_delivered(mut events: Vec<LeasedEvent>, p: InputLeaseBatchParams,
     }
 }
 
+/// A keyed ASCII character reaches the client on key-down. Replay that
+/// prefix as text, not synthetic Shift transitions. Its own compensations
+/// are implicit in the replayed taps; earlier holds still need their ups.
+priv fn append_type_prefix(mut events: Vec<LeasedEvent>, ev: LeasedEvent, tail: EmittedTail) -> Vec<u32> {
+    let pending: Vec<u32> = []
+    let chars: u64 = 0
+    for input in tail.partial {
+        if input is .Key { key, pressed, .. } {
+            if pressed {
+                pending.push(key)
+                if !is_modifier_key(key) { chars += 1 }
+            } else { pending.retain({ k => k != key }) }
+        }
+    }
+    if chars > 0 {
+        let text = if ev.redact { REDACTED_TEXT } else { ev.text[0..chars].clone() }
+        events.push(LeasedEvent { kind: "type", text, redact: ev.redact })
+    }
+    pending
+}
+
 priv fn input_applied(mut r: JournalRecorder, elapsed: u64, owner: u64, p: InputLeaseBatchParams, reply: InputLeaseBatchReply, tail: EmittedTail) -> Option<JournalRecord> {
     let .Some(lease_ref) = input_reference(r.refs, p.grant_id) else { return .None }
     let events = p.events.slice(0, reply.applied)
     for ev in mut events {
         if ev.redact { ev.text = REDACTED_TEXT }
     }
-    for input in tail.partial { append_delivered(mut events, p, tail, input) }
-    for input in tail.compensation { append_delivered(mut events, p, tail, input) }
+    let pending: Vec<u32> = []
+    if p.events.get_view(reply.applied) is .Some(ev) && ev.kind == "type" && keys_of_text(ev.text).is_some() {
+        pending = append_type_prefix(mut events, ev, tail)
+    } else {
+        for input in tail.partial { append_delivered(mut events, p, tail, input) }
+    }
+    for input in tail.compensation {
+        if input is .Key { key, .. } && pending.contains(key) { continue }
+        append_delivered(mut events, p, tail, input)
+    }
     if events.is_empty() { return .None }
     let params_json = std.json.encode(RecordedBatch { lease_ref, events })
     .Some(r.input_entry(elapsed, owner, .Action { method: "input_lease_batch", params_json }))

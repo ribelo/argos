@@ -13,6 +13,8 @@ Each cell is **A/b counts out of 60 each; drag success left/right**. A dash mean
 
 All four single-seat pairs received exact strings (480/480 taps) with zero wrong-target letters. Chrome lacked both keyboard and pointer on seat1, so acquisition failed with -32012 before typing. No admitted pair showed a wrong-target letter. Editor readback measures saved files: missing output does not distinguish an ignored key from a failed save.
 
+Shipping argos sets desktop_protocols: false. Core wl_data_device clipboard remains available, but primary selection is absent and wl_data_device.start_drag is refused or cancelled. Pointer-only leases cannot clear seat modifiers under bwl. Include keys with the pointer classes when the gesture must start with the lease's own modifier state.
+
 Independent pointer drags here mean implicit grabs. With desktop protocols enabled, an active wl_data_device drag occupies the whole seat: another client's pointer batch can report refused.reason = busy. Retry after the drag ends, accounting for the applied prefix. Leased input does not replace clipboard or primary selection sources. Applications may still change their own selections.
 
 ## Method

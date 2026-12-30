@@ -122,6 +122,8 @@ Use `argos seats` for discovery. The six RPCs below are also MCP tools. Negotiat
 
 Acquire by win_id or handle. Classes: focus, keys, text, motion, buttons, scroll, relative and gestures. Optional region is a half-open x/y/width/height rectangle in root-surface coordinates. Optional batch expect_seq checks freshness before any input. A region ignores damage outside it unless history was lost. Check applied, refused, released and held even on success: emission may stop after an applied prefix. EOF, expiry, unmap and takeover end grants and release holds. Leased typing never writes the clipboard; seat0 does not isolate application-owned selections. Ordinary input cannot override a conflicting grant. Utterance leases retain their existing semantics.
 
+Shipping argos sets desktop_protocols: false. Core wl_data_device clipboard remains available, but primary selection is absent and wl_data_device.start_drag is refused or cancelled. Pointer-only leases cannot clear seat modifiers under bwl. Include keys with the pointer classes when the gesture must start with the lease's own modifier state.
+
 Independent pointer drags here mean implicit grabs. With desktop protocols enabled, an active wl_data_device drag occupies the whole seat: another client's pointer batch can report refused.reason = busy. Retry after the drag ends, accounting for the applied prefix. Leased input does not replace clipboard or primary selection sources. Applications may still change their own selections.
 
 ## Known limitations

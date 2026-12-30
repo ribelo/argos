@@ -1,6 +1,7 @@
 """Black-box input lease tests. Python stdlib only, no host display or toolkit."""
 import json
 import os
+import signal
 import socket
 import struct
 import subprocess
@@ -158,11 +159,26 @@ def run(seats, order):
             traces[i].extend(peers[i].sync())
             assert (7, 3, [30, 48][i], 1) in traces[i] and (8, 3, 272, 0) in traces[i], traces
         if order[0] == 1:
-            boundaries(a, b, peers, banner, seats)
+            boundaries(a, b, peers, banner, seats, proc)
         return traces
 
 
-def isolation(a, b, p):
+def after_poll_delay(proc, client, method, **params):
+    # Hold the daemon in its poll and queue the request before resuming.
+    # The elapsed poll exceeds the TTL, but the client has 250 ms to use it.
+    time.sleep(.005)
+    proc.send_signal(signal.SIGSTOP)
+    try:
+        os.waitpid(proc.pid, os.WUNTRACED)
+        time.sleep(.4)
+        req = dict(jsonrpc='2.0', id=1, method=method, params=dict(params, ttl_ms=250))
+        client.sock.sendall(json.dumps(req).encode() + bytes([10]))
+    finally:
+        proc.send_signal(signal.SIGCONT)
+    return json.loads(client.stream.readline())['result']
+
+
+def isolation(a, b, p, proc):
     # Use a valid keyboard serial and two distinct selection sources.
     a('key', win_id=1, key='Shift', action='down')
     p.sync()
@@ -181,8 +197,16 @@ def isolation(a, b, p):
     p.sync()
     assert p.selected == {manager+1 for manager, _ in managers} and not p.cancelled, (p.selected, p.cancelled)
     # Idle long enough for a stale pre-poll clock to consume the entire TTL.
-    time.sleep(.045)
-    g = a.acquire(1, ttl_ms=30)
+    g = after_poll_delay(proc, a, 'input_lease_acquire', win_id=1,
+                         classes=['keys', 'buttons', 'motion'])['grant_id']
+    assert a.batch(g, pointer('click'))['applied'] == 1
+    trace = p.sync()
+    press = trace.index((8, 3, 272, 1))
+    masks = [ev[2] for ev in trace[:press] if ev[:2] == (7, 4)]
+    assert masks and masks[-1] == 0, trace
+    a.release(g)
+    p.sync()
+    g = a.acquire(1)
     assert a.batch(g, key('a'))['applied'] == 1
     trace = p.sync()
     masks = [ev[2] for ev in trace[:trace.index((7, 3, 30, 1))] if ev[:2] == (7, 4)]
@@ -191,8 +215,7 @@ def isolation(a, b, p):
     a('key', win_id=1, key='Shift', action='up')
     p.sync()
     g = a.acquire(1, ttl_ms=2000)
-    time.sleep(.045)
-    a('input_lease_renew', grant_id=g, ttl_ms=30)
+    after_poll_delay(proc, a, 'input_lease_renew', grant_id=g)
     # A key-only grant cannot deliver supplementary characters. Never paste instead.
     assert a.batch(g, dict(kind='type', text='🙂'))['refused']['reason'] == 'no_text_sink'
     assert a.batch(g, dict(kind='type', text='Aλ'), dict(pointer('drag'), to_x=60, to_y=20))['applied'] == 2
@@ -215,11 +238,11 @@ def isolation(a, b, p):
     p.sync()
 
 
-def boundaries(a, b, peers, banner, seats):
+def boundaries(a, b, peers, banner, seats, proc):
     p, q = peers
     admin = Control(banner['admin_socket'])
     if seats == 1:
-        isolation(a, b, p)
+        isolation(a, b, p, proc)
         q.sync()
     if seats == 2:
         a.acquire(1, seat=1, error=-32012)

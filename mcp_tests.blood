@@ -707,6 +707,10 @@ test "mcp live: the program starts, drives and ends a session over its standard 
                     // The guest owns the grant across calls, not the server sharing its daemon.
                     let acquire = "{$win,\"classes\":[\"keys\"]}"
                     let grant: InputLeaseAcquireReply = mcp_result(mut guest, "input_lease_acquire", acquire)?
+                    let conflict = mcp_ask(mut server, tool_call_line("input_lease_acquire", acquire))?
+                    assert is_tool_error(conflict) && conflict.contains(r#""holder":"other""#)
+                    assert conflict.contains(r#""free_seats":[]"#) && conflict.contains(r#""with":"input_lease""#)
+                    assert conflict.contains(r#"\"holder\":\"other\""#) && conflict.contains(r#"\"free_seats\":[]"#)
                     let seats: SeatsReply = mcp_result(mut guest, "seats", "{}")?
                     assert seats.seats[0].mine
                     let g = grant.grant_id

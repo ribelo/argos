@@ -607,9 +607,9 @@ priv fn run_mcp_tool(config: McpServerConfig, name: str, args: str) -> mcp.Tool.
         call_mcp_tool(config, name, args)?
     } catch {
         McpToolError { code, message, data } => {
-            let result = mcp.Tool.Result.error(message.clone())
             let raw = data ?? "null"
             let text = "{\"code\":$code,\"message\":${std.json.encode(message)},\"data\":$raw}"
+            let result = mcp.Tool.Result.error(text.clone())
             result.structured = try mcp.JsonObject.parse(text)
             result
         }
@@ -1107,10 +1107,10 @@ priv fn key_name(key: str) -> str {
         "down" => "Down"
         "left" => "Left"
         "right" => "Right"
-        "ctrl" => "Ctrl"
+        "ctrl" | "control" => "Ctrl"
         "shift" => "Shift"
         "alt" => "Alt"
-        "super" => "Super"
+        "super" | "meta" => "Super"
         _ => if key.len() > 1 && lower.byte(0) == 'f' { "F${key[1..key.len()]}" } else { key.clone() }
     }
 }

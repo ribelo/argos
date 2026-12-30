@@ -430,7 +430,7 @@ priv fn admit_input_batch(
             bytes += ev.text.len()
             if bytes > MAX_BATCH_TEXT || ev.text.contains("\0") { fail .InvalidParams { detail: "invalid batch text" } }
         }
-        if reset && (ev.kind is "key" | "type" || !ev.mods.is_empty()) {
+        if reset && (ev.kind is "key" | "type" | "pointer" || !ev.mods.is_empty()) {
             plan.publish_modifiers()
             reset = false
         }
