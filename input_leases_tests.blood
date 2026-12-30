@@ -1,0 +1,177 @@
+namespace argos
+
+priv fn test_input_spec() -> bwl.InputGrantSpec {
+    bwl.InputGrantSpec {
+        world: bwl.DEFAULT_WORLD, seat: bwl.PRIMARY_SEAT, root: bwl.SurfaceId { raw: 3 },
+        classes: bwl.InputClasses { keys: true, motion: true, buttons: true },
+    }
+}
+
+priv fn test_input_lease(mut t: InputLeaseTable, mut ids: UtteranceLeaseTable, owner: u64) -> InputLease {
+    let engine = bwl.InputGrantId { raw: ids.next_id + 70 }
+    grant_input(mut t, mut ids, owner, engine, WinId { raw: 2 }, bwl.ClientId { raw: 1 }, test_input_spec())
+}
+
+test "input lease: shared id space, foreign tokens and read EOF" {
+    let t = InputLeaseTable {}
+    let ids = UtteranceLeaseTable {}
+    let first = test_input_lease(mut t, mut ids, 51)
+    let voice = grant_test_lease(mut ids, 7, 100, 1)?
+    let second = test_input_lease(mut t, mut ids, 52)
+    assert first.grant_id < voice && voice < second.grant_id
+    assert ids.index(first.grant_id).is_none()
+    assert (try owned_input(t, 52, first.grant_id)).err() == (try owned_input(t, 52, 999)).err()
+    assert disconnect_input(mut t, 51).len() == 1 && disconnect_input(mut t, 51).is_empty()
+    assert end_input(mut t, first.engine, "revoked").is_none()
+    assert owned_input(t, 52, second.grant_id)?.engine == second.engine
+}
+
+test "input lease: owner-local bounded cursors and one end reason" {
+    let t = InputLeaseTable {}
+    let ids = UtteranceLeaseTable {}
+    let a = test_input_lease(mut t, mut ids, 51)
+    assert end_input(mut t, a.engine, input_end_reason(.Expired)).is_some()
+    assert end_input(mut t, a.engine, "target_gone").is_none()
+    for _ in 0..100 {
+        let b = test_input_lease(mut t, mut ids, 52)
+        assert end_input(mut t, b.engine, "released").is_some()
+    }
+    assert input_events(t, 52, 0).events.len() == 64 && input_events(t, 52, 99).events.len() == 1
+    assert input_events(t, 51, 0).events[0].reason == "expired" && input_events(t, 51, 1).events.is_empty()
+    assert (try owned_input(t, 51, a.grant_id)).err() == .Some(.LeaseEnded { reason: "expired" })
+    assert disconnect_input(mut t, 51).is_empty() && input_events(t, 51, 0).cursor == 0
+}
+
+test "input lease: journal references are local, retired and never reused" {
+    let refs = InputLeaseRefs {}
+    assert bind_input_ref(mut refs, 4, 91) && bind_input_ref(mut refs, 8, 92)
+    assert !bind_input_ref(mut refs, 9, 91) && !bind_input_ref(mut refs, 4, 93)
+    assert input_reference(refs, 92) == .Some(8) && resolve_input_ref(refs, 4) == .Some(91)
+    assert finish_input_ref(mut refs, 4) == .Some(91) && resolve_input_ref(refs, 4).is_none()
+    assert !bind_input_ref(mut refs, 4, 93) && resolve_input_ref(refs, 8) == .Some(92)
+}
+
+test "input lease: strict wire, resolved region and typed missing bindings" {
+    let p = std.json.decode<InputLeaseAcquireParams>(r#"{"handle":"amber","seat":1,"classes":["keys","buttons"],"region":{"x":-4,"y":0,"width":8,"height":7}}"#)?
+    let spec = input_scope(p, bwl.SurfaceId { raw: 3 })?
+    assert input_route(p.seat) == "real_seat" && input_route(0) == "spoofed"
+    assert spec.r#region is .Some(r) && r.x == -4
+    let b = bwl.SeatBindings { pointer: true }
+    let error = InputLeaseError.NotBound { seat: 1, missing: ["keyboard"] }
+    assert (try check_input_bindings(spec, b)).err() == .Some(error.clone())
+    assert input_rpc_error(error).code == -32012
+    assert (try std.json.decode<InputLeaseBatchParams>(r#"{"grant_id":1,"events":[{"kind":"key","expect_seq":2}]}"#)).is_err()
+    assert (try std.json.decode<InputLeaseReleaseParams>(r#"{"grant_id":1,"owner":51}"#)).is_err()
+    let bad = InputLeaseAcquireParams { win_id: .Some(8), ..p.clone() }
+    assert (try input_scope(bad, spec.root)).is_err()
+    let overflow = InputRegion { x: std.i32.MAX, y: 1, width: 1, height: 1 }
+    assert (try input_scope(InputLeaseAcquireParams { r#region: .Some(overflow), ..p.clone() }, spec.root)).is_err()
+}
+
+test "input lease: utterance exclusion and legacy sibling guard follow focus domains" {
+    let t = InputLeaseTable {}
+    let ids = UtteranceLeaseTable {}
+    let l = test_input_lease(mut t, mut ids, 51)
+    let sibling = bwl.SurfaceId { raw: 7 }
+    let other = bwl.ClientId { raw: 8 }
+    let keys = bwl.InputClasses { keys: true }
+    assert excludes_utterance(l.spec, l.client, sibling, l.client)
+    assert !excludes_utterance(l.spec, l.client, sibling, other)
+    let s = bwl.InputGrantSpec { seat: bwl.SeatId { raw: 1 }, ..l.spec }
+    assert !excludes_utterance(s, l.client, sibling, l.client) && excludes_utterance(s, l.client, s.root, l.client)
+    let pointer = bwl.InputGrantSpec { classes: bwl.InputClasses { buttons: true }, ..l.spec }
+    assert !excludes_utterance(pointer, l.client, l.spec.root, l.client)
+    assert (try guard_input(t, l.win_id, sibling, l.client, keys)).is_err()
+    guard_input(t, l.win_id, sibling, other, keys)?
+}
+
+test "input lease: regional freshness rejects intersections, unknown damage, gaps and overflow" {
+    let bounds: Option<bwl.Rect> = .Some(bwl.Rect { x: -3, y: -3, width: 7, height: 7 })
+    let edge = DamageRect { x: 4, y: 0, width: 2, height: 1 }
+    let outside = DamageEntry { seq: 4, rects: [edge] }
+    let inside = DamageEntry { seq: 5, rects: [DamageRect { x: 3, ..edge }] }
+    assert input_fresh(bounds, [outside.clone()], 3, 4) && !input_fresh(.None, [outside.clone()], 3, 4)
+    assert !input_fresh(bounds, [outside.clone(), inside], 3, 5)
+    assert !input_fresh(bounds, [outside.clone()], 2, 4) && !input_fresh(bounds, [outside.clone()], 3, 5)
+    assert !input_fresh(bounds, [DamageEntry { seq: 4, rects: [] }], 3, 4)
+    assert !input_fresh(bounds, [], 5, 4) && input_fresh(.None, [], 4, 4)
+}
+
+priv fn test_snapshot(l: InputLease) -> bwl.InputGrantSnapshot {
+    bwl.InputGrantSnapshot {
+        id: l.engine, world: l.spec.world, seat: l.spec.seat, root: l.spec.root, classes: l.spec.classes,
+        r#region: l.spec.r#region, deadline_ms: .None, held_keys: [], held_buttons: [],
+    }
+}
+
+test "input lease: stale or locked batch has no plan, expiry gap has no guessed reason" {
+    let t = InputLeaseTable {}
+    let ids = UtteranceLeaseTable {}
+    let l = test_input_lease(mut t, mut ids, 51)
+    let p = InputLeaseBatchParams { grant_id: l.grant_id, expect_seq: .Some(4), events: [LeasedEvent { kind: "key", key: "a" }] }
+    let live: Option<bwl.InputGrantSnapshot> = .Some(test_snapshot(l))
+    let control = TakeoverState.new()
+    let stale = try admit_input_batch(t, 51, p, live, control, 5, [], 0, 0, 0)
+    assert stale.err() == .Some(.Stale { win_id: 2, expected_seq: 4, seq: 5 })
+    assert admit_input_batch(t, 51, p, .None, control, 4, [], 0, 0, 0)? is .Refused { index, reason } && index == 0 && reason == "ended"
+    assert (try admit_input_batch(t, 52, p, live, control, 4, [], 0, 0, 0)).is_err()
+    control.session_locked = true
+    assert (try admit_input_batch(t, 51, p, live, control, 4, [], 0, 0, 0)).is_err()
+}
+
+test "input lease: drag checked after shot shift, fifth step outside rejects earlier key too" {
+    let t = InputLeaseTable {}
+    let ids = UtteranceLeaseTable {}
+    let spec = test_input_spec()
+    spec.r#region = .Some(bwl.Rect { x: 0, y: 0, width: 5, height: 4 })
+    let l = grant_input(mut t, mut ids, 3, bwl.InputGrantId { raw: 71 }, WinId { raw: 2 }, bwl.ClientId { raw: 1 }, spec)
+    let live: Option<bwl.InputGrantSnapshot> = .Some(test_snapshot(l))
+    let drag = LeasedEvent { kind: "pointer", pointer_kind: "drag", x: 2.0, to_x: .Some(10.0), to_y: .Some(0.0) }
+    let p = InputLeaseBatchParams { grant_id: l.grant_id, events: [LeasedEvent { kind: "key", key: "a" }, drag] }
+    let control = TakeoverState.new()
+    assert (try admit_input_batch(t, 3, p, live, control, 1, [], -2, 0, 8)).is_err()
+    p.events[1].to_x = .Some(6.0)
+    assert (try admit_input_batch(t, 3, p, live, control, 1, [], 0, 0, 8)).is_err()
+    let admission = admit_input_batch(t, 3, p, live, control, 1, [], -2, 0, 8)?
+    assert admission is .Ready { batches } && batches[0].len() == 2 && batches[1].len() == 10
+}
+
+test "input lease: click restores prior shift, additional Ctrl press and release require keys" {
+    let plan = InputPlan { spec: test_input_spec(), keys: [42], time_ms: 0 }
+    let click = LeasedEvent { kind: "pointer", mods: ["Ctrl", "Shift"] }
+    assert compile_input(mut plan, click, 0, 0)?
+    assert plan.steps.len() == 6 && plan.keys == [42]
+    plan.spec.classes.keys = false
+    assert (try compile_input(mut plan, click, 0, 0)).is_err()
+    assert (try compile_input(mut plan, LeasedEvent { kind: "key", key: "x" }, 0, 0)).is_err()
+    assert (try compile_input(mut plan, LeasedEvent { kind: "pointer", x: 1.0e20 }, 0, 0)).is_err()
+}
+
+test "input lease: Unicode keymap only on idle seat0, text input or refusal elsewhere" {
+    let plan = InputPlan { spec: test_input_spec(), keys: [], time_ms: 0 }
+    let letter = LeasedEvent { kind: "type", text: "Ż" }
+    assert compile_input(mut plan, letter, 0, 0)? && plan.steps[0] is .UnicodeKeymap { .. }
+    plan.steps.clear()
+    assert compile_input(mut plan, LeasedEvent { kind: "key", key: "Shift", action: "down" }, 0, 0)?
+    assert !compile_input(mut plan, letter, 0, 0)?
+    assert compile_input(mut plan, LeasedEvent { kind: "key", key: "Shift", action: "up" }, 0, 0)?
+    plan.spec.seat = bwl.SeatId { raw: 1 }
+    plan.steps.clear()
+    assert !compile_input(mut plan, letter, 0, 0)? && plan.steps.is_empty()
+    plan.spec.classes.text = true
+    assert compile_input(mut plan, letter, 0, 0)? && plan.steps[0] is .Send { input: .Text { .. } }
+    assert !compile_input(mut plan, LeasedEvent { kind: "type", text: "🚀\n" }, 0, 0)?
+}
+
+test "input lease: relative and gesture scopes need an absolute class and specialized bindings" {
+    let root = bwl.SurfaceId { raw: 3 }
+    let p = InputLeaseAcquireParams { win_id: .Some(1), classes: ["relative", "gestures"] }
+    assert (try input_scope(p, root)).is_err()
+    p.classes.push("motion")
+    let spec = input_scope(p, root)?
+    assert (try check_input_bindings(spec, bwl.SeatBindings { pointer: true })).is_err()
+    let plan = InputPlan { spec, time_ms: 10, keys: [] }
+    assert compile_input(mut plan, LeasedEvent { kind: "relative", dx: 1.5 }, 0, 0)?
+    assert compile_input(mut plan, LeasedEvent { kind: "gesture", gesture: "hold_begin", fingers: 3 }, 0, 0)?
+    assert plan.steps[0] is .Send { input: .RelativeMotion { .. } } && plan.steps[1] is .Send { input: .Gesture { .. } }
+}

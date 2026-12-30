@@ -256,8 +256,9 @@ pub fn ArgosDaemon.start(config: DaemonConfig) -> ArgosDaemon
         e => fail io_error("listen on '${paths.wayland_socket}'", e)
     }
     errdefer bwl.Compositor.close(move compositor, mut poller)
-    if config.seat_probe {
-        let secondary = bwl.SeatConfig { id: bwl.SeatId { raw: 1 }, name: "seat1" }
+    let seats = if config.seat_probe { 2 } else { config.seats }
+    for raw in 1..seats {
+        let secondary = bwl.SeatConfig { id: bwl.SeatId { raw }, name: "seat$raw" }
         compositor.add_seat(bwl.DEFAULT_WORLD, secondary) catch { e => fail compositor_error(0, e) }
     }
     let agent_listener = listen_control(paths.rpc_socket, AGENT_LISTENER_TOKEN, mut poller)?
@@ -516,6 +517,7 @@ priv fn ArgosDaemon.on_event(mut d: ArgosDaemon, event: bwl.CompositorEvent, now
                 d.fit_tile(window)
             }
         }
+        .InputGrantEnded { .. } => ()
         .External { event: ready } => d.on_rpc_ready(ready)
     }
 }

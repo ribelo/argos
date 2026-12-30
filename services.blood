@@ -61,3 +61,15 @@ pub service ProcessSpawner {
     fn spawn(params: SpawnParams) -> SpawnResult fails { ArgosError }
     fn terminate_all() fails { ArgosError }
 }
+
+/// The backend is bound to the calling connection. Replay binds its own
+/// connection and resolves journal references before invoking this service.
+/// Unlike WindowBackend, an emission-time refusal is a successful batch reply.
+pub service InputLeaseBackend {
+    fn seats(params: SeatsParams) -> SeatsReply fails { AgentWmError }
+    fn acquire(params: InputLeaseAcquireParams) -> InputLeaseAcquireReply fails { AgentWmError, InputLeaseError }
+    fn renew(params: InputLeaseRenewParams) -> InputLeaseRenewReply fails { InputLeaseError }
+    fn batch(params: InputLeaseBatchParams) -> InputLeaseBatchReply fails { InputLeaseError }
+    fn release(params: InputLeaseReleaseParams) -> InputLeaseReleaseReply fails { InputLeaseError }
+    fn events(params: InputLeaseEventsParams) -> InputLeaseEventsReply
+}

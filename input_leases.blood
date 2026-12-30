@@ -1,0 +1,638 @@
+/// Agent-WM seats.v1 and input_lease.v1. The connection token comes from the
+/// transport, never params. Only the daemon translates grant_id to a bwl id.
+namespace argos
+
+pub const INPUT_CAPABILITIES: [str; 2] = ["seats.v1", "input_lease.v1"]
+pub const INPUT_LEASE_OWNER: str = "connection"
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct SeatsParams { pub world_id: Option<u64> = .None }
+
+@derive(std.Json)
+pub struct AgentSeat {
+    pub seat: u32
+    pub name: str
+    pub primary: bool
+    pub mine: bool
+}
+
+@derive(std.Json)
+pub struct SeatsReply {
+    pub world_id: u64
+    pub focus_policy: str
+    pub seats: Vec<AgentSeat>
+}
+
+@derive(Copy, std.Json, std.Eq, std.Show)
+@std.Json(deny_unknown_fields)
+pub struct InputRegion {
+    pub x: i32
+    pub y: i32
+    pub width: i32
+    pub height: i32
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct InputLeaseAcquireParams {
+    pub win_id: Option<u64> = .None
+    pub handle: Option<str> = .None
+    pub seat: u32 = 0
+    pub classes: Vec<str>
+    /// Half-open in root-surface coordinates, independent of shot origins.
+    pub r#region: Option<InputRegion> = .None
+    pub ttl_ms: Option<u32> = .None
+}
+
+@derive(Copy, std.Json)
+pub struct InputBindings {
+    pub keyboard: bool
+    pub pointer: bool
+    pub text_input: bool
+}
+
+@derive(std.Json)
+pub struct InputLeaseAcquireReply {
+    pub grant_id: u64
+    pub win_id: u64
+    pub handle: str
+    pub seat: u32
+    pub route: str
+    pub classes: Vec<str>
+    pub r#region: Option<InputRegion>
+    pub ttl_ms: Option<u32>
+    pub bound: InputBindings
+    pub seq: u64
+}
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct InputLeaseRenewParams {
+    pub grant_id: u64
+    pub ttl_ms: u32
+}
+
+@derive(Copy, std.Json)
+pub struct InputLeaseRenewReply {
+    pub grant_id: u64
+    pub ttl_ms: u32
+}
+
+/// The legacy batch event vocabulary, but no per-event freshness or routing.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct LeasedEvent {
+    pub kind: str
+    pub text: str = ""
+    pub redact: bool = false
+    pub key: str = ""
+    pub mods: Vec<str> = []
+    pub action: str = "tap"
+    pub pointer_kind: str = "click"
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub button: str = "left"
+    pub clicks: u32 = 1
+    pub to_x: Option<f64> = .None
+    pub to_y: Option<f64> = .None
+    pub dx: f64 = 0.0
+    pub dy: f64 = 0.0
+    pub gesture: str = ""
+    pub fingers: u32 = 0
+    pub scale: f64 = 1.0
+    pub rotation: f64 = 0.0
+    pub cancelled: bool = false
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct InputLeaseBatchParams {
+    pub grant_id: u64
+    pub expect_seq: Option<u64> = .None
+    pub events: Vec<LeasedEvent>
+}
+
+@derive(std.Json)
+pub struct InputHolds {
+    pub keys: Vec<u32> = []
+    pub buttons: Vec<u32> = []
+}
+
+@derive(std.Json)
+pub struct InputRefusal {
+    pub index: u64
+    pub reason: str
+}
+
+@derive(std.Json)
+pub struct InputLeaseBatchReply {
+    pub applied: u64
+    pub total: u64
+    pub refused: Option<InputRefusal> = .None
+    pub released: InputHolds
+    pub held: InputHolds
+    pub seq: u64
+}
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct InputLeaseReleaseParams { pub grant_id: u64 }
+
+@derive(std.Json)
+pub struct InputLeaseReleaseReply { pub released: InputHolds }
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct InputLeaseEventsParams { pub after: u64 = 0 }
+
+@derive(std.Json)
+pub struct InputLeaseEnded {
+    pub cursor: u64
+    pub grant_id: u64
+    pub win_id: u64
+    pub reason: str
+}
+
+@derive(std.Json)
+pub struct InputLeaseEventsReply {
+    pub cursor: u64
+    pub events: Vec<InputLeaseEnded>
+}
+
+/// Error replies guarantee no emission. An emission-time refusal, including
+/// a vanished grant awaiting its end event, belongs in InputLeaseBatchReply.
+@derive(std.Json, std.Eq, std.Show)
+pub enum InputLeaseError {
+    InvalidParams { detail: str }
+    LeaseConflict { with: str, holder: str, free_seats: Vec<u32> }
+    LeaseEnded { reason: str }
+    Stale { win_id: u64, expected_seq: u64, seq: u64 }
+    NotLeasable { reason: str }
+    NotBound { seat: u32, missing: Vec<str> }
+    Leased { win_id: u64 }
+}
+
+priv fn input_rpc_error(e: InputLeaseError) -> jsonrpc.RpcError {
+    let (code, message): (i32, str) = match e {
+        .InvalidParams { detail } => (jsonrpc.ERR_INVALID_PARAMS, "invalid params: $detail")
+        .LeaseConflict { .. } => (-32008, "lease conflict")
+        .LeaseEnded { .. } => (-32009, "lease ended")
+        .Stale { .. } => (-32010, "stale input target")
+        .NotLeasable { .. } => (-32011, "target cannot be leased")
+        .NotBound { .. } => (-32012, "missing seat bindings")
+        .Leased { .. } => (-32013, "input is leased")
+    }
+    jsonrpc.RpcError.with_data(code, message, e)
+}
+
+priv fn input_route(seat: u32) -> str {
+    if seat == 0 { "spoofed" } else { "real_seat" }
+}
+
+priv fn input_scope(p: InputLeaseAcquireParams, root: bwl.SurfaceId) -> bwl.InputGrantSpec fails { InputLeaseError } {
+    if p.win_id.is_some() == p.handle.is_some() || p.handle == .Some("") {
+        fail .InvalidParams { detail: "name one win_id or handle" }
+    }
+    if p.ttl_ms == .Some(0) || p.classes.is_empty() {
+        fail .InvalidParams { detail: "need classes and a positive ttl_ms if supplied" }
+    }
+    let classes = bwl.InputClasses {}
+    for name in p.classes {
+        match name {
+            "focus" => classes.focus = true
+            "keys" => classes.keys = true
+            "text" => classes.text = true
+            "motion" => classes.motion = true
+            "buttons" => classes.buttons = true
+            "scroll" => classes.scroll = true
+            "relative" => classes.relative = true
+            "gestures" => classes.gestures = true
+            _ => fail .InvalidParams { detail: "unknown input class '$name'" }
+        }
+    }
+    if (classes.relative || classes.gestures) && !(classes.motion || classes.buttons || classes.scroll) {
+        fail .InvalidParams { detail: "relative motion and gestures need an absolute pointer class" }
+    }
+    let bounds: Option<bwl.Rect> = .None
+    if p.r#region is .Some(r) {
+        if r.width <= 0 || r.height <= 0 || r.x > std.i32.MAX - r.width || r.y > std.i32.MAX - r.height {
+            fail .InvalidParams { detail: "invalid input region" }
+        }
+        bounds = .Some(bwl.Rect { x: r.x, y: r.y, width: r.width, height: r.height })
+    }
+    bwl.InputGrantSpec {
+        world: bwl.DEFAULT_WORLD, seat: bwl.SeatId { raw: p.seat }, root, classes, r#region: bounds, ttl_ms: p.ttl_ms,
+    }
+}
+
+priv fn check_input_bindings(spec: bwl.InputGrantSpec, b: bwl.SeatBindings) -> InputBindings fails { InputLeaseError } {
+    let c = spec.classes
+    let missing: Vec<str> = []
+    if (c.focus || c.keys) && !b.keyboard { missing.push("keyboard") }
+    if c.text && !b.text_input { missing.push("text_input") }
+    if input_pointer(c) && !b.pointer { missing.push("pointer") }
+    if c.relative && !b.relative_pointer { missing.push("relative_pointer") }
+    if c.gestures && !b.pointer_gestures { missing.push("pointer_gestures") }
+    if !missing.is_empty() { fail .NotBound { seat: spec.seat.raw, missing } }
+    InputBindings { keyboard: b.keyboard, pointer: b.pointer, text_input: b.text_input }
+}
+
+priv fn input_keyboard(c: bwl.InputClasses) -> bool { c.focus || c.keys || c.text }
+priv fn input_pointer(c: bwl.InputClasses) -> bool { c.motion || c.buttons || c.scroll || c.relative || c.gestures }
+
+pub struct InputLease {
+    pub grant_id: u64
+    pub owner: u64
+    pub engine: bwl.InputGrantId
+    pub win_id: WinId
+    pub client: bwl.ClientId
+    pub spec: bwl.InputGrantSpec
+}
+
+/// The two lease families share the session's existing UtteranceLeaseTable.next_id.
+/// Only bwl owns deadlines and held state. Never mirror either in this table.
+pub struct InputLeaseTable {
+    pub live: Vec<InputLease> = []
+    priv ended: Map<u64, Vec<InputLeaseEnded>> = Map.new()
+}
+
+priv fn grant_input(
+    mut t: InputLeaseTable, mut ids: UtteranceLeaseTable, owner: u64, engine: bwl.InputGrantId,
+    win_id: WinId, client: bwl.ClientId, spec: bwl.InputGrantSpec,
+) -> InputLease {
+    let lease = InputLease { grant_id: ids.next_id, owner, engine, win_id, client, spec }
+    ids.next_id += 1
+    t.live.push(lease.clone())
+    lease
+}
+
+priv fn owned_input(t: InputLeaseTable, owner: u64, grant_id: u64) -> InputLease fails { InputLeaseError } {
+    for l in t.live {
+        if l.owner == owner && l.grant_id == grant_id { return l.clone() }
+    }
+    if t.ended.get_view(owner) is .Some(events) {
+        for e in events {
+            if e.grant_id == grant_id { fail .LeaseEnded { reason: e.reason.clone() } }
+        }
+    }
+    fail .LeaseEnded { reason: "ended" }
+}
+
+/// First reason wins even if unmap and InputGrantEnded arrive in either order.
+priv fn end_input(mut t: InputLeaseTable, engine: bwl.InputGrantId, reason: str) -> Option<InputLease> {
+    let .Some(i) = t.live.find_index({ l => l.engine == engine }) else { return .None }
+    let .Some(l) = t.live.try_remove(i) else { return .None }
+    let events = t.ended.remove(l.owner) ?? []
+    let cursor = if events.is_empty() { 1 } else { events[events.len() - 1].cursor + 1 }
+    if events.len() == LEASE_MAX_ENDED_EVENTS { let _ = events.try_remove(0) }
+    events.push(InputLeaseEnded { cursor, grant_id: l.grant_id, win_id: l.win_id.raw, reason: reason.clone() })
+    t.ended.insert(l.owner, move events)
+    .Some(l)
+}
+
+priv fn input_events(t: InputLeaseTable, owner: u64, after: u64) -> InputLeaseEventsReply {
+    let .Some(history) = t.ended.get_view(owner) else { return InputLeaseEventsReply { cursor: 0, events: [] } }
+    InputLeaseEventsReply {
+        cursor: history[history.len() - 1].cursor,
+        events: [e.clone() for e in history if e.cursor > after],
+    }
+}
+
+/// On read-EOF, return exactly the grants to revoke and journal as owner_gone.
+priv fn disconnect_input(mut t: InputLeaseTable, owner: u64) -> Vec<InputLease> {
+    let gone = [l.clone() for l in t.live if l.owner == owner]
+    t.live.retain({ l => l.owner != owner })
+    let _ = t.ended.remove(owner)
+    gone
+}
+
+priv fn input_end_reason(reason: bwl.InputGrantEnd) -> str {
+    match reason {
+        .Revoked => "revoked"
+        .Expired => "expired"
+        .TargetGone => "target_gone"
+        .ClientGone => "client_gone"
+        .ClientRehomed => "client_rehomed"
+        .SeatRemoved => "seat_removed"
+        .WorldRemoved => "world_removed"
+    }
+}
+
+/// An utterance takes the primary keyboard domain, not the pointer.
+priv fn excludes_utterance(spec: bwl.InputGrantSpec, client: bwl.ClientId, root: bwl.SurfaceId, target: bwl.ClientId) -> bool {
+    input_keyboard(spec.classes) && (spec.root == root || spec.seat == bwl.PRIMARY_SEAT && client == target)
+}
+
+priv fn guard_input(t: InputLeaseTable, win_id: WinId, root: bwl.SurfaceId, client: bwl.ClientId, classes: bwl.InputClasses)
+    fails { InputLeaseError }
+{
+    for l in t.live {
+        let same_domain = l.spec.root == root || l.spec.seat == bwl.PRIMARY_SEAT && l.client == client
+        if same_domain && (input_keyboard(classes) && input_keyboard(l.spec.classes) || input_pointer(classes) && input_pointer(l.spec.classes)) {
+            fail .Leased { win_id: win_id.raw }
+        }
+    }
+}
+
+/// Unknown damage, log gaps, and future sequences all fail closed. Adjacent
+/// regions sharing only an edge never invalidate each other.
+priv fn input_fresh(bounds: Option<bwl.Rect>, log: [DamageEntry], expected: u64, seq: u64) -> bool {
+    if expected == seq { return true }
+    if expected > seq { return false }
+    let .Some(r) = bounds else { return false }
+    let seen = expected
+    for entry in log {
+        if entry.seq <= expected { continue }
+        if entry.seq > seq || entry.seq != seen + 1 || entry.rects.is_empty() { return false }
+        for d in entry.rects {
+            if d.x < r.x + r.width && d.y < r.y + r.height
+                && d.x.to_i64() + d.width.to_i64() > r.x.to_i64() && d.y.to_i64() + d.height.to_i64() > r.y.to_i64() {
+                return false
+            }
+        }
+        seen = entry.seq
+    }
+    seen == seq
+}
+
+/// Acquisition record sequence numbers are the only journal identities.
+/// Recording looks up by grant, replay by reference. Never use an unmapped id.
+pub struct InputLeaseRefs {
+    priv active: Map<u64, u64> = Map.new()
+    priv last: u64 = 0
+}
+
+priv fn bind_input_ref(mut refs: InputLeaseRefs, lease_ref: u64, grant_id: u64) -> bool {
+    if lease_ref <= refs.last || grant_id == 0 || input_reference(refs, grant_id).is_some() { return false }
+    refs.last = lease_ref
+    refs.active.insert(lease_ref, grant_id)
+    true
+}
+
+priv fn input_reference(refs: InputLeaseRefs, grant_id: u64) -> Option<u64> {
+    for key in refs.active.keys_view() {
+        if refs.active.lookup(key) == .Some(grant_id) { return .Some(key) }
+    }
+    .None
+}
+
+priv fn resolve_input_ref(refs: InputLeaseRefs, lease_ref: u64) -> Option<u64> { refs.active.lookup(lease_ref) }
+priv fn finish_input_ref(mut refs: InputLeaseRefs, lease_ref: u64) -> Option<u64> { refs.active.remove(lease_ref) }
+
+/// One vector per source event preserves the refusal index even when a drag,
+/// chord or Unicode chunk expands into many sends. Only Ready may be emitted.
+pub enum InputPrimitive {
+    Send { input: bwl.SeatInput }
+    UnicodeKeymap { codepoints: Vec<u32> }
+}
+
+pub enum InputAdmission {
+    Ready { batches: Vec<Vec<InputPrimitive>> }
+    Refused { index: u64, reason: str }
+}
+
+priv struct InputPlan {
+    spec: bwl.InputGrantSpec
+    keys: Vec<u32>
+    time_ms: u32
+    steps: Vec<InputPrimitive> = []
+}
+
+/// Use one snapshot and one damage sequence for the entire dispatch, with no
+/// poll between admission and emission. bwl may already have ended the grant
+/// before delivering InputGrantEnded; report the gap without guessing why.
+priv fn admit_input_batch(
+    t: InputLeaseTable, owner: u64, p: InputLeaseBatchParams, snapshot: Option<bwl.InputGrantSnapshot>,
+    takeover: TakeoverState, seq: u64, log: [DamageEntry], origin_x: i32, origin_y: i32, time_ms: u32,
+) -> InputAdmission fails { InputLeaseError } {
+    let lease = owned_input(t, owner, p.grant_id)?
+    let .Some(s) = snapshot else { return .Refused { index: 0, reason: "ended" } }
+    if s.id != lease.engine || s.root != lease.spec.root || s.world != lease.spec.world || s.seat != lease.spec.seat {
+        fail .LeaseEnded { reason: "ended" }
+    }
+    if takeover.is_locked(lease.win_id) {
+        fail .NotLeasable { reason: if takeover.session_locked { "session_locked" } else { "blocked" } }
+    }
+    if p.expect_seq is .Some(expected_seq) && !input_fresh(lease.spec.r#region, log, expected_seq, seq) {
+        fail .Stale { win_id: lease.win_id.raw, expected_seq, seq }
+    }
+    if p.events.is_empty() || p.events.len() > MAX_BATCH_EVENTS {
+        fail .InvalidParams { detail: "expected 1 to $MAX_BATCH_EVENTS events" }
+    }
+    let plan = InputPlan { spec: lease.spec, keys: s.held_keys.clone(), time_ms }
+    let batches: Vec<Vec<InputPrimitive>> = []
+    let bytes: u64 = 0
+    for index in 0..p.events.len() {
+        let ev = p.events[index]
+        if ev.kind == "type" {
+            bytes += ev.text.len()
+            if bytes > MAX_BATCH_TEXT || ev.text.contains("\0") { fail .InvalidParams { detail: "invalid batch text" } }
+        }
+        let ready = compile_input(mut plan, ev, origin_x, origin_y) catch {
+            ArgosError.InvalidParams { detail } => fail .InvalidParams { detail: "event $index: $detail" }
+            other => fail .InvalidParams { detail: "event $index: $other" }
+        }
+        if !ready { return .Refused { index, reason: "no_text_sink" } }
+        batches.push(std.mem.take(mut plan.steps))
+    }
+    .Ready { batches }
+}
+
+priv fn compile_input(mut plan: InputPlan, ev: LeasedEvent, ox: i32, oy: i32) -> bool fails { ArgosError } {
+    let c = plan.spec.classes
+    match ev.kind {
+        "focus" => {
+            if !c.focus { fail .InvalidParams { detail: "focus not granted" } }
+            plan.steps.push(.Send { input: .Focus })
+        }
+        "key" => {
+            if !c.keys { fail .InvalidParams { detail: "keys not granted" } }
+            let p = KeyParams { win_id: 0, key: ev.key.clone(), action: ev.action.clone(), mods: ev.mods.clone() }
+            check_key(p)?
+            plan.chord(p.key, p.action, modifier_mask(p.mods)?)?
+        }
+        "type" => return plan.text(ev.text)?
+        "relative" => {
+            if !c.relative { fail .InvalidParams { detail: "relative motion not granted" } }
+            let (dx, dy) = (input_fixed(ev.dx)?, input_fixed(ev.dy)?)
+            let motion = bwl.RelativePointerMotion { time_us: plan.time_ms.to_u64() * 1000, dx, dy, dx_unaccel: dx, dy_unaccel: dy }
+            plan.steps.push(.Send { input: .RelativeMotion { motion } })
+        }
+        "gesture" => {
+            if !c.gestures { fail .InvalidParams { detail: "gestures not granted" } }
+            let gesture = input_gesture(ev)?
+            plan.steps.push(.Send { input: .Gesture { time_ms: plan.time_ms, gesture } })
+        }
+        "pointer" => {
+            let p = PointerParams {
+                win_id: 0, kind: ev.pointer_kind.clone(), x: ev.x, y: ev.y, button: ev.button.clone(), clicks: ev.clicks,
+                mods: ev.mods.clone(), to_x: ev.to_x, to_y: ev.to_y, dx: ev.dx, dy: ev.dy,
+            }
+            check_pointer(p)?
+            plan.pointer(p, ox, oy)?
+        }
+        _ => fail .InvalidParams { detail: "unknown input kind" }
+    }
+    true
+}
+
+priv fn InputPlan.key(mut plan: InputPlan, key: u32, pressed: bool) fails { ArgosError } {
+    if pressed {
+        if plan.keys.contains(key) { fail .InvalidParams { detail: "key $key already held" } }
+        plan.keys.push(key)
+    } else if plan.keys.find_index({ k => k == key }) is .Some(i) {
+        let _ = plan.keys.try_remove(i)
+    }
+    plan.steps.push(.Send { input: .Key { time_ms: plan.time_ms, key, pressed } })
+}
+
+priv fn InputPlan.modifiers(plan: InputPlan) -> u32 {
+    let mask: u32 = 0
+    for (name, bit) in MODIFIERS {
+        if bwl.evdev_key_from_name(name) is .Some(code) && plan.keys.contains(code) { mask |= bit }
+    }
+    mask
+}
+
+priv fn InputPlan.set_modifiers(mut plan: InputPlan, wanted: u32) fails { ArgosError } {
+    let depressed = plan.modifiers()
+    for (name, bit) in MODIFIERS {
+        if (depressed ^ wanted) & bit == 0 { continue }
+        let .Some(code) = bwl.evdev_key_from_name(name) else { fail .InvalidParams { detail: "unknown modifier '$name'" } }
+        plan.key(code, wanted & bit != 0)?
+        depressed ^= bit
+        let mods = bwl.ModifierState { depressed, latched: 0, locked: 0, group: 0 }
+        plan.steps.push(.Send { input: .Modifiers { mods } })
+    }
+}
+
+priv fn InputPlan.chord(mut plan: InputPlan, name: str, action: str, mods: u32) fails { ArgosError } {
+    let .Some(code) = bwl.evdev_key_from_name(name) else { fail .InvalidParams { detail: "unknown key '$name'" } }
+    let before = plan.modifiers()
+    let own = modifier_bit(name)
+    let wanted = own | mods
+    if action != "up" {
+        plan.set_modifiers(before | wanted)?
+        if own == 0 { plan.key(code, true)? }
+    }
+    if action != "down" {
+        if own == 0 { plan.key(code, false)? }
+        plan.set_modifiers(if action == "up" { before & ~wanted } else { before })?
+    }
+}
+
+/// No clipboard tier. Unicode keymaps are client-specific on seat0 only and
+/// cannot be swapped out from under a pressed key, even within this batch.
+priv fn InputPlan.text(mut plan: InputPlan, text: str) -> bool fails { ArgosError } {
+    if plan.spec.classes.keys {
+        if keys_of_text(text) is .Some(keys) {
+            for (name, shift) in keys { plan.chord(name, "tap", if shift { 1 } else { 0 })? }
+            return true
+        }
+        if plan.spec.seat == bwl.PRIMARY_SEAT && plan.keys.is_empty() && is_keyable(text) {
+            let from: u64 = 0
+            while from < text.len() {
+                let (len, points) = unicode_chunk(text[from..])
+                if !points.is_empty() { plan.steps.push(.UnicodeKeymap { codepoints: points.clone() }) }
+                for ch in text[from..from + len].chars() {
+                    let c: u32 = ch
+                    if points.find_index({ cp => cp == c }) is .Some(i) {
+                        let key = bwl.UNICODE_KEYCODE_FIRST + i.to_u32()
+                        plan.key(key, true)?
+                        plan.key(key, false)?
+                    } else if key_of_ascii(c.to_u8()) is .Some(pair) {
+                        let (name, shift) = pair
+                        plan.chord(name, "tap", if shift { 1 } else { 0 })?
+                    }
+                }
+                from += len
+            }
+            return true
+        }
+    }
+    if !plan.spec.classes.text || text.contains("\n") || text.contains("\r") || text.contains("\t") { return false }
+    plan.steps.push(.Send { input: .Text { text: text.clone() } })
+    true
+}
+
+priv fn input_fixed(x: f64) -> bwl.Fixed fails { ArgosError } {
+    if !(x >= -8388608.0 && x <= 8388607.99609375) { fail .InvalidParams { detail: "point outside 24.8 range" } }
+    bwl.Fixed.from_f64(x)
+}
+
+priv fn InputPlan.point(plan: InputPlan, x: f64, y: f64) -> (bwl.Fixed, bwl.Fixed) fails { ArgosError } {
+    let (sx, sy) = (input_fixed(x)?, input_fixed(y)?)
+    if plan.spec.r#region is .Some(r) {
+        let (px, py) = (sx.raw.to_i64(), sy.raw.to_i64())
+        if px < r.x.to_i64() * 256 || px >= (r.x + r.width).to_i64() * 256
+            || py < r.y.to_i64() * 256 || py >= (r.y + r.height).to_i64() * 256 {
+            fail .InvalidParams { detail: "point outside leased region" }
+        }
+    }
+    (sx, sy)
+}
+
+priv fn InputPlan.pointer(mut plan: InputPlan, p: PointerParams, ox: i32, oy: i32) fails { ArgosError } {
+    let c = plan.spec.classes
+    if (p.kind == "move" || p.kind == "drag") && !c.motion
+        || p.kind == "scroll" && !c.scroll || p.kind != "move" && p.kind != "scroll" && !c.buttons {
+        fail .InvalidParams { detail: "pointer class not granted" }
+    }
+    if !p.mods.is_empty() && (!c.keys || p.kind != "click") { fail .InvalidParams { detail: "modifiers require a click and keys" } }
+    let (x, y) = (p.x + ox.to_f64(), p.y + oy.to_f64())
+    let (sx, sy) = plan.point(x, y)?
+    let button: u32 = match p.button { "right" => 273, "middle" => 274, _ => 272 }
+    let time_ms = plan.time_ms
+    match p.kind {
+        "move" => plan.steps.push(.Send { input: .PointerMove { time_ms, sx, sy } })
+        "scroll" => {
+            let (dx, dy) = (input_fixed(p.dx)?, input_fixed(p.dy)?)
+            plan.steps.push(.Send { input: .PointerScroll { time_ms, dx, dy, sx, sy } })
+        }
+        "down" | "up" => plan.steps.push(.Send { input: .PointerButton { time_ms, button, pressed: p.kind == "down", sx, sy } })
+        "drag" => {
+            let (dx, dy) = ((p.to_x ?? p.x) - p.x, (p.to_y ?? p.y) - p.y)
+            plan.steps.push(.Send { input: .PointerButton { time_ms, button, pressed: true, sx, sy } })
+            for i in 1..=DRAG_STEPS {
+                let part = i.to_f64() / DRAG_STEPS.to_f64()
+                let (next_x, next_y) = plan.point(x + dx * part, y + dy * part)?
+                sx = next_x
+                sy = next_y
+                time_ms = time_ms.wrapping_add(1)
+                plan.steps.push(.Send { input: .PointerMove { time_ms, sx, sy } })
+            }
+            plan.steps.push(.Send { input: .PointerButton { time_ms, button, pressed: false, sx, sy } })
+        }
+        _ => {
+            let before = plan.modifiers()
+            plan.set_modifiers(before | modifier_mask(p.mods)?)?
+            for _ in 0..p.clicks {
+                plan.steps.push(.Send { input: .PointerButton { time_ms, button, pressed: true, sx, sy } })
+                time_ms = time_ms.wrapping_add(1)
+                plan.steps.push(.Send { input: .PointerButton { time_ms, button, pressed: false, sx, sy } })
+                time_ms = time_ms.wrapping_add(1)
+            }
+            plan.set_modifiers(before)?
+        }
+    }
+    plan.time_ms = time_ms
+}
+
+priv fn input_gesture(ev: LeasedEvent) -> bwl.PointerGesture fails { ArgosError } {
+    let (fingers, cancelled) = (ev.fingers, ev.cancelled)
+    if ev.gesture.ends_with("_begin") && fingers == 0 { fail .InvalidParams { detail: "gesture needs fingers" } }
+    match ev.gesture {
+        "swipe_begin" => .SwipeBegin { fingers }
+        "swipe_update" => .SwipeUpdate { dx: input_fixed(ev.dx)?, dy: input_fixed(ev.dy)? }
+        "swipe_end" => .SwipeEnd { cancelled }
+        "pinch_begin" => .PinchBegin { fingers }
+        "pinch_update" => .PinchUpdate {
+            dx: input_fixed(ev.dx)?, dy: input_fixed(ev.dy)?, scale: input_fixed(ev.scale)?, rotation: input_fixed(ev.rotation)?,
+        }
+        "pinch_end" => .PinchEnd { cancelled }
+        "hold_begin" => .HoldBegin { fingers }
+        "hold_end" => .HoldEnd { cancelled }
+        _ => fail .InvalidParams { detail: "unknown gesture" }
+    }
+}

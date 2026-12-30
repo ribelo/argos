@@ -3,7 +3,7 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-    bwl.url = "github:ribelo/bwl/adc0c26489b02338330f77c25d0a47924d110cfd";
+    bwl.url = "github:ribelo/bwl/98725fb11f634d407dc68011048f446b0629bb7d";
     bwl.inputs.nixpkgs.follows = "nixpkgs";
   };
 
