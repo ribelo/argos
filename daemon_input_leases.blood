@@ -12,7 +12,6 @@ priv fn answer_input(mut d: ArgosDaemon, fd: i32, req: jsonrpc.Request, mut out:
 {
     let .Some(at) = d.clients.find_index({ c => c.fd == fd }) else { fail .LeaseEnded { reason: "owner_gone" } }
     let owner = d.clients[at].token
-    if d.config.seat_probe { fail .NotLeasable { reason: "seat_probe" } }
     match req.method {
         "seats" => {
             let p: SeatsParams = input_params(req)?

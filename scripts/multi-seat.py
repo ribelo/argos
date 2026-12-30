@@ -11,8 +11,8 @@ import tempfile
 import time
 
 APP, MODE = sys.argv[1:]
-if APP not in ('foot', 'mousepad', 'featherpad', 'chrome') or MODE not in ('shared', 'separate'):
-    raise SystemExit('expected: foot|mousepad|featherpad|chrome separate|shared')
+if APP not in ('foot', 'mousepad', 'featherpad', 'chrome') or MODE not in ('shared', 'separate', 'seat0'):
+    raise SystemExit('expected: foot|mousepad|featherpad|chrome separate|shared|seat0')
 SHARED = MODE == 'shared'
 SIDES = (0, 1)
 EDITOR = APP in ('mousepad', 'featherpad')
@@ -49,7 +49,8 @@ def launch(*args):
         children.append(sp.Popen(args, start_new_session=True, stderr=log, stdout=log))
 
 
-def rpc(method, **params):
+def rpc(method, side=0, **params):
+    stream = streams[side]
     request = dict(jsonrpc='2.0', id=1, method=method, params=params)
     stream.write(json.dumps(request).encode() + b'\n')
     reply = json.loads(stream.readline())
@@ -58,22 +59,15 @@ def rpc(method, **params):
     return reply['result']
 
 
-def event(i, kind, code=0, down=False, x=0, y=0):
-    return rpc('seat_probe', seat=i, win_id=ids[i], kind=kind, code=code, down=down, x=x, y=y)
-
-
-def tap(i, code):
-    event(i, 'key', code, True)
-    event(i, 'key', code)
+def event(i, kind, **params):
+    reply = rpc('input_lease_batch', i, grant_id=grants[i], events=[dict(kind=kind, **params)])
+    if reply['applied'] != 1 or reply.get('refused'):
+        raise RuntimeError(reply)
 
 
 def save():
     for i in SIDES:
-        event(i, 'key', 29, True)
-        event(i, 'mods', 4)
-        tap(i, 31)
-        event(i, 'key', 29)
-        event(i, 'mods')
+        event(i, 'key', key='s', mods=['Ctrl'])
 
 
 def readback():
@@ -124,16 +118,26 @@ def experiment():
                 return w['win_id']
         ids.append(until(mapped))
     print(APP, MODE, 'windows', ids)
-    clients = [event(i, 'focus') for i in SIDES]
-    if (clients[0] == clients[1]) != SHARED:
-        raise RuntimeError(('wrong topology', clients))
-    event(0, 'key', 42, True)
-    event(0, 'mods', 1)
+    for i in SIDES:
+        seats = rpc('seats', i)['seats']
+        seat = 0 if MODE == 'seat0' else i
+        assert seats[seat]['seat'] == seat
+        try:
+            reply = rpc('input_lease_acquire', i, win_id=ids[i], seat=seat,
+                        classes=['focus', 'keys', 'buttons', 'motion'])
+        except RuntimeError as err:
+            if err.args[0]['error']['code'] != -32012:
+                raise
+            print('RESULT', APP, MODE, 'not_bound', seat, err)
+            return
+        grants.append(reply['grant_id'])
+        print('acquired', reply)
+        event(i, 'focus')
+    event(0, 'key', key='Shift', action='down')
     for _ in range(60):
-        tap(0, 30)
-        tap(1, 48)
-    event(0, 'key', 42)
-    event(0, 'mods')
+        event(0, 'key', key='a')
+        event(1, 'key', key='b')
+    event(0, 'key', key='Shift', action='up')
     if EDITOR:
         save()
     try:
@@ -141,14 +145,15 @@ def experiment():
     except TimeoutError:
         pass
     before = readback()
-    print('clients', clients, 'text', before)
+    print('text', before)
     for kind, down, x in [('move', False, 90), ('button', True, 90), ('move', False, 160),
                           ('move', False, 200), ('button', False, 200)]:
         for i in SIDES:
-            event(i, kind, 272, down, x+40+i*20, 200)
+            event(i, 'pointer', pointer_kind='move' if kind == 'move' else ('down' if down else 'up'),
+                  x=x+40+i*20, y=200)
     if EDITOR:
-        tap(0, 44)
-        tap(1, 45)
+        event(0, 'key', key='z')
+        event(1, 'key', key='x')
         save()
     try:
         until(lambda: all(a != b for a, b in zip(readback(), before)), 1)
@@ -166,7 +171,7 @@ def experiment():
                 and log[-1].endswith('m') for _, log in after]
     else:
         drag = [bool(re.fullmatch('DM+U', log)) for _, log in after]
-    print('RESULT', APP, MODE, 'clients', clients, 'sent=120', 'A/b', a.count('A'), b.count('b'),
+    print('RESULT', APP, MODE, 'sent=120', 'A/b', a.count('A'), b.count('b'),
           'wrong', wrong, 'exact', exact, 'drag', drag)
     for log in sorted(root.glob('*.log')):
         lines = log.read_text(errors='replace').splitlines()
@@ -183,17 +188,21 @@ with tempfile.TemporaryDirectory() as tmp:
     paths = [root / (str(i) + ('.html' if APP == 'chrome' else '.txt')) for i in SIDES]
     for var in ['DISPLAY', 'WAYLAND_SOCKET', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME']:
         os.environ.pop(var, None)
-    os.environ.update(HOME=tmp, XDG_RUNTIME_DIR=tmp, ARGOS_SEAT_PROBE='1',
+    os.environ.update(HOME=tmp, XDG_RUNTIME_DIR=tmp, ARGOS_SEATS='1' if MODE == 'seat0' else '2',
                       QT_QPA_PLATFORM='wayland', GDK_BACKEND='wayland')
-    daemon = sp.Popen(['./argos', 'start', '--session', 'probe'], stdout=sp.PIPE)
+    daemon = sp.Popen([os.getenv('ARGOS_BIN', './argos'), 'start', '--session', 'probe'], stdout=sp.PIPE)
     try:
         banner = json.loads(daemon.stdout.readline())
         os.environ.update(WAYLAND_DISPLAY=banner['wayland_socket'], WAYLAND_DEBUG='client')
-        conn = socket.socket(socket.AF_UNIX)
-        conn.settimeout(4)
-        conn.connect(banner['admin_socket'])
-        stream = conn.makefile('rwb', buffering=0)
+        streams, grants = [], []
+        for side in SIDES:
+            conn = socket.socket(socket.AF_UNIX)
+            conn.settimeout(4)
+            conn.connect(banner['rpc_socket'])
+            streams.append(conn.makefile('rwb', buffering=0))
         experiment()
+        for i, grant in enumerate(grants):
+            rpc('input_lease_release', i, grant_id=grant)
     finally:
         for child in children:
             try:

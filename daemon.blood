@@ -248,7 +248,7 @@ pub fn ArgosDaemon.start(config: DaemonConfig) -> ArgosDaemon
     let poller = std.sys.Poll.open() catch { e => fail io_error("open a poller", e) }
     errdefer { std.sys.Poll.close(mut poller) ?? () }
     let compositor_config = bwl.CompositorConfig {
-        focus_policy: if config.seat_probe { .SingleActive } else { .PerClientSpoofed },
+        focus_policy: .PerClientSpoofed,
         default_window_w: config.default_window_w,
         default_window_h: config.default_window_h,
         auto_frame_callbacks: true,
@@ -257,7 +257,7 @@ pub fn ArgosDaemon.start(config: DaemonConfig) -> ArgosDaemon
         e => fail io_error("listen on '${paths.wayland_socket}'", e)
     }
     errdefer bwl.Compositor.close(move compositor, mut poller)
-    let seats = if config.seat_probe { 2 } else { config.seats }
+    let seats = config.seats
     for raw in 1..seats {
         let secondary = bwl.SeatConfig { id: bwl.SeatId { raw }, name: "seat$raw" }
         compositor.add_seat(bwl.DEFAULT_WORLD, secondary) catch { e => fail compositor_error(0, e) }
@@ -1196,7 +1196,7 @@ priv fn wait_deadline(timeout_ms: u64) -> u64 needs { std.sys.Clock } {
 /// viewer, whose end releases its locks, and so do frames, which go to the viewer's own file.
 priv fn ArgosDaemon.authorize(d: ArgosDaemon, fd: i32, method: str) fails { ArgosError } {
     let viewer_only = method is "viewer_frame" | "viewer_key" | "viewer_modifiers" | "viewer_pointer"
-    let admin_only = viewer_only || method == "seat_probe"
+    let admin_only = viewer_only
         || method is "viewer_attach" | "viewer_detach" | "human_control" | "resume" | "shutdown"
     if !admin_only {
         return
@@ -1542,25 +1542,6 @@ priv fn ArgosDaemon.dispatch(mut d: ArgosDaemon, fd: i32, req: jsonrpc.Request, 
         "viewer_frame" | "frame" => {
             let p: ViewerFrameParams = decode_params(req)?
             jsonrpc.encode_result_into(req.id, d.write_frame(fd, p, req.method == "viewer_frame")?, mut out)
-        }
-        "seat_probe" => {
-            if !d.config.seat_probe { fail .Unauthorized { detail: "seat probe disabled" } }
-            let p: SeatProbeParams = decode_params(req)?
-            let window = d.window(p.win_id)?
-            let time_ms = monotonic_ms().to_u32()
-            let (sx, sy) = (bwl.Fixed.from_f64(p.x), bwl.Fixed.from_f64(p.y))
-            let input: bwl.SeatInput = match p.kind {
-                "focus" => .Focus
-                "key" => .Key { time_ms, key: p.code, pressed: p.down }
-                "mods" => .Modifiers { mods: bwl.ModifierState { depressed: p.code, latched: 0, locked: 0, group: 0 } }
-                "move" => .PointerMove { time_ms, sx, sy }
-                "button" => .PointerButton { time_ms, sx, sy, button: p.code, pressed: p.down }
-                _ => fail .InvalidParams { detail: "unknown seat probe input" }
-            }
-            let _ = d.compositor.inject_seat(bwl.SeatId { raw: p.seat }, window.surface, input) catch {
-                e => fail compositor_error(p.win_id, e)
-            }
-            jsonrpc.encode_result_into(req.id, window.client.raw, mut out)
         }
         "viewer_key" => {
             let p: ViewerKeyParams = decode_params(req)?
@@ -2879,17 +2860,6 @@ priv fn ArgosDaemon.type_between(mut d: ArgosDaemon, surface: bwl.SurfaceId, hol
     typed is .Ok(true)
 }
 
-/// Raw root-surface input for the admin-only two-seat measurement session.
-@derive(std.Json)
-priv struct SeatProbeParams {
-    priv win_id: u64
-    priv seat: u32
-    priv kind: str
-    priv code: u32
-    priv down: bool
-    priv x: f64
-    priv y: f64
-}
 
 /// Keep private window resolution and the Agent-WM address rules local to this file.
 priv fn input_target(d: ArgosDaemon, win_id: Option<u64>, handle: Option<str>) -> ManagedWindow fails { AgentWmError } {

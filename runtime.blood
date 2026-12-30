@@ -66,10 +66,8 @@ pub fn SessionPaths.resolve_with_state(session: str, runtime_root: str, state_ro
 
 /// Configuration for starting a live `argos` headless daemon.
 pub struct DaemonConfig {
-    /// Seat count including seat0. The isolated probe always uses exactly two.
+    /// Seat count including seat0.
     pub seats: u32 = 1
-    /// Isolated measurement mode: two real seats instead of per-client focus spoofing.
-    pub seat_probe: bool = false
     pub paths: SessionPaths
     pub canvas: CanvasConfig = CanvasConfig {}
     pub default_window_w: i32 = 1280

@@ -104,6 +104,23 @@ Running desktop browsers or GUI apps for AI agents on a shared X11/Wayland deskt
 - **Input & clipboard:** `click` (button, multi-click, modifiers), `move`, `drag`, `scroll`, `key` (chord syntax like `"ctrl+shift+t"`), `type` (optional `submit` and `redact`), `input_batch` (atomic multi-event batch with optional `expect_seq`), `clipboard_get`, `clipboard_set`
 - **Human handoff:** `handoff_request`, `handoff_wait`, `handoff_cancel`
 
+## Concurrent agent input
+
+Start with one seat (default) or set `ARGOS_SEATS=2` before starting the daemon. All applications see the configured seats. Seat0 uses per-client spoofing, so separate clients can work concurrently. Sibling windows sharing one connection may need separate seats. Extra seats use real Wayland devices; see the [measured matrix](docs/multi-seat-matrix.md) before relying on them.
+
+Use `argos seats` for discovery. The six RPCs below are also MCP tools. Negotiate `seats.v1` and `input_lease.v1` with `hello`. Keep one connection open: MCP does this automatically. For a terminal, run `argos lease-session` and send one JSON-RPC request with an id per stdin line. Read each reply before the next step. Replace the sample win_id and grant_id with actual values.
+
+```jsonl
+{"jsonrpc":"2.0","id":1,"method":"seats","params":{}}
+{"jsonrpc":"2.0","id":2,"method":"input_lease_acquire","params":{"win_id":7,"seat":0,"classes":["keys"],"ttl_ms":30000}}
+{"jsonrpc":"2.0","id":3,"method":"input_lease_renew","params":{"grant_id":1,"ttl_ms":30000}}
+{"jsonrpc":"2.0","id":4,"method":"input_lease_batch","params":{"grant_id":1,"events":[{"kind":"key","key":"a"}]}}
+{"jsonrpc":"2.0","id":5,"method":"input_lease_release","params":{"grant_id":1}}
+{"jsonrpc":"2.0","id":6,"method":"input_lease_events","params":{"after":0}}
+```
+
+Acquire by win_id or handle. Classes: focus, keys, text, motion, buttons, scroll, relative and gestures. Optional region is a half-open x/y/width/height rectangle in root-surface coordinates. Optional batch expect_seq checks freshness before any input. A region ignores damage outside it unless history was lost. Check applied, refused, released and held even on success: emission may stop after an applied prefix. EOF, expiry, unmap and takeover end grants and release holds. Leased typing never writes the clipboard; seat0 does not isolate application-owned selections. Ordinary input cannot override a conflicting grant. Utterance leases retain their existing semantics.
+
 ## Known limitations
 
 - **Software `wl_shm` by default; opt-in linear `zwp_linux_dmabuf_v1`:** `spawn` passes `--disable-gpu` to Chromium/Electron by default. Pass `--dmabuf-node /dev/dri/renderD128` to `argos start` to advertise `zwp_linux_dmabuf_v1` v4 with `bwl.DmabufBackend.Linear` (tested on Mesa/AMD `renderD128` with zero extra shared libraries); tiled/NVIDIA modifiers require an external GPU readback backend + `wp_linux_drm_syncobj_v1`.
