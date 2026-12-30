@@ -5,7 +5,7 @@
 
 Headless, window-centric virtual Wayland window manager for AI agents ("tmux for Wayland desktops"), written in [Blood](https://blood-lang.org/) on top of [`bwl`](https://github.com/ribelo/bwl).
 
-Status: **0.0.2 experimental**. Built and tested with Blood `0.0.26` on `x86_64` Linux (**201** uncached native tests, all 201 passing under `BLOOD_RT_SCRUB=1`, **0** lint findings). Release binary is **4.3 MB** (`4,308,512` bytes), linking only `libc.so.6` (zero `libwayland`, `wlroots`, `xkbcommon`, or GPU libraries). Verified live against `foot`, `Alacritty`, `google-chrome-stable`, LibreOffice Calc, GTK4 (`gtk4-demo`), and Qt6 (`kcalc`), with live `attach` tested on `niri`.
+Status: **0.0.2 experimental**. Built and tested with Blood `0.0.28` on `x86_64` Linux (**201** uncached native tests, all 201 passing under `BLOOD_RT_SCRUB=1`, **0** lint findings). Release binary is **4.3 MB** (`4,308,512` bytes), linking only `libc.so.6` (zero `libwayland`, `wlroots`, `xkbcommon`, or GPU libraries). Verified live against `foot`, `Alacritty`, `google-chrome-stable`, LibreOffice Calc, GTK4 (`gtk4-demo`), and Qt6 (`kcalc`), with live `attach` tested on `niri`.
 
 ## Pure-Blood Wayland Stack
 
@@ -20,14 +20,14 @@ Status: **0.0.2 experimental**. Built and tested with Blood `0.0.26` on `x86_64`
 
 ### Build (zero Wayland/GPU deps, links only `libc.so.6`)
 
-With Nix (provides Blood `0.0.26` + `clang`):
+With Nix (provides Blood `0.0.28` + `clang`):
 
 ```sh
 nix develop --accept-flake-config -c blood pkg fetch
 nix develop --accept-flake-config -c blood build --opt 3 argos.main -o ./argos
 ```
 
-Or with local Blood `0.0.26` + `clang` on `PATH`:
+Or with local Blood `0.0.28` + `clang` on `PATH`:
 
 ```sh
 blood pkg fetch

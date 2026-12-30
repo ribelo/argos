@@ -610,7 +610,7 @@ priv fn run_mcp_tool(config: McpServerConfig, name: str, args: str) -> mcp.Tool.
             let raw = data ?? "null"
             let text = "{\"code\":$code,\"message\":${std.json.encode(message)},\"data\":$raw}"
             let result = mcp.Tool.Result.error(text.clone())
-            result.structured = try mcp.JsonObject.parse(text)
+            result.structured = try mcp.JsonValue.parse(text)
             result
         }
     }
