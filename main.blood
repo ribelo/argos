@@ -164,7 +164,11 @@ priv fn serve_session(session: str, runtime_dir: Option<str>, exit_on_stdin_eof:
     let signals = std.sys.Signals.open([.Int, .Term]) catch { e => fail io_error("watch signals", e) }
     defer { std.sys.Signals.close(move signals) ?? () }
     let seat_probe = (std.sys.Env.var("ARGOS_SEAT_PROBE") ?? "") == "1"
-    let daemon = ArgosDaemon.start(DaemonConfig { paths: paths.clone(), exit_on_stdin_eof, seat_probe })?
+    let seats = std.num.parse_u64(std.sys.Env.var("ARGOS_SEATS") ?? "1") ?? 0
+    if seats == 0 || seats > std.u32.MAX.to_u64() {
+        fail .InvalidParams { detail: "ARGOS_SEATS must be a positive seat count" }
+    }
+    let daemon = ArgosDaemon.start(DaemonConfig { paths: paths.clone(), exit_on_stdin_eof, seat_probe, seats: seats.to_u32() })?
     defer ArgosDaemon.close(move daemon)
     let banner = ReadyBanner {
         session: paths.session,

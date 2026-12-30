@@ -77,17 +77,24 @@ priv struct HelloReply {
     principal: str
     world_id: u64
     capabilities: Vec<str>
+    @std.Json(omit_empty)
+    lease_owner: Option<str> = .None
 }
 
 /// Fails unless argos has everything the client `wants`.
 priv fn negotiate(p: HelloParams) -> HelloReply fails { AgentWmError } {
     let capabilities = AGENT_WM_CAPABILITIES.to_vec()
+    // Preserve the original wire reply for clients requesting only core capabilities.
+    let extended = p.wants.any({ cap => INPUT_CAPABILITIES.to_vec().contains(cap) })
+    if extended {
+        for name in INPUT_CAPABILITIES { capabilities.push(name.clone()) }
+    }
     for cap in p.wants {
         if !capabilities.contains(cap) {
             fail .InvalidParams { detail: "unsupported capability: $cap" }
         }
     }
-    HelloReply { principal: "human", world_id: SESSION_WORLD, capabilities }
+    HelloReply { principal: "human", world_id: SESSION_WORLD, capabilities, lease_owner: if extended { .Some(INPUT_LEASE_OWNER) } else { .None } }
 }
 
 // Handles.

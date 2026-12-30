@@ -2260,3 +2260,86 @@ test "HUD live: validate both sockets, expire and clear still viewer tiles witho
         assert pixels_in(file, gone)? == clean
     }
 }
+
+@timeout(ms: 60000)
+test "daemon input leases: two control connections, silent admission, release and read EOF" {
+    provide {
+        std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live,
+        bwl.DmabufBackend.Disabled
+    } {
+        let dir = socket_dir("il")?
+        defer close_socket_dir(move dir)
+        let d = test_daemon(dir.path)?
+        defer ArgosDaemon.close(move d)
+        let typed = std.path.join(dir.path, "typed")
+        let win_id = foot_running(mut d, r#"printf '\033[?737769l'; stty raw -echo; exec cat >"$0""#, typed)?
+        let a = std.sys.Unix.connect(d.config.paths.rpc_socket)?
+        defer std.sys.Net.close_quiet(move a)
+        let b = std.sys.Unix.connect(d.config.paths.rpc_socket)?
+        defer std.sys.Net.close_quiet(move b)
+        std.sys.Net.set_nonblocking(a, true)?
+        std.sys.Net.set_nonblocking(b, true)?
+        let hello: HelloReply = viewer_call(mut d, a, "hello", r#"{"wants":["seats.v1","input_lease.v1"]}"#)?.decode_result()?
+        assert hello.lease_owner == .Some("connection") && hello.capabilities.contains("seats.v1")
+        let acquire = std.json.encode(InputLeaseAcquireParams { win_id: .Some(win_id), classes: ["keys"] })
+        let grant: InputLeaseAcquireReply = viewer_call(mut d, a, "input_lease_acquire", acquire)?.decode_result()?
+        assert grant.bound.keyboard && grant.route == "spoofed"
+        let seats: SeatsReply = viewer_call(mut d, a, "seats", "{}")?.decode_result()?
+        assert seats.seats.len() == 1 && seats.seats[0].mine
+        let grant_id = grant.grant_id
+        let id = std.json.encode(InputLeaseReleaseParams { grant_id })
+        assert error_code(viewer_call(mut d, b, "input_lease_release", id)?) == -32009
+        assert error_code(viewer_call(mut d, b, "input_lease_acquire", acquire)?) == -32008
+        let ttl = std.json.encode(InputLeaseRenewParams { grant_id, ttl_ms: 30000 })
+        let renewed: InputLeaseRenewReply = viewer_call(mut d, a, "input_lease_renew", ttl)?.decode_result()?
+        assert renewed.ttl_ms == 30000 && renewed.grant_id == grant_id
+        let legacy = std.json.encode(TypeParams { win_id, text: "legacy" })
+        assert error_code(viewer_call(mut d, b, "type", legacy)?) == -32013
+        let utter = "{\"win_id\":$win_id}"
+        assert error_code(viewer_call(mut d, b, "lease_acquire", utter)?) != 0
+        let bad = LeasedEvent { kind: "type", text: "bad" }
+        let stale = std.json.encode(InputLeaseBatchParams { grant_id, expect_seq: .Some(std.u64.MAX), events: [bad.clone()] })
+        assert error_code(viewer_call(mut d, a, "input_lease_batch", stale)?) == -32010
+        let invalid = std.json.encode(InputLeaseBatchParams { grant_id, events: [bad, LeasedEvent { kind: "pointer" }] })
+        assert error_code(viewer_call(mut d, a, "input_lease_batch", invalid)?) == -32602
+        let good = std.json.encode(InputLeaseBatchParams { grant_id, events: [LeasedEvent { kind: "type", text: "ok" }] })
+        assert error_code(viewer_call(mut d, b, "input_lease_batch", good)?) == -32009
+        let sent: InputLeaseBatchReply = viewer_call(mut d, a, "input_lease_batch", good)?.decode_result()?
+        assert sent.applied == 1 && sent.refused.is_none() && sent.held.keys.is_empty()
+        assert await_text(mut d, typed, "ok")? == "ok"
+        let released: InputLeaseReleaseReply = viewer_call(mut d, a, "input_lease_release", id)?.decode_result()?
+        assert released.released.keys.is_empty()
+        let ends: InputLeaseEventsReply = viewer_call(mut d, a, "input_lease_events", "{}")?.decode_result()?
+        assert ends.cursor == 1 && ends.events[0].reason == "released" && ends.events[0].grant_id == grant_id
+        let other: InputLeaseEventsReply = viewer_call(mut d, b, "input_lease_events", "{}")?.decode_result()?
+        assert other.events.is_empty()
+        let speech: LeaseAcquireReply = viewer_call(mut d, b, "lease_acquire", utter)?.decode_result()?
+        assert speech.lease_id > grant_id
+        assert error_code(viewer_call(mut d, a, "input_lease_acquire", acquire)?) == -32008
+        let lease_id = speech.lease_id
+        assert error_code(viewer_call(mut d, b, "lease_abort", "{\"lease_id\":$lease_id}")?) == 0
+        let again: InputLeaseAcquireReply = viewer_call(mut d, a, "input_lease_acquire", acquire)?.decode_result()?
+        assert again.grant_id > lease_id
+        let down = LeasedEvent { kind: "key", key: "Shift", action: "down" }
+        let hold = std.json.encode(InputLeaseBatchParams { grant_id: again.grant_id, events: [down] })
+        let held: InputLeaseBatchReply = viewer_call(mut d, a, "input_lease_batch", hold)?.decode_result()?
+        assert held.held.keys.len() == 1
+        let partial = std.json.encode(InputLeaseBatchParams { grant_id: again.grant_id, events: [
+            LeasedEvent { kind: "key", key: "a", action: "down" },
+            LeasedEvent { kind: "key", key: "b", action: "up" },
+        ] })
+        let stopped: InputLeaseBatchReply = viewer_call(mut d, a, "input_lease_batch", partial)?.decode_result()?
+        assert stopped.applied == 1 && stopped.released.keys.len() == 1 && stopped.held.keys == held.held.keys
+        assert stopped.refused is .Some(r) && r.index == 1 && r.reason == "not_held"
+        std.sys.Net.shutdown_write(a)?
+        step_for(mut d, 30)?
+        let next: InputLeaseAcquireReply = viewer_call(mut d, b, "input_lease_acquire", acquire)?.decode_result()?
+        assert next.grant_id > again.grant_id
+        let short = std.json.encode(InputLeaseRenewParams { grant_id: next.grant_id, ttl_ms: 10 })
+        assert error_code(viewer_call(mut d, b, "input_lease_renew", short)?) == 0
+        step_for(mut d, 50)?
+        let expired: InputLeaseEventsReply = viewer_call(mut d, b, "input_lease_events", "{}")?.decode_result()?
+        assert expired.cursor == 1 && expired.events[0].reason == "expired"
+    }
+}

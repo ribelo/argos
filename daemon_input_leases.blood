@@ -1,0 +1,285 @@
+/// Connection-owned grants. Only the transport knows the owner token; only bwl
+/// knows which presses are still held and when the grant expires.
+namespace argos
+
+priv fn input_params<P: std.Json>(req: jsonrpc.Request) -> P fails { InputLeaseError } {
+    std.json.decode<P>(req.params ?? "{}") catch { bad => fail .InvalidParams { detail: bad.format() } }
+}
+
+priv fn answer_input(mut d: ArgosDaemon, fd: i32, req: jsonrpc.Request, mut out: std.bytes.Bytes)
+    needs { std.sys.Clock, bwl.SocketIo, bwl.ScmSys }
+    fails { InputLeaseError }
+{
+    let .Some(at) = d.clients.find_index({ c => c.fd == fd }) else { fail .LeaseEnded { reason: "owner_gone" } }
+    let owner = d.clients[at].token
+    if d.config.seat_probe { fail .NotLeasable { reason: "seat_probe" } }
+    match req.method {
+        "seats" => {
+            let p: SeatsParams = input_params(req)?
+            if (p.world_id ?? SESSION_WORLD) != SESSION_WORLD { fail .InvalidParams { detail: "unknown world" } }
+            let seats: Vec<AgentSeat> = []
+            for seat in 0..d.config.seats {
+                let mine = d.inputs.live.any({ l => l.owner == owner && l.spec.seat.raw == seat })
+                seats.push(AgentSeat { seat, name: "seat$seat", primary: seat == 0, mine })
+            }
+            jsonrpc.encode_result_into(req.id, SeatsReply { world_id: SESSION_WORLD, focus_policy: "per_client_spoofed", seats }, mut out)
+        }
+        "input_lease_acquire" => jsonrpc.encode_result_into(req.id, acquire_input(mut d, owner, input_params(req)?)?, mut out)
+        "input_lease_batch" => jsonrpc.encode_result_into(req.id, leased_batch(mut d, owner, input_params(req)?)?, mut out)
+        "input_lease_renew" => {
+            let p: InputLeaseRenewParams = input_params(req)?
+            let l = owned_input(d.inputs, owner, p.grant_id)?
+            if p.ttl_ms == 0 { fail .InvalidParams { detail: "expected positive ttl_ms" } }
+            if !d.compositor.renew_input_grant(l.engine, .Some(p.ttl_ms)) { fail .LeaseEnded { reason: "ended" } }
+            jsonrpc.encode_result_into(req.id, InputLeaseRenewReply { grant_id: l.grant_id, ttl_ms: p.ttl_ms }, mut out)
+        }
+        "input_lease_release" => {
+            let p: InputLeaseReleaseParams = input_params(req)?
+            let l = owned_input(d.inputs, owner, p.grant_id)?
+            let .Some(s) = d.compositor.input_grant(l.engine) else { fail .LeaseEnded { reason: "ended" } }
+            revoke_grant(mut d, l, "released")
+            let released = InputHolds { keys: s.held_keys, buttons: s.held_buttons }
+            jsonrpc.encode_result_into(req.id, InputLeaseReleaseReply { released }, mut out)
+        }
+        _ => {
+            let p: InputLeaseEventsParams = input_params(req)?
+            jsonrpc.encode_result_into(req.id, input_events(d.inputs, owner, p.after), mut out)
+        }
+    }
+}
+
+priv fn disconnect_grants(mut d: ArgosDaemon, owner: u64) needs { bwl.SocketIo } {
+    // The per-owner ring dies with the connection. Later confirmations cannot
+    // recreate it or leak events to the next user of this fd.
+    for l in disconnect_input(mut d.inputs, owner) { let _ = d.compositor.revoke_input_grant(l.engine) }
+}
+
+priv fn revoke_grant(mut d: ArgosDaemon, l: InputLease, reason: str) needs { bwl.SocketIo } {
+    if d.compositor.revoke_input_grant(l.engine) { let _ = end_input(mut d.inputs, l.engine, reason) }
+}
+
+priv fn revoke_window_inputs(mut d: ArgosDaemon, win_id: WinId, reason: str) needs { bwl.SocketIo } {
+    for l in d.inputs.live.clone() {
+        if l.win_id == win_id { revoke_grant(mut d, l, reason) }
+    }
+}
+
+priv fn preempt_input(mut d: ArgosDaemon, w: ManagedWindow, keyboard: bool) needs { bwl.SocketIo } {
+    for l in d.inputs.live.clone() {
+        if l.spec.root != w.surface && (l.spec.seat != bwl.PRIMARY_SEAT || l.client != w.client) { continue }
+        if if keyboard { input_keyboard(l.spec.classes) } else { input_pointer(l.spec.classes) } {
+            revoke_grant(mut d, l, "preempted")
+        }
+    }
+}
+
+/// Check the whole legacy batch before any owner-path injection. A modified
+/// click enters both domains, even if the keyboard change is temporary.
+priv fn guard_legacy(d: ArgosDaemon, req: jsonrpc.Request) fails { InputLeaseError } {
+    let classes = bwl.InputClasses {}
+    let id = match req.method {
+        "type" => {
+            classes.keys = true
+            input_params<TypeParams>(req)?.win_id
+        }
+        "key" => {
+            classes.keys = true
+            input_params<KeyParams>(req)?.win_id
+        }
+        "pointer" => {
+            let p: PointerParams = input_params(req)?
+            classes.motion = true
+            classes.keys = !p.mods.is_empty()
+            p.win_id
+        }
+        _ => {
+            let p: InputBatchParams = input_params(req)?
+            for e in p.events {
+                if e.kind == "pointer" { classes.motion = true }
+                if e.kind != "pointer" || !e.mods.is_empty() { classes.keys = true }
+            }
+            p.win_id
+        }
+    }
+    if (try input_target(d, .Some(id), .None)) is .Ok(w) { guard_input(d.inputs, w.win_id, w.surface, w.client, classes)? }
+}
+
+priv fn utterance_conflict(d: ArgosDaemon, spec: bwl.InputGrantSpec, client: bwl.ClientId) -> bool {
+    for w in d.windows {
+        if excludes_utterance(spec, client, w.surface, w.client) && d.leases.index_of_window(w.win_id).is_some() { return true }
+    }
+    false
+}
+
+/// Reflect bwl's PerClientSpoofed conflict domains for discovery only. Actual
+/// admission always goes through grant_input, never a speculative grant.
+priv fn free_input_seats(d: ArgosDaemon, spec: bwl.InputGrantSpec, client: bwl.ClientId) -> Vec<u32> {
+    let free: Vec<u32> = []
+    for raw in 0..d.config.seats {
+        if raw == spec.seat.raw { continue }
+        let seat = bwl.SeatId { raw }
+        let candidate = bwl.InputGrantSpec { seat, ..spec }
+        if utterance_conflict(d, candidate, client) { continue }
+        if (try check_input_bindings(candidate, d.compositor.seat_bindings(spec.world, seat, client))).is_err() { continue }
+        let busy = false
+        for l in d.inputs.live {
+            let keyboard = input_keyboard(spec.classes) && input_keyboard(l.spec.classes)
+            let pointer = input_pointer(spec.classes) && input_pointer(l.spec.classes)
+            if seat == l.spec.seat {
+                if client == l.client && (keyboard || pointer) { busy = true }
+            } else if spec.root == l.spec.root {
+                let overlap = true
+                if spec.r#region is .Some(a) && l.spec.r#region is .Some(b) {
+                    overlap = a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height
+                }
+                if keyboard || pointer && overlap { busy = true }
+            }
+        }
+        if !busy { free.push(raw) }
+    }
+    free
+}
+
+priv fn acquire_input(mut d: ArgosDaemon, owner: u64, p: InputLeaseAcquireParams) -> InputLeaseAcquireReply fails { InputLeaseError } {
+    if p.seat >= d.config.seats { fail .InvalidParams { detail: "unknown seat" } }
+    let w = input_target(d, p.win_id, p.handle) catch {
+        AgentWmError.InvalidParams { detail } => fail .InvalidParams { detail }
+        _ => fail .NotLeasable { reason: "target_gone" }
+    }
+    let spec = input_scope(p, w.surface)?
+    if d.takeover.is_locked(w.win_id) {
+        fail .NotLeasable { reason: if d.takeover.session_locked { "session_locked" } else { "blocked" } }
+    }
+    let .Some(seq) = d.compositor.window_snapshot(w.surface) else { fail .NotLeasable { reason: "target_gone" } }
+    let bound = check_input_bindings(spec, d.compositor.seat_bindings(spec.world, spec.seat, w.client))?
+    if utterance_conflict(d, spec, w.client) {
+        fail .LeaseConflict { with: "utterance_lease", holder: "other", free_seats: free_input_seats(d, spec, w.client) }
+    }
+    let outcome = d.compositor.grant_input(spec) catch { _ => fail .NotLeasable { reason: "unavailable" } }
+    let engine = match outcome {
+        .Granted { id, .. } => id
+        .Conflict { with } => {
+            let mine = d.inputs.live.any({ l => l.owner == owner && l.engine == with })
+            fail .LeaseConflict { with: "input_lease", holder: if mine { "self" } else { "other" }, free_seats: free_input_seats(d, spec, w.client) }
+        }
+    }
+    let l = grant_input(mut d.inputs, mut d.leases, owner, engine, w.win_id, w.client, spec)
+    InputLeaseAcquireReply {
+        grant_id: l.grant_id, win_id: w.win_id.raw, handle: w.handle.clone(), seat: p.seat, route: input_route(p.seat),
+        classes: p.classes.clone(), r#region: p.r#region, ttl_ms: p.ttl_ms, bound, seq: seq.damage_seq,
+    }
+}
+
+priv fn input_holds(c: bwl.Compositor, id: bwl.InputGrantId) -> InputHolds {
+    let .Some(s) = c.input_grant(id) else { return InputHolds {} }
+    InputHolds { keys: s.held_keys, buttons: s.held_buttons }
+}
+
+priv fn leased_batch(mut d: ArgosDaemon, owner: u64, p: InputLeaseBatchParams) -> InputLeaseBatchReply
+    needs { std.sys.Clock, bwl.SocketIo, bwl.ScmSys }
+    fails { InputLeaseError }
+{
+    let l = owned_input(d.inputs, owner, p.grant_id)?
+    let snapshot = d.compositor.input_grant(l.engine)
+    let total = p.events.len()
+    let reply = InputLeaseBatchReply { applied: 0, total, released: InputHolds {}, held: InputHolds {}, seq: 0 }
+    if snapshot.is_none() {
+        reply.refused = .Some(InputRefusal { index: 0, reason: "ended" })
+        return reply
+    }
+    let w = input_target(d, .Some(l.win_id.raw), .None) catch { _ => fail .NotLeasable { reason: "target_gone" } }
+    let .Some(info) = d.compositor.window_snapshot(w.surface) else { fail .NotLeasable { reason: "target_gone" } }
+    reply.seq = info.damage_seq
+    let b = d.compositor.window_bounds(w.surface, true) catch { _ => fail .NotLeasable { reason: "no_bounds" } }
+    let now = monotonic_ms().to_u32()
+    let admission = admit_input_batch(d.inputs, owner, p, snapshot, d.takeover, reply.seq, w.damage_log, b.origin_x, b.origin_y, now)?
+    match admission {
+        .Refused { index, reason } => reply.refused = .Some(InputRefusal { index, reason })
+        .Ready { batches } => {
+            let _ = check_input_bindings(l.spec, d.compositor.seat_bindings(l.spec.world, l.spec.seat, l.client))?
+            emit_input(mut d.compositor, l, batches, mut reply)
+        }
+    }
+    reply.held = input_holds(d.compositor, l.engine)
+    reply
+}
+
+/// Only successful presses from this dispatch are reversible. Never synthesize
+/// releases for earlier batches, even when a refusal follows a modifier chord.
+priv fn track_press(mut undo: Vec<bwl.SeatInput>, input: bwl.SeatInput) {
+    match input {
+        .Key { key, pressed, time_ms } => {
+            if pressed { undo.push(.Key { key, pressed: false, time_ms }) }
+            else { undo.retain({ u => !(u is .Key { key: k, .. } && k == key) }) }
+        }
+        .PointerButton { button, pressed, time_ms, sx, sy } => {
+            if pressed { undo.push(.PointerButton { button, pressed: false, time_ms, sx, sy }) }
+            else { undo.retain({ u => !(u is .PointerButton { button: b, .. } && b == button) }) }
+        }
+        _ => ()
+    }
+}
+
+priv fn compensate_input(mut c: bwl.Compositor, l: InputLease, mut undo: Vec<bwl.SeatInput>) -> InputHolds needs { bwl.SocketIo } {
+    let released = InputHolds {}
+    while !undo.is_empty() {
+        let u = undo.pop() catch { NotFound { .. } => break }
+        let outcome = c.inject_granted(l.engine, u) ?? .NoGrant
+        if outcome != .Delivered { continue }
+        match u {
+            .Key { key, .. } => {
+                released.keys.push(key)
+                if is_modifier_key(key) {
+                    let keys = input_holds(c, l.engine).keys
+                    let depressed: u32 = 0
+                    for (name, bit) in MODIFIERS {
+                        if bwl.evdev_key_from_name(name) is .Some(code) && keys.contains(code) { depressed |= bit }
+                    }
+                    let mods = bwl.ModifierState { depressed, latched: 0, locked: 0, group: 0 }
+                    let _ = c.inject_granted(l.engine, .Modifiers { mods }) ?? .NoGrant
+                }
+            }
+            .PointerButton { button, .. } => released.buttons.push(button)
+            _ => ()
+        }
+    }
+    released
+}
+
+priv fn emit_input(mut c: bwl.Compositor, l: InputLease, batches: [Vec<InputPrimitive>], mut reply: InputLeaseBatchReply)
+    needs { bwl.SocketIo, bwl.ScmSys }
+{
+    let undo: Vec<bwl.SeatInput> = []
+    for batch in batches {
+        for step in batch {
+            let reason = match step {
+                .UnicodeKeymap { codepoints } => {
+                    if (try c.set_unicode_keymap(l.spec.root, codepoints)).is_err() { "no_text_sink" } else { "" }
+                }
+                .Send { input } => {
+                    let result = try c.inject_granted(l.engine, input)
+                    match result {
+                        .Ok(.Delivered) => {
+                            track_press(mut undo, input)
+                            ""
+                        }
+                        .Ok(.Unheard) => if input is .Text { .. } { "no_text_sink" } else { "unheard" }
+                        .Ok(.ClassDenied) => "class_denied"
+                        .Ok(.OutOfRegion) => "out_of_region"
+                        .Ok(.Miss) => "miss"
+                        .Ok(.NotHeld) => "not_held"
+                        .Ok(.Busy) => "busy"
+                        .Ok(.NoGrant) => "ended"
+                        .Err(_) => "backend_failed"
+                    }
+                }
+            }
+            if reason != "" {
+                reply.refused = .Some(InputRefusal { index: reply.applied, reason })
+                reply.released = compensate_input(mut c, l, mut undo)
+                return
+            }
+        }
+        reply.applied += 1
+    }
+}
