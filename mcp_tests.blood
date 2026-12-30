@@ -191,11 +191,12 @@ priv fn is_tool_error(reply: str) -> bool {
     reply.contains("\"isError\":true")
 }
 
-priv const SESSION_TOOLS: [str; 29] = [
+priv const SESSION_TOOLS: [str; 35] = [
     "spawn", "windows", "shot", "click", "move", "drag", "scroll", "key", "type", "wait_window", "wait_damage", "wait_idle",
     "clipboard_get", "clipboard_set", "handoff_request", "handoff_wait", "handoff_cancel", "close_window", "resize",
     "input_batch", "damage_rects", "hello", "scene_graph", "set_window_status", "lease_acquire", "lease_update", "lease_commit",
-    "lease_abort", "lease_events",
+    "lease_abort", "lease_events", "seats", "input_lease_acquire", "input_lease_renew", "input_lease_batch",
+    "input_lease_release", "input_lease_events",
 ]
 
 test "mcp attached: the catalog neither starts nor stops sessions, and no tool takes one" {
@@ -703,6 +704,22 @@ test "mcp live: the program starts, drives and ends a session over its standard 
                     assert !mcp_ask(mut guest, MCP_LIST)?.contains("session_st")
                     let seen: McpWindows = mcp_result(mut guest, "windows", "{}")?
                     assert seen.windows.len() == 1 && seen.windows[0].win_id == foot.win_id
+                    // The guest owns the grant across calls, not the server sharing its daemon.
+                    let acquire = "{$win,\"classes\":[\"keys\"]}"
+                    let grant: InputLeaseAcquireReply = mcp_result(mut guest, "input_lease_acquire", acquire)?
+                    let seats: SeatsReply = mcp_result(mut guest, "seats", "{}")?
+                    assert seats.seats[0].mine
+                    let g = grant.grant_id
+                    let id = "\"grant_id\":$g"
+                    let _: InputLeaseRenewReply = mcp_result(mut guest, "input_lease_renew", "{$id,\"ttl_ms\":10000}")?
+                    let batch = "{$id,\"events\":[{\"kind\":\"key\",\"key\":\"a\"}]}"
+                    assert is_tool_error(mcp_ask(mut server, tool_call_line("input_lease_batch", batch))?)
+                    let applied: InputLeaseBatchReply = mcp_result(mut guest, "input_lease_batch", batch)?
+                    assert applied.applied == 1
+                    let _: InputLeaseReleaseReply = mcp_result(mut guest, "input_lease_release", "{$id}")?
+                    let history: InputLeaseEventsReply = mcp_result(mut guest, "input_lease_events", "{}")?
+                    assert history.events[0].grant_id == g
+                    let _: InputLeaseAcquireReply = mcp_result(mut guest, "input_lease_acquire", acquire)?
                     guest.close_stdin()
                     assert guest.wait_within(10_000_000_000)? is .Some(.Code { code: 0 })
                 }

@@ -59,6 +59,7 @@ priv fn encode_records(records: [JournalRecord]) -> str {
 
 /// In-memory journal that numbers records from 1.
 pub struct JournalRecorder {
+    priv refs: InputLeaseRefs = InputLeaseRefs {}
     pub next_seq: u64
     pub records: Vec<JournalRecord>
 }
@@ -217,11 +218,18 @@ priv fn replay_call(mut dispatcher: ArgosDispatcher, seq: u64, method: str, para
 /// A redacted `type` fails `InvalidParams`, because its text is not in the journal. With `verify_keyframes`, each keyframe captures its window and compares pixel hashes: a difference is
 /// counted, but a window that cannot be captured fails `BackendError`. Events are not compared.
 priv fn replay_journal(records: [JournalRecord], mut dispatcher: ArgosDispatcher, verify_keyframes: bool) -> ReplayReport
-    needs { WindowBackend, ProcessSpawner, std.sys.Fs }
+    needs { InputLeaseBackend, WindowBackend, ProcessSpawner, std.sys.Fs }
     fails { ArgosError }
 {
     let report = ReplayReport { actions_replayed: 0, sync_waits_matched: 0, keyframes_verified: 0, keyframe_mismatches: 0 }
+    let refs = InputLeaseRefs {}
     for record in records {
+        let step = lease_step(record.entry) catch { bad => fail .InvalidParams { detail: bad.format() } }
+        if step is .Some(action) {
+            replay_input(mut refs, record.seq, action)?
+            if record.entry is .Action { .. } { report.actions_replayed += 1 }
+            continue
+        }
         match record.entry {
             .Action { method, params_json } => {
                 if is_redacted(method, params_json) {
@@ -292,7 +300,19 @@ priv fn push_comment(mut out: str, text: str) {
 /// instead of skipping it. A human's `resume` is a comment, since the `argos.handoff` before it waits for one.
 pub fn export_psychoscript(records: [JournalRecord]) -> str {
     let out = ""
+    let refs = InputLeaseRefs {}
     for record in records {
+        match (try lease_step(record.entry)) {
+            .Ok(.None) => ()
+            .Ok(.Some(step)) => {
+                if !export_input(mut out, mut refs, record.seq, step) { out.push("throw new Error('invalid or redacted input lease');\n") }
+                continue
+            }
+            _ => {
+                out.push("throw new Error('invalid or redacted input lease');\n")
+                continue
+            }
+        }
         match record.entry {
             .Action { method, params_json } => {
                 let valid: Result<(), jsonrpc.Error> = try jsonrpc.validate_params_bytes(params_json)
@@ -323,4 +343,136 @@ pub fn export_psychoscript(records: [JournalRecord]) -> str {
         }
     }
     out
+}
+
+/// The replay clock is the journal order, not the elapsed time between calls.
+/// Neither acquisition nor renewal schedules a timer on replay.
+priv fn input_acquired(mut r: JournalRecorder, elapsed: u64, owner: u64, reply: InputLeaseAcquireReply) -> JournalRecord {
+    let target = InputLeaseAcquireParams {
+        win_id: .Some(reply.win_id), seat: reply.seat, classes: reply.classes.clone(), r#region: reply.r#region,
+    }
+    let _ = bind_input_ref(mut r.refs, r.next_seq, reply.grant_id)
+    r.input_entry(elapsed, owner, .Action { method: "input_lease_acquire", params_json: std.json.encode(target) })
+}
+
+priv fn JournalRecorder.input_entry(mut r: JournalRecorder, elapsed: u64, owner: u64, move entry: JournalEntry) -> JournalRecord {
+    let actor: ActorKind = if entry is .Event { .. } { .Compositor } else { .AgentRpc }
+    let record = JournalRecord { seq: r.next_seq, elapsed_ms: elapsed, actor, principal: "rpc:$owner", entry }
+    r.next_seq += 1
+    r.records.push(record.clone())
+    record
+}
+
+priv fn input_ended(mut r: JournalRecorder, elapsed: u64, owner: u64, id: u64, win: u64, reason: str) -> Option<JournalRecord> {
+    let .Some(lease_ref) = input_reference(r.refs, id) else { return .None }
+    let _ = finish_input_ref(mut r.refs, lease_ref)
+    let detail = std.json.encode(RecordedEnd { lease_ref, reason: reason.clone() })
+    if reason == "released" {
+        return .Some(r.input_entry(elapsed, owner, .Action { method: "input_lease_release", params_json: detail }))
+    }
+    .Some(r.input_entry(elapsed, owner, .Event {
+        kind: "input_lease_ended", win_id: .Some(win), damage_seq: .None, detail_json: detail,
+    }))
+}
+
+priv fn input_applied(mut r: JournalRecorder, elapsed: u64, owner: u64, p: InputLeaseBatchParams, reply: InputLeaseBatchReply) -> Option<JournalRecord> {
+    let .Some(lease_ref) = input_reference(r.refs, p.grant_id) else { return .None }
+    if reply.applied == 0 { return .None }
+    let events = p.events.slice(0, reply.applied)
+    for ev in mut events {
+        if ev.redact { ev.text = REDACTED_TEXT }
+    }
+    // Compensation undoes only holds made by this prefix, never earlier batches.
+    for code in reply.released.keys {
+        let matched = for ev in p.events[0..reply.applied] {
+            if ev.kind == "key" && ev.action == "down" && bwl.evdev_key_from_name(ev.key) == .Some(code) {
+                events.push(LeasedEvent { kind: "key", key: ev.key.clone(), action: "up" })
+                break true
+            }
+        } else { false }
+        if !matched {
+            for (name, _) in MODIFIERS {
+                if bwl.evdev_key_from_name(name) == .Some(code) {
+                    events.push(LeasedEvent { kind: "key", key: name.clone(), action: "up" })
+                    break
+                }
+            }
+        }
+    }
+    for code in reply.released.buttons {
+        let button = match code { 273 => "right", 274 => "middle", _ => "left" }
+        for i in 0..reply.applied {
+            let ev = p.events[reply.applied - 1 - i]
+            if ev.kind == "pointer" && ev.pointer_kind == "down" && ev.button == button {
+                events.push(LeasedEvent { kind: "pointer", pointer_kind: "up", x: ev.x, y: ev.y, button })
+                break
+            }
+        }
+    }
+    let params_json = std.json.encode(RecordedBatch { lease_ref, events })
+    .Some(r.input_entry(elapsed, owner, .Action { method: "input_lease_batch", params_json }))
+}
+
+priv enum LeaseStep {
+    Acquire { target: InputLeaseAcquireParams }
+    Batch { batch: RecordedBatch }
+    Release { lease_ref: u64 }
+}
+
+priv fn lease_step(entry: JournalEntry) -> Option<LeaseStep> fails { std.json.Bad } {
+    match entry {
+        .Action { method, params_json } => match method {
+            "input_lease_acquire" => {
+                let target: InputLeaseAcquireParams = std.json.decode(params_json)?
+                target.ttl_ms = .None
+                .Some(.Acquire { target })
+            }
+            "input_lease_batch" => .Some(.Batch { batch: std.json.decode<RecordedBatch>(params_json)? })
+            "input_lease_release" => .Some(.Release { lease_ref: std.json.decode<RecordedEnd>(params_json)?.lease_ref })
+            _ => .None
+        }
+        .Event { kind, detail_json, .. } if kind == "input_lease_ended" => .Some(.Release { lease_ref: std.json.decode<RecordedEnd>(detail_json)?.lease_ref })
+        _ => .None
+    }
+}
+
+priv fn replay_input(mut refs: InputLeaseRefs, seq: u64, step: LeaseStep) needs { InputLeaseBackend } fails { ArgosError } {
+    let invalid = ArgosError.InvalidParams { detail: "invalid lease reference or redacted input at seq $seq" }
+    let failed = ArgosError.BackendError { detail: "lease replay failed at seq $seq" }
+    match step {
+        .Acquire { target } => {
+            let reply = InputLeaseBackend.acquire(target) catch { _ => fail failed }
+            if !bind_input_ref(mut refs, seq, reply.grant_id) { fail invalid }
+        }
+        .Batch { batch } => {
+            let .Some(grant_id) = resolve_input_ref(refs, batch.lease_ref) else { fail invalid }
+            if batch.events.any({ e => e.redact }) { fail invalid }
+            let p = InputLeaseBatchParams { grant_id, events: batch.events.clone() }
+            let reply = InputLeaseBackend.batch(p) catch { _ => fail failed }
+            if reply.refused.is_some() || reply.applied != batch.events.len() { fail failed }
+        }
+        .Release { lease_ref } => {
+            let .Some(grant_id) = finish_input_ref(mut refs, lease_ref) else { fail invalid }
+            let _ = InputLeaseBackend.release(InputLeaseReleaseParams { grant_id }) catch { _ => fail failed }
+        }
+    }
+}
+
+priv fn export_input(mut out: str, mut refs: InputLeaseRefs, seq: u64, step: LeaseStep) -> bool {
+    match step {
+        .Acquire { target } => {
+            if !bind_input_ref(mut refs, seq, seq) { return false }
+            out.push("const L$seq = await argos.input_lease_acquire(${std.json.encode(target)});\n")
+        }
+        .Batch { batch } => {
+            let .Some(id) = resolve_input_ref(refs, batch.lease_ref) else { return false }
+            if batch.events.any({ e => e.redact }) { return false }
+            out.push("await argos.input_lease_batch({grant_id: L$id.grant_id, events: ${std.json.encode(batch.events)}});\n")
+        }
+        .Release { lease_ref } => {
+            let .Some(id) = finish_input_ref(mut refs, lease_ref) else { return false }
+            out.push("await argos.input_lease_release({grant_id: L$id.grant_id});\n")
+        }
+    }
+    true
 }

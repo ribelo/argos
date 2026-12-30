@@ -330,6 +330,8 @@ priv const MODS_PROP: str = r#""mods":{"type":"array","items":{"type":"string","
 priv const MIME_PROP: str = r#""mime":{"type":"string","default":"text/plain;charset=utf-8"}"#
 
 priv const HANDLE_PROP: str = r#""handle":{"type":"string","description":"Spoken handle of the window, from scene_graph, instead of win_id."}"#
+priv const GRANT_PROP: str = r#""grant_id":{"type":"integer","minimum":1}"#
+priv const INPUT_TTL_PROP: str = r#""ttl_ms":{"type":"integer","minimum":1,"maximum":4294967295}"#
 priv const LEASE_PROP: str = r#""lease_id":{"type":"integer","minimum":1,"description":"From lease_acquire."}"#
 
 priv fn timeout_prop(fallback: u64) -> str {
@@ -559,6 +561,20 @@ priv fn agent_wm_tools(config: McpServerConfig) -> Vec<mcp.Tool> fails { mcp.Err
             [LEASE_PROP, r#""text":{"type":"string"}"#], ["lease_id", "text"], false,
         )?,
         session_tool(config, "lease_abort", "End a lease without typing anything.", [LEASE_PROP], ["lease_id"], false)?,
+        session_tool(config, "seats", "Discover seats and grants owned on this connection.",
+            [r#""world_id":{"type":"integer","minimum":1}"#], [], true)?,
+        session_tool(config, "input_lease_acquire", "Acquire input on win_id or handle until release, expiry or disconnect. Region uses root-surface coordinates.",
+            [WIN_PROP, HANDLE_PROP, r#""seat":{"type":"integer","minimum":0}"#, INPUT_TTL_PROP,
+             r#""classes":{"type":"array","minItems":1,"items":{"enum":["focus","keys","text","motion","buttons","scroll","relative","gestures"]}}"#,
+             r#""region":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"},"width":{"type":"integer","minimum":1},"height":{"type":"integer","minimum":1}},"required":["x","y","width","height"],"additionalProperties":false}"#], ["classes"], false)?,
+        session_tool(config, "input_lease_renew", "Renew an owned grant without dropping holds.",
+            [GRANT_PROP, INPUT_TTL_PROP], ["grant_id", "ttl_ms"], false)?,
+        session_tool(config, "input_lease_batch", "Apply events on an owned grant. Check applied, refused, released and held before continuing.",
+            [GRANT_PROP, r#""expect_seq":{"type":"integer","minimum":0}"#,
+             r#""events":{"type":"array","items":{"type":"object","required":["kind"],"properties":{"kind":{"enum":["focus","key","type","pointer","relative","gesture"]},"key":{"type":"string"},"action":{"enum":["down","up","tap"]},"mods":{"type":"array","items":{"type":"string"}},"text":{"type":"string"},"redact":{"type":"boolean"},"pointer_kind":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"button":{"type":"string"},"clicks":{"type":"integer"},"to_x":{"type":"number"},"to_y":{"type":"number"},"dx":{"type":"number"},"dy":{"type":"number"},"gesture":{"type":"string"},"fingers":{"type":"integer"},"scale":{"type":"number"},"rotation":{"type":"number"},"cancelled":{"type":"boolean"}},"additionalProperties":false}}"#], ["grant_id", "events"], false)?,
+        session_tool(config, "input_lease_release", "Release an owned grant and its holds.", [GRANT_PROP], ["grant_id"], false)?,
+        session_tool(config, "input_lease_events", "List ended grants for this connection after a cursor.",
+            [r#""after":{"type":"integer","minimum":0}"#], [], true)?,
         session_tool(config, "lease_events", "List how the last leases ended.", [], [], true)?,
     ]
 }
@@ -790,6 +806,42 @@ priv fn call_mcp_tool(config: McpServerConfig, name: str, args: str) -> mcp.Tool
             let a: McpLeaseAbortArgs = decode_args(args)?
             tell_agent(target_session(config, a.session)?, name, std.json.encode(LeaseAbortParams { lease_id: a.lease_id }))?
             structured(McpDone { ok: true })?
+        }
+        "seats" => {
+            let a: McpSeatsArgs = decode_args(args)?
+            let params = std.json.encode(SeatsParams { world_id: a.world_id })
+            let reply: SeatsReply = ask_agent(target_session(config, a.session)?, name, params)?
+            structured(reply)?
+        }
+        "input_lease_acquire" => {
+            let a: McpInputLeaseAcquireArgs = decode_args(args)?
+            let params = std.json.encode(InputLeaseAcquireParams { win_id: a.win_id, handle: a.handle, seat: a.seat, classes: a.classes, r#region: a.r#region, ttl_ms: a.ttl_ms })
+            let reply: InputLeaseAcquireReply = ask_agent(target_session(config, a.session)?, name, params)?
+            structured(reply)?
+        }
+        "input_lease_batch" => {
+            let a: McpInputLeaseBatchArgs = decode_args(args)?
+            let params = std.json.encode(InputLeaseBatchParams { grant_id: a.grant_id, expect_seq: a.expect_seq, events: a.events })
+            let reply: InputLeaseBatchReply = ask_agent(target_session(config, a.session)?, name, params)?
+            structured(reply)?
+        }
+        "input_lease_renew" => {
+            let a: McpInputLeaseRenewArgs = decode_args(args)?
+            let params = std.json.encode(InputLeaseRenewParams { grant_id: a.grant_id, ttl_ms: a.ttl_ms })
+            let reply: InputLeaseRenewReply = ask_agent(target_session(config, a.session)?, name, params)?
+            structured(reply)?
+        }
+        "input_lease_release" => {
+            let a: McpInputLeaseReleaseArgs = decode_args(args)?
+            let params = std.json.encode(InputLeaseReleaseParams { grant_id: a.grant_id })
+            let reply: InputLeaseReleaseReply = ask_agent(target_session(config, a.session)?, name, params)?
+            structured(reply)?
+        }
+        "input_lease_events" => {
+            let a: McpInputLeaseEventsArgs = decode_args(args)?
+            let params = std.json.encode(InputLeaseEventsParams { after: a.after })
+            let reply: InputLeaseEventsReply = ask_agent(target_session(config, a.session)?, name, params)?
+            structured(reply)?
         }
         "lease_events" => {
             let a: McpSessionArgs = decode_args(args)?
@@ -1171,6 +1223,31 @@ priv fn release_owned_sessions(move owned: std.sync.Shared<std.sync.Mutex<Vec<Ow
     std.sync.Shared.release_mutex_with(move owned) { move sessions => close_owned_sessions(move sessions) }
 }
 
+/// Keep the fd (and thus the daemon owner token) until session teardown.
+priv linear struct AgentLink {
+    session: str
+    fd: std.os.Fd
+}
+
+priv fn drop_links(mut links: Vec<AgentLink>, session: str) needs { std.sys.Net } {
+    let previous = std.mem.replace(mut links, Vec.new_linear<AgentLink>())
+    for link in move previous {
+        if session.is_empty() || link.session == session {
+            let AgentLink { fd, .. } = move link
+            std.sys.Net.close_quiet(move fd)
+        } else { links.push_linear(move link) }
+    }
+}
+
+priv fn close_links(move links: std.sync.Shared<std.sync.Mutex<Vec<AgentLink>>>) needs { std.sys.Net } {
+    std.sync.Shared.release_mutex_with(move links) { move all =>
+        Vec.drain_with(move all) { move link =>
+            let AgentLink { fd, .. } = move link
+            std.sys.Net.close_quiet(move fd)
+        }
+    }
+}
+
 /// The backend of `argos mcp`. With `attached`, the agent socket of the one session it uses. Without it, sessions
 /// below `base_dir` that it starts itself and that end with this layer.
 priv layer McpBackend.Live(attached: Option<str>, base_dir: str): McpBackend
@@ -1178,6 +1255,8 @@ priv layer McpBackend.Live(attached: Option<str>, base_dir: str): McpBackend
 {
     let owned: std.sync.Shared<std.sync.Mutex<Vec<OwnedSession>>> = std.sync.Shared.new_mutex(Vec.new_linear<OwnedSession>())
     defer release_owned_sessions(move owned)
+    let links: std.sync.Shared<std.sync.Mutex<Vec<AgentLink>>> = std.sync.Shared.new_mutex(Vec.new_linear<AgentLink>())
+    defer close_links(move links)
 
     fn owned_sessions() -> Vec<str> {
         owned.with_mutex(|mut all: Vec<OwnedSession>| -> Vec<str> {
@@ -1195,6 +1274,7 @@ priv layer McpBackend.Live(attached: Option<str>, base_dir: str): McpBackend
         info
     }
     fn stop_session(session: str) fails { ArgosError } {
+        links.with_mutex(|mut all: Vec<AgentLink>| { drop_links(mut all, session) })
         let stopped = owned.with_mutex(|mut all: Vec<OwnedSession>| -> u64 {
             close_sessions_where(mut all) { mut s => s.name == session }
         })
@@ -1221,7 +1301,22 @@ priv layer McpBackend.Live(attached: Option<str>, base_dir: str): McpBackend
         } catch {
             jsonrpc.Error { message, .. } => fail .InvalidParams { detail: message }
         }
-        send_rpc_line(socket, request)?
+        let result = links.with_mutex(|mut all: Vec<AgentLink>| -> Result<str, ArgosError> {
+            try {
+                if !all.any({ link => link.session == session }) {
+                    let fd = std.sys.Unix.connect(socket) catch { e => fail io_error("connect agent", e) }
+                    all.push_linear(AgentLink { session: session.clone(), fd: move fd })
+                }
+                let .Some(at) = all.find_index({ link => link.session == session }) else { fail .BackendError { detail: "missing connection" } }
+                kept_rpc(all[at].fd, request) catch {
+                    e => {
+                        drop_links(mut all, session)
+                        fail e
+                    }
+                }
+            }
+        })
+        result?
     }
 }
 

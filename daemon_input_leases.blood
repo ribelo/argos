@@ -7,7 +7,7 @@ priv fn input_params<P: std.Json>(req: jsonrpc.Request) -> P fails { InputLeaseE
 }
 
 priv fn answer_input(mut d: ArgosDaemon, fd: i32, req: jsonrpc.Request, mut out: std.bytes.Bytes)
-    needs { std.sys.Clock, bwl.SocketIo, bwl.ScmSys }
+    needs { std.sys.Fs, std.sys.Clock, bwl.SocketIo, bwl.ScmSys }
     fails { InputLeaseError }
 {
     let .Some(at) = d.clients.find_index({ c => c.fd == fd }) else { fail .LeaseEnded { reason: "owner_gone" } }
@@ -24,8 +24,17 @@ priv fn answer_input(mut d: ArgosDaemon, fd: i32, req: jsonrpc.Request, mut out:
             }
             jsonrpc.encode_result_into(req.id, SeatsReply { world_id: SESSION_WORLD, focus_policy: "per_client_spoofed", seats }, mut out)
         }
-        "input_lease_acquire" => jsonrpc.encode_result_into(req.id, acquire_input(mut d, owner, input_params(req)?)?, mut out)
-        "input_lease_batch" => jsonrpc.encode_result_into(req.id, leased_batch(mut d, owner, input_params(req)?)?, mut out)
+        "input_lease_acquire" => {
+            let reply = acquire_input(mut d, owner, input_params(req)?)?
+            journal_acquired(mut d, owner, reply)
+            jsonrpc.encode_result_into(req.id, reply, mut out)
+        }
+        "input_lease_batch" => {
+            let p: InputLeaseBatchParams = input_params(req)?
+            let reply = leased_batch(mut d, owner, p)?
+            journal_applied(mut d, owner, p, reply)
+            jsonrpc.encode_result_into(req.id, reply, mut out)
+        }
         "input_lease_renew" => {
             let p: InputLeaseRenewParams = input_params(req)?
             let l = owned_input(d.inputs, owner, p.grant_id)?
@@ -48,23 +57,30 @@ priv fn answer_input(mut d: ArgosDaemon, fd: i32, req: jsonrpc.Request, mut out:
     }
 }
 
-priv fn disconnect_grants(mut d: ArgosDaemon, owner: u64) needs { bwl.SocketIo } {
+priv fn disconnect_grants(mut d: ArgosDaemon, owner: u64) needs { std.sys.Fs, std.sys.Clock, bwl.SocketIo } {
     // The per-owner ring dies with the connection. Later confirmations cannot
     // recreate it or leak events to the next user of this fd.
-    for l in disconnect_input(mut d.inputs, owner) { let _ = d.compositor.revoke_input_grant(l.engine) }
+    for l in disconnect_input(mut d.inputs, owner) {
+        let _ = d.compositor.revoke_input_grant(l.engine)
+        journal_end(mut d, l, "owner_gone")
+    }
 }
 
-priv fn revoke_grant(mut d: ArgosDaemon, l: InputLease, reason: str) needs { bwl.SocketIo } {
-    if d.compositor.revoke_input_grant(l.engine) { let _ = end_input(mut d.inputs, l.engine, reason) }
+priv fn finish_grant(mut d: ArgosDaemon, id: bwl.InputGrantId, reason: str) needs { std.sys.Clock, std.sys.Fs } {
+    if end_input(mut d.inputs, id, reason) is .Some(l) { journal_end(mut d, l, reason) }
 }
 
-priv fn revoke_window_inputs(mut d: ArgosDaemon, win_id: WinId, reason: str) needs { bwl.SocketIo } {
+priv fn revoke_grant(mut d: ArgosDaemon, l: InputLease, reason: str) needs { std.sys.Fs, std.sys.Clock, bwl.SocketIo } {
+    if d.compositor.revoke_input_grant(l.engine) { finish_grant(mut d, l.engine, reason) }
+}
+
+priv fn revoke_window_inputs(mut d: ArgosDaemon, win_id: WinId, reason: str) needs { std.sys.Fs, std.sys.Clock, bwl.SocketIo } {
     for l in d.inputs.live.clone() {
         if l.win_id == win_id { revoke_grant(mut d, l, reason) }
     }
 }
 
-priv fn preempt_input(mut d: ArgosDaemon, w: ManagedWindow, keyboard: bool) needs { bwl.SocketIo } {
+priv fn preempt_input(mut d: ArgosDaemon, w: ManagedWindow, keyboard: bool) needs { std.sys.Fs, std.sys.Clock, bwl.SocketIo } {
     for l in d.inputs.live.clone() {
         if l.spec.root != w.surface && (l.spec.seat != bwl.PRIMARY_SEAT || l.client != w.client) { continue }
         if if keyboard { input_keyboard(l.spec.classes) } else { input_pointer(l.spec.classes) } {

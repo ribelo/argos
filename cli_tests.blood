@@ -552,3 +552,12 @@ test "send_rpc_line reports an unreachable daemon and a multi-line request" {
         assert (try send_rpc_line("/nonexistent/agent.sock", "{\n}")) is .Err(.InvalidParams { .. })
     }
 }
+
+test "lease session accepts only request frames that expect a reply" {
+    assert cli_route(["seats"])? is .Input { stream: false, .. }
+    assert cli_route(["--session", "one", "lease-session"])? is .Input { stream: true, .. }
+    assert (try cli_route(["lease-session", "extra"])) is .Err(_)
+    assert lease_request(r#"{"jsonrpc":"2.0","id":1,"method":"input_lease_events"}"#)
+    assert !lease_request(r#"{"jsonrpc":"2.0","method":"seats"}"#)
+    assert !lease_request(r#"{"jsonrpc":"2.0","id":1,"method":"spawn"}"#)
+}

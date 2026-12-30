@@ -1,11 +1,5 @@
 namespace argos
 
-/// Inputs that reached the mock backend, in order; the mock renders its frame from them.
-priv service JournalInputs {
-    fn add(input: str)
-    fn all() -> Vec<str>
-}
-
 priv layer JournalInputs.Memory: JournalInputs {
     let inputs: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
     fn add(input: str) {
@@ -225,7 +219,7 @@ priv fn record_live_session() -> str
 priv fn replay_fresh(jsonl: str, tint: u8, verify: bool) -> (ReplayReport, Vec<str>)
     fails { ArgosError, std.sys.IoError }
 {
-    provide { std.sys.MemFs, JournalInputs.Memory, WindowBackend.JournalMock(tint), ProcessSpawner.JournalMock } {
+    provide { std.sys.MemFs, JournalInputs.Memory, InputLeaseBackend.JournalMock, WindowBackend.JournalMock(tint), ProcessSpawner.JournalMock } {
         std.sys.write_text("/events.jsonl", jsonl)?
         let d = journal_dispatcher()
         let report = replay_journal(read_journal_file("/events.jsonl")?, mut d, verify)?
@@ -234,7 +228,7 @@ priv fn replay_fresh(jsonl: str, tint: u8, verify: bool) -> (ReplayReport, Vec<s
 }
 
 test "a recorded session replays deterministically and a mutated frame is a mismatch" {
-    let jsonl = provide { std.sys.MemFs, JournalInputs.Memory, WindowBackend.JournalMock(0), ProcessSpawner.JournalMock } {
+    let jsonl = provide { std.sys.MemFs, JournalInputs.Memory, InputLeaseBackend.JournalMock, WindowBackend.JournalMock(0), ProcessSpawner.JournalMock } {
         record_live_session()?
     }
     let clean = ReplayReport { actions_replayed: 6, sync_waits_matched: 0, keyframes_verified: 1, keyframe_mismatches: 0 }
@@ -254,7 +248,7 @@ test "a recorded session replays deterministically and a mutated frame is a mism
 
 /// Replays one action followed by a good one; returns the failure code and the inputs that got through.
 priv fn replay_faulty(method: str, params: str) -> (i64, u64) {
-    provide { std.sys.MemFs, JournalInputs.Memory, WindowBackend.JournalMock(0), ProcessSpawner.JournalMock } {
+    provide { std.sys.MemFs, JournalInputs.Memory, InputLeaseBackend.JournalMock, WindowBackend.JournalMock(0), ProcessSpawner.JournalMock } {
         let r = JournalRecorder.new()
         let _ = r.record_action(0, .AgentRpc, method, params)
         let _ = r.record_action(1, .AgentRpc, "clipboard_set", r#"{"text":"after"}"#)
@@ -273,7 +267,7 @@ test "replay stops at the first failing action" {
 }
 
 test "a keyframe of a window that is gone fails instead of counting as a mismatch" {
-    provide { std.sys.MemFs, JournalInputs.Memory, WindowBackend.JournalMock(0), ProcessSpawner.JournalMock } {
+    provide { std.sys.MemFs, JournalInputs.Memory, InputLeaseBackend.JournalMock, WindowBackend.JournalMock(0), ProcessSpawner.JournalMock } {
         let r = JournalRecorder.new()
         let _ = r.record_keyframe(0, 8, 1, "00", "png", "/k.png")
         let d = journal_dispatcher()
@@ -340,4 +334,64 @@ test "recorded text cannot escape into exported code" {
         // event: keyframe win_id=7 damage_seq=1 expected pixel_hash=00 ff
 
         """
+}
+
+test "input lease journal: interleaved principals, expiry and fresh replay bindings" {
+    let r = JournalRecorder.new()
+    let target = InputLeaseAcquireReply {
+        grant_id: 87651, win_id: 7, seat: 0, handle: "seven", route: "spoofed", classes: ["keys"],
+        r#region: .None, ttl_ms: .Some(1), seq: 2, bound: InputBindings { keyboard: true, pointer: false, text_input: false },
+    }
+    let _ = input_acquired(mut r, 1, 21, target)
+    target.grant_id = 87652
+    target.win_id = 8
+    let _ = input_acquired(mut r, 2, 22, target)
+    let p = InputLeaseBatchParams { grant_id: 87651, expect_seq: .Some(9), events: [LeasedEvent { kind: "key", key: "a" }] }
+    let reply = InputLeaseBatchReply { applied: 1, total: 1, held: InputHolds {}, released: InputHolds {}, seq: 9 }
+    let _ = input_applied(mut r, 3, 21, p, reply)
+    let _ = input_ended(mut r, 4, 22, 87652, 8, "expired")
+    let _ = input_ended(mut r, 5, 21, 87651, 7, "released")
+    let lines = journal_to_jsonl(r)
+    assert !lines.contains("8765") && !lines.contains("grant_id") && !lines.contains("expect_seq")
+    assert lines.contains("rpc:21") && lines.contains("rpc:22")
+    let (report, calls) = replay_fresh(lines, 0, false)?
+    assert report.actions_replayed == 4
+    assert calls == ["acquire 7 1000", "acquire 8 2000", "batch 1000 1", "release 2000", "release 1000"]
+    let script = export_psychoscript(r.records)
+    assert script.contains("const L1 = await argos.input_lease_acquire") && !script.contains("throw")
+    assert script.contains("L1.grant_id") && script.contains("L2.grant_id") && !script.contains("8765")
+}
+
+test "input lease journal: refusal keeps compensated prefix, redaction blocks replay" {
+    let r = JournalRecorder.new()
+    let target = InputLeaseAcquireReply {
+        grant_id: 89, win_id: 7, seat: 0, handle: "seven", route: "spoofed", classes: ["keys"],
+        r#region: .None, ttl_ms: .None, seq: 2, bound: InputBindings { keyboard: true, pointer: false, text_input: false },
+    }
+    let _ = input_acquired(mut r, 1, 21, target)
+    let p = InputLeaseBatchParams { grant_id: 89, events: [
+        LeasedEvent { kind: "key", key: "a", action: "down" }, LeasedEvent { kind: "type", text: "not emitted" },
+    ] }
+    let reply = InputLeaseBatchReply {
+        applied: 1, total: 2, held: InputHolds {}, released: InputHolds { keys: [30] }, seq: 9,
+        refused: .Some(InputRefusal { index: 1, reason: "busy" }),
+    }
+    let _ = input_applied(mut r, 2, 21, p, reply)
+    let script = export_psychoscript(r.records)
+    assert !script.contains("not emitted") && script.contains(r#""action":"up""#)
+    let (_, calls) = replay_fresh(journal_to_jsonl(r), 0, false)?
+    assert calls == ["acquire 7 1000", "batch 1000 2"]
+    p.events = [LeasedEvent { kind: "type", text: "secret", redact: true }]
+    reply.total = 1
+    reply.refused = .None
+    reply.released = InputHolds {}
+    let _ = input_applied(mut r, 3, 21, p, reply)
+    assert !journal_to_jsonl(r).contains("secret")
+    assert export_psychoscript(r.records).contains("throw")
+    provide { std.sys.MemFs, JournalInputs.Memory, InputLeaseBackend.JournalMock, WindowBackend.JournalMock(0), ProcessSpawner.JournalMock } {
+        let d = journal_dispatcher()
+        assert (try replay_journal(r.records, mut d, false)) is .Err(.InvalidParams { .. })
+    }
+    let _ = input_ended(mut r, 4, 21, 89, 7, "owner_gone")
+    assert input_applied(mut r, 5, 21, p, reply).is_none()
 }

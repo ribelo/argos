@@ -519,7 +519,7 @@ priv fn ArgosDaemon.on_event(mut d: ArgosDaemon, event: bwl.CompositorEvent, now
                 d.fit_tile(window)
             }
         }
-        .InputGrantEnded { id, reason, .. } => { let _ = end_input(mut d.inputs, id, input_end_reason(reason)) }
+        .InputGrantEnded { id, reason, .. } => { finish_grant(mut d, id, input_end_reason(reason)) }
         .External { event: ready } => d.on_rpc_ready(ready)
     }
 }
@@ -683,6 +683,27 @@ priv fn ArgosDaemon.window_info(d: ArgosDaemon, w: ManagedWindow) -> WindowInfo 
         handoff_reason: w.handoff_reason.clone(),
         popup_count: snapshot.popup_count,
         subsurface_count: snapshot.subsurface_count,
+    }
+}
+
+priv fn journal_end(mut d: ArgosDaemon, l: InputLease, reason: str) needs { std.sys.Clock, std.sys.Fs } {
+    if !d.config.record_journal { return }
+    let elapsed = d.elapsed_ms()
+    if input_ended(mut d.journal, elapsed, l.owner, l.grant_id, l.win_id.raw, reason) is .Some(record) { d.persist(record) }
+}
+
+priv fn journal_acquired(mut d: ArgosDaemon, owner: u64, reply: InputLeaseAcquireReply) needs { std.sys.Clock, std.sys.Fs } {
+    if d.config.record_journal {
+        let elapsed = d.elapsed_ms()
+        let record = input_acquired(mut d.journal, elapsed, owner, reply)
+        d.persist(record)
+    }
+}
+
+priv fn journal_applied(mut d: ArgosDaemon, owner: u64, p: InputLeaseBatchParams, reply: InputLeaseBatchReply) needs { std.sys.Clock, std.sys.Fs } {
+    if d.config.record_journal {
+        let elapsed = d.elapsed_ms()
+        if input_applied(mut d.journal, elapsed, owner, p, reply) is .Some(record) { d.persist(record) }
     }
 }
 

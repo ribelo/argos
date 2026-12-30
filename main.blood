@@ -29,12 +29,13 @@ pub fn main() -> u8
     if args.len() > 0 && args[0] is "--help" | "-h" {
         return finish(try print_out(cli_usage()))
     }
-    let command = parse_cli_args(args) catch {
+    let route = cli_route(args) catch {
         e => {
             std.sys.Stdio.eprintln("argos: ${error_message(e)}\n\n${cli_usage()}")
             return EXIT_USAGE
         }
     }
+    let .Standard { command } = route else { return finish(try run_lease_cli(route)) }
     match command {
         .Start { session, runtime_dir, exit_on_stdin_eof, dmabuf_node } => match dmabuf_node {
             .Some(node) => provide { bwl.ScmSys, bwl.SocketIo.Live, bwl.DmabufBackend.Linear(.Some(node.clone())) } {

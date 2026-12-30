@@ -556,3 +556,49 @@ priv fn check_pointer(p: PointerParams) fails { ArgosError } {
         _ => fail .InvalidParams { detail: "unknown pointer button '${p.button}'" }
     }
 }
+
+/// Inputs that reached the mock backend, in order; the mock renders its frame from them.
+priv service JournalInputs {
+    fn add(input: str)
+    fn all() -> Vec<str>
+}
+
+/// One replay connection. Deliberately allocate far from the journal sequence.
+pub layer InputLeaseBackend.JournalMock: InputLeaseBackend needs { JournalInputs } {
+    let state: std.sync.Shared<std.sync.Mutex<InputLeaseRefs>> = std.sync.Shared.new_mutex(InputLeaseRefs {})
+    fn seats(params: SeatsParams) -> SeatsReply fails { AgentWmError } {
+        SeatsReply { world_id: SESSION_WORLD, focus_policy: "per_client_spoofed", seats: [] }
+    }
+    fn acquire(params: InputLeaseAcquireParams) -> InputLeaseAcquireReply fails { AgentWmError, InputLeaseError } {
+        let grant_id = state.with_mutex(|mut refs: InputLeaseRefs| -> u64 {
+            let id = refs.last + 1000
+            let _ = bind_input_ref(mut refs, id, id)
+            id
+        })
+        let win_id = params.win_id ?? 0
+        JournalInputs.add("acquire $win_id $grant_id")
+        InputLeaseAcquireReply {
+            grant_id, win_id, handle: "mock", seat: params.seat, route: "spoofed", classes: params.classes.clone(),
+            r#region: params.r#region, ttl_ms: params.ttl_ms, seq: 0,
+            bound: InputBindings { keyboard: true, pointer: true, text_input: true },
+        }
+    }
+    fn renew(params: InputLeaseRenewParams) -> InputLeaseRenewReply fails { InputLeaseError } {
+        if !state.with_mutex({ refs => refs.active.contains(params.grant_id) }) { fail .LeaseEnded { reason: "ended" } }
+        InputLeaseRenewReply { grant_id: params.grant_id, ttl_ms: params.ttl_ms }
+    }
+    fn batch(params: InputLeaseBatchParams) -> InputLeaseBatchReply fails { InputLeaseError } {
+        if !state.with_mutex({ refs => refs.active.contains(params.grant_id) }) { fail .LeaseEnded { reason: "ended" } }
+        let n = params.events.len()
+        let id = params.grant_id
+        JournalInputs.add("batch $id $n")
+        InputLeaseBatchReply { applied: n, total: n, held: InputHolds {}, released: InputHolds {}, seq: 0 }
+    }
+    fn release(params: InputLeaseReleaseParams) -> InputLeaseReleaseReply fails { InputLeaseError } {
+        let id = params.grant_id
+        if !state.with_mutex({ refs => refs.active.remove(id).is_some() }) { fail .LeaseEnded { reason: "ended" } }
+        JournalInputs.add("release $id")
+        InputLeaseReleaseReply { released: InputHolds {} }
+    }
+    fn events(params: InputLeaseEventsParams) -> InputLeaseEventsReply { InputLeaseEventsReply { cursor: 0, events: [] } }
+}

@@ -18,6 +18,8 @@ pub fn cli_usage() -> str {
       stop
       session-info
       windows
+      seats
+      lease-session   (one JSON-RPC request with id per stdin line; EOF releases all grants)
       shot WIN_ID [--out PATH] [--format png|webp]
       type WIN_ID TEXT [--redact] [--expect-seq SEQ]
       key WIN_ID KEY [--mods MOD,MOD] [--action tap|down|up] [--expect-seq SEQ]
@@ -653,6 +655,10 @@ priv fn exchange_line(socket_path: str, framed: str) -> std.bytes.Bytes
 {
     let fd = std.sys.Unix.connect(socket_path)?
     defer std.sys.Net.close_quiet(move fd)
+    rpc_exchange(fd, framed)?
+}
+
+priv fn rpc_exchange(fd: std.os.Fd, framed: str) -> std.bytes.Bytes needs { std.sys.Net } fails { std.sys.IoError } {
     std.sys.Net.send(fd, framed)?
     let reply = std.bytes.Bytes.new()
     loop (scanned: u64 = 0) {
@@ -666,5 +672,67 @@ priv fn exchange_line(socket_path: str, framed: str) -> std.bytes.Bytes
             }
         }
         continue(reply.len())
+    }
+}
+
+/// Stream commands are not single-request CliCommands.
+priv enum CliRoute {
+    Standard { command: CliCommand }
+    Input { session: str, socket: Option<str>, stream: bool }
+}
+
+priv fn cli_route(args: [str]) -> CliRoute fails { ArgosError } {
+    let scan = scan_args(args)?
+    if scan.operands.is_empty() || !(scan.operands[0] is "seats" | "lease-session") {
+        return .Standard { command: parse_cli_args(args)? }
+    }
+    check_operands(scan, [])?
+    let session = scan.options.remove("--session") ?? "default"
+    let socket = scan.options.remove("--socket")
+    if !scan.options.is_empty() || !scan.ignore_rects.is_empty() { fail .InvalidParams { detail: "expected --session or --socket" } }
+    .Input { session, socket, stream: scan.operands[0] == "lease-session" }
+}
+
+priv fn kept_rpc(fd: std.os.Fd, request: str) -> str needs { std.sys.Net } fails { ArgosError } {
+    if request.contains("\n") { fail .InvalidParams { detail: "request spans multiple lines" } }
+    let reply = rpc_exchange(fd, "$request\n") catch { e => fail io_error("agent connection lost (owner_gone)", e) }
+    if reply.is_empty() { fail .BackendError { detail: "agent connection lost (owner_gone)" } }
+    reply.to_str() catch { _ => fail .BackendError { detail: "invalid agent reply" } }
+}
+
+priv fn lease_request(line: str) -> bool {
+    let .Ok(.Single { item: .Request { request } }) = try jsonrpc.parse_incoming(line) else { return false }
+    request.method is "seats" | "input_lease_acquire" | "input_lease_renew" | "input_lease_batch" | "input_lease_release" | "input_lease_events"
+}
+
+priv fn run_lease_cli(route: CliRoute) needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Unix } fails { ArgosError } {
+    let .Input { session, socket, stream } = route else { fail .InvalidParams { detail: "not a lease command" } }
+    let path = resolve_rpc_socket(session, socket)?
+    if !stream {
+        let reply = send_rpc_line(path, r#"{"jsonrpc":"2.0","id":1,"method":"seats","params":{}}"#)?
+        print_out("$reply\n")?
+        if !((try jsonrpc.parse_response(reply)) is .Ok(ok) && ok.is_ok()) { fail .BackendError { detail: "seats failed" } }
+        return
+    }
+    let fd = std.sys.Unix.connect(path) catch { e => fail io_error("connect agent", e) }
+    defer std.sys.Net.close_quiet(move fd)
+    let chunk = std.bytes.Bytes.new()
+    let pending = std.bytes.Bytes.new()
+    loop {
+        chunk.clear()
+        let n = std.sys.Stdio.read_in(mut chunk) catch { e => fail io_error("read lease requests", e) }
+        if n == 0 && pending.is_empty() { break }
+        if n == 0 { chunk.push_byte('\n') }
+        for byte in chunk.view_of() {
+            if byte != '\n' {
+                pending.push_byte(byte)
+                continue
+            }
+            let line = pending.to_str() catch { _ => fail .InvalidParams { detail: "expected UTF-8 JSONL" } }
+            pending.clear()
+            if !lease_request(line) { fail .InvalidParams { detail: "expected one seats or input_lease_* request with id" } }
+            let reply = kept_rpc(fd, line)?
+            print_out("$reply\n")?
+        }
     }
 }

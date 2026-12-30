@@ -33,6 +33,8 @@ pub struct JournalRecord {
     pub seq: u64
     pub elapsed_ms: u64
     pub actor: ActorKind
+    @std.Json(omit_empty)
+    pub principal: str = ""
     pub entry: JournalEntry
 }
 
@@ -72,4 +74,18 @@ pub enum ScriptOutcome {
 pub service ScriptRunner {
     fn run(source: str, input_json: str, opts: ScriptRunOptions) -> ScriptOutcome fails { ArgosError }
     fn resume(state_base64: str, opts: ScriptRunOptions) -> ScriptOutcome fails { ArgosError }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RecordedBatch {
+    lease_ref: u64
+    events: Vec<LeasedEvent>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RecordedEnd {
+    lease_ref: u64
+    reason: str
 }

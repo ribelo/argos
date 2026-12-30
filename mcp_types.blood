@@ -40,3 +40,54 @@ pub service McpBackend {
     /// raw JSON-RPC response line.
     fn call_agent(session: str, method: str, params_json: str) -> str fails { ArgosError }
 }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpSeatsArgs {
+    session: Option<str> = .None
+    world_id: Option<u64> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpInputLeaseAcquireArgs {
+    session: Option<str> = .None
+    win_id: Option<u64> = .None
+    handle: Option<str> = .None
+    seat: u32 = 0
+    classes: Vec<str>
+    /// Half-open in root-surface coordinates, independent of shot origins.
+    r#region: Option<InputRegion> = .None
+    ttl_ms: Option<u32> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpInputLeaseBatchArgs {
+    session: Option<str> = .None
+    grant_id: u64
+    expect_seq: Option<u64> = .None
+    events: Vec<LeasedEvent>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpInputLeaseRenewArgs {
+    session: Option<str> = .None
+    grant_id: u64
+    ttl_ms: u32
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpInputLeaseReleaseArgs {
+    session: Option<str> = .None
+    grant_id: u64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpInputLeaseEventsArgs {
+    session: Option<str> = .None
+    after: u64 = 0
+}
