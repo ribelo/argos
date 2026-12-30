@@ -1,0 +1,81 @@
+/// Logical input turns. A principal is a stable script role, not a grant or an RPC credential.
+namespace argos
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct StoryTrack {
+    pub actor: str
+    pub principal: str
+    pub seat: u32
+    pub win_id: u64
+    pub width: u32
+    pub height: u32
+    pub steps: Vec<StoryStep>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct StoryStep {
+    pub turn: u64
+    pub kind: str
+    pub value: str = ""
+    pub nx: Option<f64> = .None
+    pub ny: Option<f64> = .None
+}
+
+@derive(std.Json)
+pub struct StoryCue {
+    pub turn: u64
+    pub track: u64
+    pub event: LeasedEvent
+}
+
+priv fn story_axis(n: Option<f64>, size: u32) -> f64 fails { ArgosError } {
+    if n is .Some(v) && v >= 0.0 && v <= 1.0 && size > 0 {
+        return v * (size - 1).to_f64()
+    }
+    fail .InvalidParams { detail: "expected normalized coordinate on a nonempty surface" }
+}
+
+priv fn story_event(step: StoryStep, track: StoryTrack) -> LeasedEvent fails { ArgosError } {
+    if step.kind is "down" | "move" | "up" && step.value.is_empty() {
+        return LeasedEvent {
+            kind: "pointer", pointer_kind: step.kind.clone(),
+            x: story_axis(step.nx, track.width)?, y: story_axis(step.ny, track.height)?,
+        }
+    }
+    if step.nx.is_none() && step.ny.is_none() && !step.value.is_empty() {
+        if step.kind == "key" { return LeasedEvent { kind: "key", key: step.value.clone() } }
+        if step.kind == "type" { return LeasedEvent { kind: "type", text: step.value.clone() } }
+    }
+    fail .InvalidParams { detail: "expected key/type with value or down/move/up with nx and ny" }
+}
+
+/// Stable tie-break by declared track index. Equal turns across tracks execute together.
+pub fn story_plan(tracks: [StoryTrack]) -> Vec<StoryCue> fails { ArgosError } {
+    let cues: Vec<StoryCue> = []
+    let actors: Set<str> = Set.new()
+    let owners: Set<str> = Set.new()
+    let windows: Set<u64> = Set.new()
+    for i in 0..tracks.len() {
+        let t = tracks[i]
+        if t.actor.is_empty() || t.principal.is_empty() || t.win_id == 0 || t.steps.is_empty() ||
+            !actors.insert(t.actor.clone()) || !owners.insert(t.principal.clone()) || !windows.insert(t.win_id) {
+            fail .InvalidParams { detail: "track $i needs unique actor, principal, window and nonempty steps" }
+        }
+        let last: u64 = 0
+        for step in t.steps {
+            if step.turn <= last { fail .InvalidParams { detail: "track $i turns must increase from one" } }
+            last = step.turn
+            cues.push(StoryCue { turn: last, track: i, event: story_event(step, t)? })
+        }
+    }
+    cues.sort_by({ a, b => if a.turn == b.turn { a.track.cmp(b.track) } else { a.turn.cmp(b.turn) } })
+    cues
+}
+
+priv fn print_story(path: str) needs { std.sys.Stdio, std.sys.Fs } fails { ArgosError } {
+    let text = std.sys.Fs.read_text(path) catch { _e => fail .InvalidParams { detail: "cannot read storyboard $path" } }
+    let tracks: Vec<StoryTrack> = std.json.decode(text) catch { e => fail .InvalidParams { detail: e.format() } }
+    print_out(std.json.encode(story_plan(tracks)?))?
+}

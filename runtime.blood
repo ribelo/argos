@@ -158,6 +158,7 @@ pub enum CliCommand {
         duration_ms: u64
     }
     ExportScript { journal_path: str }
+    StoryPlan { path: str }
     Mcp {
         session: Option<str>
         socket: Option<str>

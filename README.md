@@ -5,7 +5,7 @@
 
 Headless, window-centric virtual Wayland window manager for AI agents ("tmux for Wayland desktops"), written in [Blood](https://blood-lang.org/) on top of [`bwl`](https://github.com/ribelo/bwl).
 
-Status: **0.0.2 experimental**. Built and tested with Blood `0.0.26` on `x86_64` Linux (**197** uncached native tests, all 197 passing under `BLOOD_RT_SCRUB=1`, **0** lint findings). Release binary is **3.9 MB** (`3,943,032` bytes), linking only `libc.so.6` (zero `libwayland`, `wlroots`, `xkbcommon`, or GPU libraries). Verified live against `foot`, `Alacritty`, `google-chrome-stable`, LibreOffice Calc, GTK4 (`gtk4-demo`), and Qt6 (`kcalc`), with live `attach` tested on `niri`.
+Status: **0.0.2 experimental**. Built and tested with Blood `0.0.26` on `x86_64` Linux (**201** uncached native tests, all 201 passing under `BLOOD_RT_SCRUB=1`, **0** lint findings). Release binary is **4.3 MB** (`4,308,512` bytes), linking only `libc.so.6` (zero `libwayland`, `wlroots`, `xkbcommon`, or GPU libraries). Verified live against `foot`, `Alacritty`, `google-chrome-stable`, LibreOffice Calc, GTK4 (`gtk4-demo`), and Qt6 (`kcalc`), with live `attach` tested on `niri`.
 
 ## Pure-Blood Wayland Stack
 
@@ -125,6 +125,20 @@ Acquire by win_id or handle. Classes: focus, keys, text, motion, buttons, scroll
 Shipping argos sets desktop_protocols: false. Core wl_data_device clipboard remains available, but primary selection is absent and wl_data_device.start_drag is refused or cancelled. Pointer-only leases cannot clear seat modifiers under bwl. Include keys with the pointer classes when the gesture must start with the lease's own modifier state.
 
 Independent pointer drags here mean implicit grabs. With desktop protocols enabled, an active wl_data_device drag occupies the whole seat: another client's pointer batch can report refused.reason = busy. Retry after the drag ends, accounting for the applied prefix. Leased input does not replace clipboard or primary selection sources. Applications may still change their own selections.
+
+### Multi-actor input storyboard
+
+Run in the development shell with Python 3, foot and footclient:
+
+    blood build -o ./argos
+    python3 scripts/multi-actor-proof.py --runs 10 --out /tmp/argos-proof
+    ./argos story-plan /tmp/argos-proof/run-01/live/tracks.json
+
+Unlike the camera storyboard, `story-plan` compiles input without contacting the daemon. Its JSON array contains one track per unique actor, principal and win_id, plus seat, current surface width/height and steps. Each positive integer turn must increase within its track. Use `key` or `type` with a value, or `down`, `move` and `up` with nx and ny in [0,1]. Endpoints map to the first and last pixel. Refresh dimensions and recompile after resizing. Equal turns run concurrently; track index breaks ties in the output, not on the wire. Principals are script labels, not credentials.
+
+Each repetition uses fresh two-seat displays for live and stalled runs. Three persistent RPC connections drive two footclient windows on one server (seats 0 and 1) and a separate foot (seat 0). The runner waits for titles, compares exact raw PTY bytes including mouse cells and button state, and requires advancing damage. In the stalled run, the separate foot is stopped before dispatch. Both siblings must finish within five seconds before it resumes and drains its own input.
+
+Each run stores `live/` and `stalled/` tracks and original `events.jsonl` recordings. The runner checks each journal principal, lease reference and applied event against the plan. It compares `trace.json` byte for byte across repetitions, including observed contents. Timing, damage counters and the mapping to real connection principals stay in `report.json`.
 
 ## Known limitations
 

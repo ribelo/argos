@@ -100,6 +100,7 @@ pub fn main() -> u8
             })
         }
         .ExportScript { journal_path } => finish(try export_script(journal_path))
+        .StoryPlan { path } => finish(try print_story(path))
         _ => match (try send_command(command)) {
             .Ok(true) => 0
             .Ok(false) => EXIT_FAILURE
@@ -230,7 +231,7 @@ priv fn command_socket(command: CliCommand) -> str needs { std.sys.Env } fails {
         | .WaitIdle { session, socket, .. } | .WaitWindow { session, socket, .. }
         | .ClipboardGet { session, socket, .. } | .ClipboardSet { session, socket, .. }
         | .Handoff { session, socket, .. } | .Spawn { session, socket, .. } => resolve_rpc_socket(session, socket)?
-        .Start { .. } | .AttachAll { .. } | .RecordCanvas { .. } | .ExportScript { .. } | .Mcp { .. } => fail .InvalidParams {
+        .Start { .. } | .AttachAll { .. } | .RecordCanvas { .. } | .StoryPlan { .. } | .ExportScript { .. } | .Mcp { .. } => fail .InvalidParams {
             detail: "the command has no socket",
         }
     }

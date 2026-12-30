@@ -1,0 +1,33 @@
+namespace argos
+
+priv fn sample_track(name: str, win_id: u64) -> StoryTrack {
+    StoryTrack {
+        actor: name.clone(), principal: "rpc:$name", seat: 0, win_id, width: 101, height: 50,
+        steps: [StoryStep { turn: 1, kind: "key", value: name.clone() },
+                StoryStep { turn: 3, kind: "move", nx: .Some(0.5), ny: .Some(1.0) }],
+    }
+}
+
+test "story turns merge independently of surface dimensions" {
+    let a = sample_track("a", 7)
+    let b = sample_track("b", 8)
+    b.width = 201
+    b.steps[0].turn = 2
+    let tracks = [a, b]
+    let cues = story_plan(tracks)?
+    assert cues.len() == 4 && cues[0].turn == 1 && cues[1].turn == 2
+    assert cues[2].turn == 3 && cues[2].track == 0 && cues[3].track == 1
+    assert cues[2].event.x == 50.0 && cues[3].event.x == 100.0 && cues[3].event.y == 49.0
+    assert std.json.encode(cues) == std.json.encode(story_plan(tracks)?)
+}
+
+test "story refuses ambiguous identities, time reversal and off-surface gestures" {
+    let a = sample_track("a", 7)
+    assert (try story_plan([a.clone(), a.clone()])).is_err()
+    a.steps[1].turn = 1
+    assert (try story_plan([a.clone()])).is_err()
+    a.steps[1].turn = 2
+    a.steps[1].ny = .Some(1.01)
+    assert (try story_plan([a])).is_err()
+    assert (try story_axis(.Some(0.0), 0)).is_err()
+}

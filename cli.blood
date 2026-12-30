@@ -40,6 +40,7 @@ pub fn cli_usage() -> str {
       attach --all | --sessions NAME,NAME [--runtime-dir DIR] [--fps N] [--width W] [--height H] [--display WAYLAND_DISPLAY] [--follow-handoff] [--camera-track PATH]
       record-canvas --out FILE [--storyboard JSON] [--sessions NAME,NAME] [--runtime-dir DIR] [--fps N] [--width W] [--height H] [--duration-ms MS]
       export-script JOURNAL
+      story-plan TRACKS.json
       mcp [--runtime-dir DIR] [--allow-raw-spawn]
 
     Options may stand before or after COMMAND. After -- everything is an operand.
@@ -78,6 +79,10 @@ pub fn parse_cli_args(args: [str]) -> CliCommand fails { ArgosError } {
 }
 
 priv fn parse_command(mut scan: CliScan, name: str) -> CliCommand fails { ArgosError } {
+    if name == "story-plan" {
+        check_operands(scan, ["TRACKS.json"])?
+        return .StoryPlan { path: nonempty(scan, 1, "TRACKS.json")? }
+    }
     if name == "export-script" {
         check_operands(scan, ["JOURNAL"])?
         return .ExportScript { journal_path: nonempty(scan, 1, "JOURNAL")? }
@@ -560,7 +565,7 @@ priv fn default_runtime_root() -> str needs { std.sys.Env } fails { ArgosError }
 /// Values JSON-RPC cannot carry (a non-finite coordinate, an empty `argv`) fail `InvalidParams`.
 pub fn build_cli_rpc_request(cmd: CliCommand) -> Option<(str, str)> fails { ArgosError } {
     match cmd {
-        .Start { .. } | .Attach { .. } | .AttachAll { .. } | .RecordCanvas { .. } | .ExportScript { .. } | .Mcp { .. } => .None
+        .Start { .. } | .Attach { .. } | .AttachAll { .. } | .RecordCanvas { .. } | .StoryPlan { .. } | .ExportScript { .. } | .Mcp { .. } => .None
         .Stop { .. } => .Some(("shutdown", "{}"))
         .SessionInfo { .. } => .Some(("session_info", "{}"))
         .Windows { .. } => .Some(("windows", "{}"))
