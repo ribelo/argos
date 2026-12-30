@@ -422,12 +422,17 @@ priv fn admit_input_batch(
     }
     let plan = InputPlan { spec: lease.spec, keys: s.held_keys.clone(), time_ms }
     let batches: Vec<Vec<InputPrimitive>> = []
+    let reset = plan.spec.classes.keys
     let bytes: u64 = 0
     for index in 0..p.events.len() {
         let ev = p.events[index]
         if ev.kind == "type" {
             bytes += ev.text.len()
             if bytes > MAX_BATCH_TEXT || ev.text.contains("\0") { fail .InvalidParams { detail: "invalid batch text" } }
+        }
+        if reset && (ev.kind is "key" | "type" || !ev.mods.is_empty()) {
+            plan.publish_modifiers()
+            reset = false
         }
         let ready = compile_input(mut plan, ev, origin_x, origin_y) catch {
             ArgosError.InvalidParams { detail } => fail .InvalidParams { detail: "event $index: $detail" }
@@ -448,7 +453,7 @@ priv fn compile_input(mut plan: InputPlan, ev: LeasedEvent, ox: i32, oy: i32) ->
         }
         "key" => {
             if !c.keys { fail .InvalidParams { detail: "keys not granted" } }
-            let p = KeyParams { win_id: 0, key: ev.key.clone(), action: ev.action.clone(), mods: ev.mods.clone() }
+            let p = KeyParams { win_id: 0, key: key_name(ev.key), action: ev.action.clone(), mods: [key_name(m) for m in ev.mods] }
             check_key(p)?
             plan.chord(p.key, p.action, modifier_mask(p.mods)?)?
         }
@@ -467,7 +472,7 @@ priv fn compile_input(mut plan: InputPlan, ev: LeasedEvent, ox: i32, oy: i32) ->
         "pointer" => {
             let p = PointerParams {
                 win_id: 0, kind: ev.pointer_kind.clone(), x: ev.x, y: ev.y, button: ev.button.clone(), clicks: ev.clicks,
-                mods: ev.mods.clone(), to_x: ev.to_x, to_y: ev.to_y, dx: ev.dx, dy: ev.dy,
+                mods: [key_name(m) for m in ev.mods], to_x: ev.to_x, to_y: ev.to_y, dx: ev.dx, dy: ev.dy,
             }
             check_pointer(p)?
             plan.pointer(p, ox, oy)?
@@ -507,10 +512,15 @@ priv fn InputPlan.set_modifiers(mut plan: InputPlan, wanted: u32) fails { ArgosE
     }
 }
 
+priv fn InputPlan.publish_modifiers(mut plan: InputPlan) {
+    let mods = bwl.ModifierState { depressed: plan.modifiers(), latched: 0, locked: 0, group: 0 }
+    plan.steps.push(.Send { input: .Modifiers { mods } })
+}
+
 priv fn InputPlan.chord(mut plan: InputPlan, name: str, action: str, mods: u32) fails { ArgosError } {
     let .Some(code) = bwl.evdev_key_from_name(name) else { fail .InvalidParams { detail: "unknown key '$name'" } }
     let before = plan.modifiers()
-    let own = modifier_bit(name)
+    let own = modifier_bit(key_name(name))
     let wanted = own | mods
     if action != "up" {
         plan.set_modifiers(before | wanted)?
@@ -534,7 +544,10 @@ priv fn InputPlan.text(mut plan: InputPlan, text: str) -> bool fails { ArgosErro
             let from: u64 = 0
             while from < text.len() {
                 let (len, points) = unicode_chunk(text[from..])
-                if !points.is_empty() { plan.steps.push(.UnicodeKeymap { codepoints: points.clone() }) }
+                if !points.is_empty() {
+                    plan.steps.push(.UnicodeKeymap { codepoints: points.clone() })
+                    plan.publish_modifiers()
+                }
                 for ch in text[from..from + len].chars() {
                     let c: u32 = ch
                     if points.find_index({ cp => cp == c }) is .Some(i) {

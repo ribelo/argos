@@ -56,6 +56,8 @@ class Peer:
         self.sock = connect(path)
         self.reader = stack.enter_context(self.sock.makefile('rb'))
         self.globals = {}
+        self.cancelled = []
+        self.selected = set()
         self.call(1, 1, 2)  # get_registry
         self.sync()
         for oid, interface in enumerate(('wl_compositor', 'wl_shm', 'xdg_wm_base', 'wl_seat'), 3):
@@ -109,10 +111,16 @@ class Peer:
                 self.send(5, 3, payload)
             if oid in (10, 16):
                 self.send(oid, 4, payload)
+            if (oid, op) in ((20, 2), (23, 1)):
+                self.cancelled.append(oid)
+            if (oid, op) in ((19, 5), (22, 1)) and payload != words(0):
+                self.selected.add(oid)
             if oid in (7, 8):
                 # Strip serial and event time only, never key/button state or coordinates.
                 skip = {7: {1: 1, 2: 1, 3: 2, 4: 1}, 8: {0: 1, 1: 1, 2: 1, 3: 2, 4: 1}}
                 data = struct.unpack(f'={len(payload)//4}I', payload)
+                if op == 3:
+                    self.serial = data[0]
                 trace.append((oid, op, *data[skip[oid].get(op, 0):]))
 
 
@@ -154,9 +162,65 @@ def run(seats, order):
         return traces
 
 
+def isolation(a, b, p):
+    # Use a valid keyboard serial and two distinct selection sources.
+    a('key', win_id=1, key='Shift', action='down')
+    p.sync()
+    managers = [(18, 'wl_data_device_manager')]
+    desktop = 'zwp_primary_selection_device_manager_v1' in p.globals
+    if desktop:
+        managers.append((21, 'zwp_primary_selection_device_manager_v1'))
+    for manager, iface in managers:
+        name = p.globals[iface][0]
+        text = iface.encode() + bytes(1)
+        p.send(2, 0, words(name, len(text)) + text.ljust((len(text)+3) & ~3, bytes(1)) + words(1, manager))
+        p.call(manager, 1, manager+1, 6)
+        p.call(manager, 0, manager+2)
+        p.send(manager+2, 0, words(11) + b'text/plain' + bytes(2))
+        p.call(manager+1, int(manager == 18), manager+2, p.serial)
+    p.sync()
+    assert p.selected == {manager+1 for manager, _ in managers} and not p.cancelled, (p.selected, p.cancelled)
+    # Idle long enough for a stale pre-poll clock to consume the entire TTL.
+    time.sleep(.045)
+    g = a.acquire(1, ttl_ms=30)
+    assert a.batch(g, key('a'))['applied'] == 1
+    trace = p.sync()
+    masks = [ev[2] for ev in trace[:trace.index((7, 3, 30, 1))] if ev[:2] == (7, 4)]
+    assert masks and masks[-1] == 0, trace
+    a.release(g)
+    a('key', win_id=1, key='Shift', action='up')
+    p.sync()
+    g = a.acquire(1, ttl_ms=2000)
+    time.sleep(.045)
+    a('input_lease_renew', grant_id=g, ttl_ms=30)
+    # A key-only grant cannot deliver supplementary characters. Never paste instead.
+    assert a.batch(g, dict(kind='type', text='🙂'))['refused']['reason'] == 'no_text_sink'
+    assert a.batch(g, dict(kind='type', text='Aλ'), dict(pointer('drag'), to_x=60, to_y=20))['applied'] == 2
+    a.release(g)
+    p.sync()
+    assert not p.cancelled
+    if not desktop:
+        return
+    # A data-device drag is seat-wide, unlike an implicit pointer grab.
+    g = a.acquire(1)
+    other = b.acquire(2)
+    a.batch(g, pointer('down'))
+    p.sync()
+    p.call(19, 0, 0, 9, 0, p.serial)
+    p.sync()
+    refused = b.batch(other, pointer('move'))
+    assert refused['refused']['reason'] == 'busy', refused
+    a.release(g)
+    b.release(other)
+    p.sync()
+
+
 def boundaries(a, b, peers, banner, seats):
     p, q = peers
     admin = Control(banner['admin_socket'])
+    if seats == 1:
+        isolation(a, b, p)
+        q.sync()
     if seats == 2:
         a.acquire(1, seat=1, error=-32012)
         g = b.acquire(2, seat=1)

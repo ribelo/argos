@@ -17,6 +17,7 @@ priv const AGENT_REQUEST_ID: i64 = 1
 /// Why a tool call failed, as its client reads it, with the JSON-RPC code of the cause.
 priv struct McpToolError {
     code: i64
+    data: Option<str> = .None
     message: str
 }
 
@@ -569,9 +570,9 @@ priv fn agent_wm_tools(config: McpServerConfig) -> Vec<mcp.Tool> fails { mcp.Err
              r#""region":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"},"width":{"type":"integer","minimum":1},"height":{"type":"integer","minimum":1}},"required":["x","y","width","height"],"additionalProperties":false}"#], ["classes"], false)?,
         session_tool(config, "input_lease_renew", "Renew an owned grant without dropping holds.",
             [GRANT_PROP, INPUT_TTL_PROP], ["grant_id", "ttl_ms"], false)?,
-        session_tool(config, "input_lease_batch", "Apply events on an owned grant. Check applied, refused, released and held before continuing.",
+        session_tool(config, "input_lease_batch", "Apply events on an owned grant. Pointer coordinates are shot pixels. Check applied, refused, released and held before continuing.",
             [GRANT_PROP, r#""expect_seq":{"type":"integer","minimum":0}"#,
-             r#""events":{"type":"array","items":{"type":"object","required":["kind"],"properties":{"kind":{"enum":["focus","key","type","pointer","relative","gesture"]},"key":{"type":"string"},"action":{"enum":["down","up","tap"]},"mods":{"type":"array","items":{"type":"string"}},"text":{"type":"string"},"redact":{"type":"boolean"},"pointer_kind":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"button":{"type":"string"},"clicks":{"type":"integer"},"to_x":{"type":"number"},"to_y":{"type":"number"},"dx":{"type":"number"},"dy":{"type":"number"},"gesture":{"type":"string"},"fingers":{"type":"integer"},"scale":{"type":"number"},"rotation":{"type":"number"},"cancelled":{"type":"boolean"}},"additionalProperties":false}}"#], ["grant_id", "events"], false)?,
+             r#""events":{"type":"array","items":{"type":"object","required":["kind"],"properties":{"kind":{"enum":["focus","key","type","pointer","relative","gesture"]},"key":{"type":"string"},"action":{"enum":["down","up","tap"]},"mods":{"type":"array","items":{"type":"string"}},"text":{"type":"string"},"redact":{"type":"boolean"},"pointer_kind":{"enum":["move","click","drag","down","up","scroll"]},"x":{"type":"number"},"y":{"type":"number"},"button":{"enum":["left","middle","right"]},"clicks":{"type":"integer"},"to_x":{"type":"number"},"to_y":{"type":"number"},"dx":{"type":"number"},"dy":{"type":"number"},"gesture":{"type":"string"},"fingers":{"type":"integer"},"scale":{"type":"number"},"rotation":{"type":"number"},"cancelled":{"type":"boolean"}},"additionalProperties":false}}"#], ["grant_id", "events"], false)?,
         session_tool(config, "input_lease_release", "Release an owned grant and its holds.", [GRANT_PROP], ["grant_id"], false)?,
         session_tool(config, "input_lease_events", "List ended grants for this connection after a cursor.",
             [r#""after":{"type":"integer","minimum":0}"#], [], true)?,
@@ -605,7 +606,13 @@ priv fn run_mcp_tool(config: McpServerConfig, name: str, args: str) -> mcp.Tool.
     try {
         call_mcp_tool(config, name, args)?
     } catch {
-        McpToolError { message, .. } => mcp.Tool.Result.error(message)
+        McpToolError { code, message, data } => {
+            let result = mcp.Tool.Result.error(message.clone())
+            let raw = data ?? "null"
+            let text = "{\"code\":$code,\"message\":${std.json.encode(message)},\"data\":$raw}"
+            result.structured = try mcp.JsonObject.parse(text)
+            result
+        }
     }
 }
 
@@ -821,6 +828,11 @@ priv fn call_mcp_tool(config: McpServerConfig, name: str, args: str) -> mcp.Tool
         }
         "input_lease_batch" => {
             let a: McpInputLeaseBatchArgs = decode_args(args)?
+            for ev in mut a.events {
+                ev.key = key_name(ev.key)
+                let names = std.mem.take(mut ev.mods)
+                ev.mods = [modifier_name(m)? for m in names]
+            }
             let params = std.json.encode(InputLeaseBatchParams { grant_id: a.grant_id, expect_seq: a.expect_seq, events: a.events })
             let reply: InputLeaseBatchReply = ask_agent(target_session(config, a.session)?, name, params)?
             structured(reply)?
@@ -900,7 +912,7 @@ priv fn tell_agent(session: str, method: str, params_json: str) -> jsonrpc.Respo
         jsonrpc.Error { message, .. } => fail tool_error(ArgosError.BackendError { detail: "malformed reply: $message" })
     }
     if response.error() is .Some(e) {
-        fail McpToolError { code: e.code.to_i64(), message: e.message }
+        fail McpToolError { code: e.code.to_i64(), message: e.message, data: e.data }
     }
     response
 }
@@ -1259,11 +1271,18 @@ priv layer McpBackend.Live(attached: Option<str>, base_dir: str): McpBackend
     defer close_links(move links)
 
     fn owned_sessions() -> Vec<str> {
-        owned.with_mutex(|mut all: Vec<OwnedSession>| -> Vec<str> {
+        let live = owned.with_mutex(|mut all: Vec<OwnedSession>| -> Vec<str> {
             // One whose daemon died is not running any more. The wait also empties the pipes of the others.
             close_sessions_where(mut all) { mut s => !((try s.child.wait_within(0)) is .Ok(.None)) }
             [s.name.clone() for s in all]
         })
+        if attached.is_none() {
+            links.with_mutex(|mut all: Vec<AgentLink>| {
+                let dead = [link.session.clone() for link in all if !live.contains(link.session)]
+                for session in dead { drop_links(mut all, session) }
+            })
+        }
+        live
     }
     fn start_session() -> SessionInfoResult fails { ArgosError } {
         if attached is .Some(_) {

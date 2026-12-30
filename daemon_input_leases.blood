@@ -30,8 +30,9 @@ priv fn answer_input(mut d: ArgosDaemon, fd: i32, req: jsonrpc.Request, mut out:
         }
         "input_lease_batch" => {
             let p: InputLeaseBatchParams = input_params(req)?
-            let reply = leased_batch(mut d, owner, p)?
-            journal_applied(mut d, owner, p, reply)
+            let tail = EmittedTail {}
+            let reply = leased_batch(mut d, owner, p, mut tail)?
+            journal_applied(mut d, owner, p, reply, tail)
             jsonrpc.encode_result_into(req.id, reply, mut out)
         }
         "input_lease_renew" => {
@@ -190,7 +191,7 @@ priv fn input_holds(c: bwl.Compositor, id: bwl.InputGrantId) -> InputHolds {
     InputHolds { keys: s.held_keys, buttons: s.held_buttons }
 }
 
-priv fn leased_batch(mut d: ArgosDaemon, owner: u64, p: InputLeaseBatchParams) -> InputLeaseBatchReply
+priv fn leased_batch(mut d: ArgosDaemon, owner: u64, p: InputLeaseBatchParams, mut tail: EmittedTail) -> InputLeaseBatchReply
     needs { std.sys.Clock, bwl.SocketIo, bwl.ScmSys }
     fails { InputLeaseError }
 {
@@ -212,7 +213,9 @@ priv fn leased_batch(mut d: ArgosDaemon, owner: u64, p: InputLeaseBatchParams) -
         .Refused { index, reason } => reply.refused = .Some(InputRefusal { index, reason })
         .Ready { batches } => {
             let _ = check_input_bindings(l.spec, d.compositor.seat_bindings(l.spec.world, l.spec.seat, l.client))?
-            emit_input(mut d.compositor, l, batches, mut reply)
+            tail.ox = b.origin_x
+            tail.oy = b.origin_y
+            emit_input(mut d.compositor, l, batches, mut reply, mut tail)
         }
     }
     reply.held = input_holds(d.compositor, l.engine)
@@ -235,12 +238,13 @@ priv fn track_press(mut undo: Vec<bwl.SeatInput>, input: bwl.SeatInput) {
     }
 }
 
-priv fn compensate_input(mut c: bwl.Compositor, l: InputLease, mut undo: Vec<bwl.SeatInput>) -> InputHolds needs { bwl.SocketIo } {
+priv fn compensate_input(mut c: bwl.Compositor, l: InputLease, mut undo: Vec<bwl.SeatInput>, mut tail: EmittedTail) -> InputHolds needs { bwl.SocketIo } {
     let released = InputHolds {}
     while !undo.is_empty() {
         let u = undo.pop() catch { NotFound { .. } => break }
         let outcome = c.inject_granted(l.engine, u) ?? .NoGrant
         if outcome != .Delivered { continue }
+        tail.compensation.push(u.clone())
         match u {
             .Key { key, .. } => {
                 released.keys.push(key)
@@ -261,12 +265,13 @@ priv fn compensate_input(mut c: bwl.Compositor, l: InputLease, mut undo: Vec<bwl
     released
 }
 
-priv fn emit_input(mut c: bwl.Compositor, l: InputLease, batches: [Vec<InputPrimitive>], mut reply: InputLeaseBatchReply)
+priv fn emit_input(mut c: bwl.Compositor, l: InputLease, batches: [Vec<InputPrimitive>], mut reply: InputLeaseBatchReply, mut tail: EmittedTail)
     needs { bwl.SocketIo, bwl.ScmSys }
 {
     let undo: Vec<bwl.SeatInput> = []
     for batch in batches {
-        for step in batch {
+        for index in 0..batch.len() {
+            let step = batch[index]
             let reason = match step {
                 .UnicodeKeymap { codepoints } => {
                     if (try c.set_unicode_keymap(l.spec.root, codepoints)).is_err() { "no_text_sink" } else { "" }
@@ -291,7 +296,10 @@ priv fn emit_input(mut c: bwl.Compositor, l: InputLease, batches: [Vec<InputPrim
             }
             if reason != "" {
                 reply.refused = .Some(InputRefusal { index: reply.applied, reason })
-                reply.released = compensate_input(mut c, l, mut undo)
+                for sent in batch[0..index] {
+                    if sent is .Send { input } { tail.partial.push(input.clone()) }
+                }
+                reply.released = compensate_input(mut c, l, mut undo, mut tail)
                 return
             }
         }

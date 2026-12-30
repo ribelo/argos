@@ -348,7 +348,7 @@ test "input lease journal: interleaved principals, expiry and fresh replay bindi
     let _ = input_acquired(mut r, 2, 22, target)
     let p = InputLeaseBatchParams { grant_id: 87651, expect_seq: .Some(9), events: [LeasedEvent { kind: "key", key: "a" }] }
     let reply = InputLeaseBatchReply { applied: 1, total: 1, held: InputHolds {}, released: InputHolds {}, seq: 9 }
-    let _ = input_applied(mut r, 3, 21, p, reply)
+    let _ = input_applied(mut r, 3, 21, p, reply, EmittedTail {})
     let _ = input_ended(mut r, 4, 22, 87652, 8, "expired")
     let _ = input_ended(mut r, 5, 21, 87651, 7, "released")
     let lines = journal_to_jsonl(r)
@@ -359,7 +359,8 @@ test "input lease journal: interleaved principals, expiry and fresh replay bindi
     assert calls == ["acquire 7 1000", "acquire 8 2000", "batch 1000 1", "release 2000", "release 1000"]
     let script = export_psychoscript(r.records)
     assert script.contains("const L1 = await argos.input_lease_acquire") && !script.contains("throw")
-    assert script.contains("L1.grant_id") && script.contains("L2.grant_id") && !script.contains("8765")
+    assert script.contains("input_lease_batch({grant_id: L1.grant_id,") && !script.contains("8765")
+    assert script.contains("input_lease_release({grant_id: L2.grant_id});\nawait argos.input_lease_release({grant_id: L1.grant_id});")
 }
 
 test "input lease journal: refusal keeps compensated prefix, redaction blocks replay" {
@@ -376,7 +377,7 @@ test "input lease journal: refusal keeps compensated prefix, redaction blocks re
         applied: 1, total: 2, held: InputHolds {}, released: InputHolds { keys: [30] }, seq: 9,
         refused: .Some(InputRefusal { index: 1, reason: "busy" }),
     }
-    let _ = input_applied(mut r, 2, 21, p, reply)
+    let _ = input_applied(mut r, 2, 21, p, reply, EmittedTail { compensation: [.Key { key: 30, pressed: false, time_ms: 0 }] })
     let script = export_psychoscript(r.records)
     assert !script.contains("not emitted") && script.contains(r#""action":"up""#)
     let (_, calls) = replay_fresh(journal_to_jsonl(r), 0, false)?
@@ -385,7 +386,7 @@ test "input lease journal: refusal keeps compensated prefix, redaction blocks re
     reply.total = 1
     reply.refused = .None
     reply.released = InputHolds {}
-    let _ = input_applied(mut r, 3, 21, p, reply)
+    let _ = input_applied(mut r, 3, 21, p, reply, EmittedTail {})
     assert !journal_to_jsonl(r).contains("secret")
     assert export_psychoscript(r.records).contains("throw")
     provide { std.sys.MemFs, JournalInputs.Memory, InputLeaseBackend.JournalMock, WindowBackend.JournalMock(0), ProcessSpawner.JournalMock } {
@@ -393,5 +394,27 @@ test "input lease journal: refusal keeps compensated prefix, redaction blocks re
         assert (try replay_journal(r.records, mut d, false)) is .Err(.InvalidParams { .. })
     }
     let _ = input_ended(mut r, 4, 21, 89, 7, "owner_gone")
-    assert input_applied(mut r, 5, 21, p, reply).is_none()
+    assert input_applied(mut r, 5, 21, p, reply, EmittedTail {}).is_none()
+}
+
+test "input lease journal: first event partial drag and mixed compensation preserve delivery order" {
+    let r = JournalRecorder.new()
+    let _ = bind_input_ref(mut r.refs, 1, 900)
+    let p = InputLeaseBatchParams { grant_id: 900, events: [LeasedEvent { kind: "pointer", pointer_kind: "drag" }] }
+    let reply = InputLeaseBatchReply { applied: 0, total: 1, held: InputHolds {}, released: InputHolds {}, seq: 1,
+        refused: .Some(InputRefusal { reason: "miss", index: 0 }) }
+    let x = bwl.Fixed.from_f64(9.0)
+    let tail = EmittedTail {
+        partial: [.PointerButton { time_ms: 0, button: 272, pressed: true, sx: x, sy: x }],
+        compensation: [.PointerButton { time_ms: 1, button: 272, pressed: false, sx: x, sy: x }],
+    }
+    let .Some(rec) = input_applied(mut r, 1, 1, p, reply, tail) else { fail std.NotFound {} }
+    let .Action { params_json, .. } = rec.entry else { fail std.NotFound {} }
+    let batch: RecordedBatch = std.json.decode(params_json)?
+    assert batch.events.len() == 2 && batch.events[0].pointer_kind == "down" && batch.events[1].pointer_kind == "up"
+    tail.compensation.push(.Key { key: 42, pressed: false, time_ms: 2 })
+    let .Some(second) = input_applied(mut r, 2, 1, p, reply, tail) else { fail std.NotFound {} }
+    let .Action { params_json: json, .. } = second.entry else { fail std.NotFound {} }
+    let mixed: RecordedBatch = std.json.decode(json)?
+    assert mixed.events[1].pointer_kind == "up" && mixed.events[2].key == "Shift" && mixed.events[2].action == "up"
 }

@@ -13,6 +13,8 @@ Each cell is **A/b counts out of 60 each; drag success left/right**. A dash mean
 
 All four single-seat pairs received exact strings (480/480 taps) with zero wrong-target letters. Chrome lacked both keyboard and pointer on seat1, so acquisition failed with -32012 before typing. No admitted pair showed a wrong-target letter. Editor readback measures saved files: missing output does not distinguish an ignored key from a failed save.
 
+Independent pointer drags here mean implicit grabs. With desktop protocols enabled, an active wl_data_device drag occupies the whole seat: another client's pointer batch can report refused.reason = busy. Retry after the drag ends, accounting for the applied prefix. Leased input does not replace clipboard or primary selection sources. Applications may still change their own selections.
+
 ## Method
 
 One fresh World per run, PerClientSpoofed throughout. Two persistent agent sockets discover seats and acquire keys, focus, motion and buttons. One holds Shift throughout 60 alternating pairs of a/b taps. Both pointers press before either releases. Readback uses raw PTY text and SGR button-motion-release, Ctrl+S documents with prefilled zeros and z/x selection replacement, or a local textarea reporting value and down/move/up in its title. Chrome uses Wayland, disabled GPU and temporary profiles. Shared launches use footclient, Mousepad opening-mode=window, FeatherPad --win or Chrome --new-window in one profile. These labels describe launch modes, not a private compositor client-ID query.

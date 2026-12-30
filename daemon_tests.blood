@@ -2297,7 +2297,8 @@ test "daemon input leases: two control connections, silent admission, release an
         let legacy = std.json.encode(TypeParams { win_id, text: "legacy" })
         assert error_code(viewer_call(mut d, b, "type", legacy)?) == -32013
         let utter = "{\"win_id\":$win_id}"
-        assert error_code(viewer_call(mut d, b, "lease_acquire", utter)?) != 0
+        let busy = viewer_call(mut d, b, "lease_acquire", utter)?
+        assert error_code(busy) == -32006 && busy.error() is .Some(e) && e.message == "backend failed: Busy"
         let bad = LeasedEvent { kind: "type", text: "bad" }
         let stale = std.json.encode(InputLeaseBatchParams { grant_id, expect_seq: .Some(std.u64.MAX), events: [bad.clone()] })
         assert error_code(viewer_call(mut d, a, "input_lease_batch", stale)?) == -32010

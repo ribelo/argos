@@ -5,7 +5,7 @@
 
 Headless, window-centric virtual Wayland window manager for AI agents ("tmux for Wayland desktops"), written in [Blood](https://blood-lang.org/) on top of [`bwl`](https://github.com/ribelo/bwl).
 
-Status: **0.0.2 experimental**. Built and tested with Blood `0.0.26` on `x86_64` Linux (**181** uncached native tests, all 181 passing under `BLOOD_RT_SCRUB=1`, **0** lint findings). Release binary is **3.9 MB** (`3,943,032` bytes), linking only `libc.so.6` (zero `libwayland`, `wlroots`, `xkbcommon`, or GPU libraries). Verified live against `foot`, `Alacritty`, `google-chrome-stable`, LibreOffice Calc, GTK4 (`gtk4-demo`), and Qt6 (`kcalc`), with live `attach` tested on `niri`.
+Status: **0.0.2 experimental**. Built and tested with Blood `0.0.26` on `x86_64` Linux (**197** uncached native tests, all 197 passing under `BLOOD_RT_SCRUB=1`, **0** lint findings). Release binary is **3.9 MB** (`3,943,032` bytes), linking only `libc.so.6` (zero `libwayland`, `wlroots`, `xkbcommon`, or GPU libraries). Verified live against `foot`, `Alacritty`, `google-chrome-stable`, LibreOffice Calc, GTK4 (`gtk4-demo`), and Qt6 (`kcalc`), with live `attach` tested on `niri`.
 
 ## Pure-Blood Wayland Stack
 
@@ -98,6 +98,7 @@ Running desktop browsers or GUI apps for AI agents on a shared X11/Wayland deskt
 ## Exposed MCP tools
 
 - **Session lifecycle (self-managed mode only):** `session_start`, `session_stop`
+- **Connection-owned input:** `seats`, `input_lease_acquire`, `input_lease_renew`, `input_lease_batch`, `input_lease_release`, `input_lease_events`
 - **Agent-WM v1 discovery, status & leases:** `hello`, `scene_graph`, `set_window_status`, `lease_acquire`, `lease_update`, `lease_commit`, `lease_abort`, `lease_events`
 - **Apps & windows:** `spawn` (built-in safe profiles `chrome`, `chromium`, `foot`, `alacritty`; pass `--allow-raw-spawn` to also enable arbitrary `argv`), `windows`, `resize`, `close_window`
 - **Vision & sync:** `shot` (returns PNG/WebP image block + `damage_seq`/`pixel_hash`, or `changed: false` with no image when unchanged), `damage_rects`, `wait_window`, `wait_damage`, `wait_idle`
@@ -120,6 +121,8 @@ Use `argos seats` for discovery. The six RPCs below are also MCP tools. Negotiat
 ```
 
 Acquire by win_id or handle. Classes: focus, keys, text, motion, buttons, scroll, relative and gestures. Optional region is a half-open x/y/width/height rectangle in root-surface coordinates. Optional batch expect_seq checks freshness before any input. A region ignores damage outside it unless history was lost. Check applied, refused, released and held even on success: emission may stop after an applied prefix. EOF, expiry, unmap and takeover end grants and release holds. Leased typing never writes the clipboard; seat0 does not isolate application-owned selections. Ordinary input cannot override a conflicting grant. Utterance leases retain their existing semantics.
+
+Independent pointer drags here mean implicit grabs. With desktop protocols enabled, an active wl_data_device drag occupies the whole seat: another client's pointer batch can report refused.reason = busy. Retry after the drag ends, accounting for the applied prefix. Leased input does not replace clipboard or primary selection sources. Applications may still change their own selections.
 
 ## Known limitations
 

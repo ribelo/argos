@@ -133,7 +133,8 @@ test "input lease: drag checked after shot shift, fifth step outside rejects ear
     p.events[1].to_x = .Some(6.0)
     assert (try admit_input_batch(t, 3, p, live, control, 1, [], 0, 0, 8)).is_err()
     let admission = admit_input_batch(t, 3, p, live, control, 1, [], -2, 0, 8)?
-    assert admission is .Ready { batches } && batches[0].len() == 2 && batches[1].len() == 10
+    assert admission is .Ready { batches } && batches[0].len() == 3 && batches[1].len() == 10
+        && batches[0][0] is .Send { input: .Modifiers { mods } } && mods.depressed == 0
 }
 
 test "input lease: click restores prior shift, additional Ctrl press and release require keys" {

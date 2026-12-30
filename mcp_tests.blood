@@ -713,7 +713,8 @@ test "mcp live: the program starts, drives and ends a session over its standard 
                     let id = "\"grant_id\":$g"
                     let _: InputLeaseRenewReply = mcp_result(mut guest, "input_lease_renew", "{$id,\"ttl_ms\":10000}")?
                     let batch = "{$id,\"events\":[{\"kind\":\"key\",\"key\":\"a\"}]}"
-                    assert is_tool_error(mcp_ask(mut server, tool_call_line("input_lease_batch", batch))?)
+                    let foreign = mcp_ask(mut server, tool_call_line("input_lease_batch", batch))?
+                    assert is_tool_error(foreign) && foreign.contains(r#""code":-32009"#) && foreign.contains(r#""data":{"LeaseEnded""#)
                     let applied: InputLeaseBatchReply = mcp_result(mut guest, "input_lease_batch", batch)?
                     assert applied.applied == 1
                     let _: InputLeaseReleaseReply = mcp_result(mut guest, "input_lease_release", "{$id}")?

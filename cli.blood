@@ -655,14 +655,15 @@ priv fn exchange_line(socket_path: str, framed: str) -> std.bytes.Bytes
 {
     let fd = std.sys.Unix.connect(socket_path)?
     defer std.sys.Net.close_quiet(move fd)
-    rpc_exchange(fd, framed)?
+    rpc_exchange(fd, framed, false)?
 }
 
-priv fn rpc_exchange(fd: std.os.Fd, framed: str) -> std.bytes.Bytes needs { std.sys.Net } fails { std.sys.IoError } {
+priv fn rpc_exchange(fd: std.os.Fd, framed: str, persistent: bool) -> std.bytes.Bytes needs { std.sys.Net } fails { std.sys.IoError } {
     std.sys.Net.send(fd, framed)?
     let reply = std.bytes.Bytes.new()
     loop (scanned: u64 = 0) {
         if std.sys.Net.recv(fd, mut reply)? == 0 {
+            if persistent { reply.clear() }
             return reply
         }
         for i in scanned..reply.len() {
@@ -695,7 +696,7 @@ priv fn cli_route(args: [str]) -> CliRoute fails { ArgosError } {
 
 priv fn kept_rpc(fd: std.os.Fd, request: str) -> str needs { std.sys.Net } fails { ArgosError } {
     if request.contains("\n") { fail .InvalidParams { detail: "request spans multiple lines" } }
-    let reply = rpc_exchange(fd, "$request\n") catch { e => fail io_error("agent connection lost (owner_gone)", e) }
+    let reply = rpc_exchange(fd, "$request\n", true) catch { e => fail io_error("agent connection lost (owner_gone)", e) }
     if reply.is_empty() { fail .BackendError { detail: "agent connection lost (owner_gone)" } }
     reply.to_str() catch { _ => fail .BackendError { detail: "invalid agent reply" } }
 }

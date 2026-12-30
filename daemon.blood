@@ -232,6 +232,7 @@ pub fn ArgosDaemon.start(config: DaemonConfig) -> ArgosDaemon
     }
     fails { ArgosError }
 {
+    if config.seats == 0 { fail .InvalidParams { detail: "expected at least one seat" } }
     let paths = config.paths
     let dirs: [view str; 2] = [paths.runtime_dir, paths.wayland_runtime_dir]
     for dir in dirs {
@@ -346,6 +347,9 @@ pub fn ArgosDaemon.step(mut d: ArgosDaemon, timeout_ns: Option<u64>) -> bool
     let wait = d.capped_timeout(timeout_ns, before)
     let stepped = try d.compositor.step(mut d.poller, wait, before.to_u32(), mut events)
     let now = monotonic_ms()
+    // The pinned compositor samples time before polling. Its public vblank
+    // pump advances the grant clock and expires overdue grants before RPCs.
+    if now != before { d.compositor.notify_vblank(bwl.DEFAULT_WORLD, now.to_u32()) }
     // Requests come last: the compositor already is where the other events lead to.
     for is_request in [false, true] {
         for event in events {
@@ -396,6 +400,7 @@ pub fn ArgosDaemon.run_until_shutdown(mut d: ArgosDaemon, signals: std.sys.Signa
 pub fn ArgosDaemon.close(move d: ArgosDaemon)
     needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, bwl.SocketIo, bwl.DmabufBackend }
 {
+    for l in d.inputs.live.clone() { revoke_grant(mut d, l, "owner_gone") }
     d.record_damage(true)
     let _ = d.flush_journal()
     let ArgosDaemon { config, poller, compositor, spawner, agent_listener, admin_listener, clients, .. } = move d
@@ -700,10 +705,10 @@ priv fn journal_acquired(mut d: ArgosDaemon, owner: u64, reply: InputLeaseAcquir
     }
 }
 
-priv fn journal_applied(mut d: ArgosDaemon, owner: u64, p: InputLeaseBatchParams, reply: InputLeaseBatchReply) needs { std.sys.Clock, std.sys.Fs } {
+priv fn journal_applied(mut d: ArgosDaemon, owner: u64, p: InputLeaseBatchParams, reply: InputLeaseBatchReply, tail: EmittedTail) needs { std.sys.Clock, std.sys.Fs } {
     if d.config.record_journal {
         let elapsed = d.elapsed_ms()
-        if input_applied(mut d.journal, elapsed, owner, p, reply) is .Some(record) { d.persist(record) }
+        if input_applied(mut d.journal, elapsed, owner, p, reply, tail) is .Some(record) { d.persist(record) }
     }
 }
 
@@ -1286,6 +1291,8 @@ priv fn ArgosDaemon.handle_live_item(
         .Invalid { id, error } => jsonrpc.encode_error_into(id, error, mut out)
         .Request { request } => d.run_request(fd, may_wait, request, mut out)
         .Notification { notification } => {
+            // A notification has no return channel for its connection-owned id.
+            if notification.method == "input_lease_acquire" { return }
             let ignored = std.bytes.Bytes.new()
             let request = jsonrpc.Request { id: .Null, method: notification.method, params: notification.params }
             d.run_request(fd, false, request, mut ignored)
@@ -1569,7 +1576,6 @@ priv fn ArgosDaemon.dispatch(mut d: ArgosDaemon, fd: i32, req: jsonrpc.Request, 
         }
         "viewer_pointer" => {
             let p: ViewerPointerParams = decode_params(req)?
-            preempt_input(mut d, d.window(p.win_id)?, false)
             d.send_viewer_pointer(p)?
             d.extend_handoffs(p.win_id)
             jsonrpc.encode_result_null_into(req.id, mut out)
@@ -2283,7 +2289,7 @@ priv fn ArgosDaemon.send_pointer(mut d: ArgosDaemon, w: ManagedWindow, p: Pointe
 /// Sends the pointer event of a human, who aims at the pixels of the last `viewer_frame`, or of a full
 /// capture when there was none.
 priv fn ArgosDaemon.send_viewer_pointer(mut d: ArgosDaemon, p: ViewerPointerParams)
-    needs { std.sys.Clock, bwl.SocketIo }
+    needs { std.sys.Clock, std.sys.Fs, bwl.SocketIo }
     fails { ArgosError }
 {
     if !(p.kind is "move" | "button" | "scroll") {
@@ -2302,6 +2308,7 @@ priv fn ArgosDaemon.send_viewer_pointer(mut d: ArgosDaemon, p: ViewerPointerPara
         }
         let x = bwl.Fixed.from_f64(p.local_x + left.to_f64())
         let y = bwl.Fixed.from_f64(p.local_y + top.to_f64())
+        preempt_input(mut d, window, false)
         match p.kind {
             "move" => d.compositor.inject_pointer_move(surface, time_ms, x, y)?
             "button" => d.compositor.inject_pointer_button(surface, time_ms, p.button, p.pressed, x, y)?
