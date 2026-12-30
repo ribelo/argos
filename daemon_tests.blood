@@ -656,13 +656,7 @@ test "argos start: SIGTERM, SIGINT and the end of its lifeline end the session c
         defer close_socket_dir(move dir)
         let program = std.path.join(dir.path, "argos")
         let store = std.path.join(dir.path, "db")
-        let build = std.sys.spawn_io(
-            std.sys.argv_command(["blood", "--db", store, "build", "argos.main", "-o", program.clone()]),
-            std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true },
-        )?
-        let built = std.sys.IoChild.close(move build)?
-        std.sys.Stdio.eprintln("${built.stdout}${built.stderr}")
-        assert built.status is .Code { code: 0 }
+        build_argos(program, store)?
 
         for signal in [std.sys.Signal.Term, std.sys.Signal.Int] {
             let paths = SessionPaths.resolve("signal-${signal.number()}", dir.path)?

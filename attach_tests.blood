@@ -232,7 +232,11 @@ priv fn is_held(windows: Vec<WindowInfo>, win_id: u64) -> bool {
     windows.find_index({ w => w.win_id == win_id && w.human_control }).is_some()
 }
 
-priv fn build_argos(out: str, db: str) needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn build_argos(out: str, db: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    if std.sys.Env.var("ARGOS_TEST_BIN") is .Some(prebuilt) && prebuilt.len() > 0 && std.sys.Fs.exists(prebuilt)? {
+        std.sys.Fs.symlink(prebuilt, out)?
+        return ()
+    }
     let cmd = std.sys.argv_command(["blood", "--db", db.clone(), "build", "argos.main", "-o", out.clone()])
     let built = std.sys.Process.run_status(cmd)?
     if !(built.status is .Code { code: 0 }) {

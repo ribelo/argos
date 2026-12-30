@@ -63,18 +63,19 @@ jobs:
       - name: Check
         run: nix develop --accept-flake-config -c blood check
 
+      - name: Build release binary (reused by live CLI/attach/MCP tests)
+        run: |
+          nix develop --accept-flake-config -c blood build --release --opt 3 argos.main -o ./argos
+          ls -lh ./argos
+
       - name: Test (unit and live clients, uncached and memory-scrubbed)
         run: |
           nix develop --accept-flake-config -c bash -euo pipefail -c '
             export PATH="/tmp/argos-ci-bin:$PATH"
             export TMPDIR=/tmp BLOOD_TOOLCHAIN=local
-            BLOOD_NO_VERDICT_CACHE=1 BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test
+            export ARGOS_TEST_BIN="$PWD/argos"
+            BLOOD_JOBS=2 BLOOD_NO_VERDICT_CACHE=1 BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test
           '
 
       - name: Lint
         run: nix develop --accept-flake-config -c blood lint argos
-
-      - name: Release build smoke check
-        run: |
-          nix develop --accept-flake-config -c blood build --release --opt 3 argos.main -o ./argos
-          ls -lh ./argos
