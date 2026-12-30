@@ -13,13 +13,11 @@ priv const STDIN_LIFELINE_TOKEN: u64 = 0
 /// reused, so a stale event cannot reach a newer client. All stay below [[bwl.SERVER_TOKEN_BIT]].
 priv const AGENT_LISTENER_TOKEN: u64 = 1
 priv const ADMIN_LISTENER_TOKEN: u64 = 2
-priv const FIRST_CLIENT_TOKEN: u64 = 3
+priv const SIGNAL_TOKEN: u64 = 3
+priv const FIRST_CLIENT_TOKEN: u64 = 4
 
 priv const RPC_BACKLOG: i32 = 64
 priv const RPC_READ_CHUNK: u64 = 65_536
-
-/// Longest wait of one step while an RPC wait, a lease or the final flush is pending.
-priv const ACTIVE_TICK_MS: u64 = 50
 
 /// How long a client that does not read its reply may hold up shutdown.
 priv const SHUTDOWN_FLUSH_MS: u64 = 1_000
@@ -328,8 +326,8 @@ priv fn listen_control(path: str, token: u64, mut poller: std.sys.Poller) -> std
 /// Runs one turn: waits up to `timeout_ns` (`.None`: until something happens) for clients of any
 /// socket, handles what arrived and answers the waits that ended.
 ///
-/// Returns `false` once `shutdown` was asked for and every reply is sent. A pending wait or a lease shortens
-/// the turn to at most 50 ms, and redacted text on the clipboard to when it is cleared. Fails when the poller
+/// Returns false after shutdown has drained replies or timed out. The earliest pending deadline
+/// shortens the turn even without socket activity. Fails when the poller
 /// or a listener does. A journal that cannot be written never ends the session: its records are dropped
 /// and counted.
 pub fn ArgosDaemon.step(mut d: ArgosDaemon, timeout_ns: Option<u64>) -> bool
@@ -339,12 +337,13 @@ pub fn ArgosDaemon.step(mut d: ArgosDaemon, timeout_ns: Option<u64>) -> bool
     }
     fails { ArgosError }
 {
-    let before = monotonic_ms()
+    let before_ns = std.sys.Clock.now()
+    let before = before_ns / 1_000_000
     let events: Vec<bwl.CompositorEvent> = []
     if d.redacted_paste is .Queued {
         d.redacted_paste = .Sent { clear_ms: before + REDACT_CLIPBOARD_CLEAR_MS }
     }
-    let wait = d.capped_timeout(timeout_ns, before)
+    let wait = daemon_timeout(d, timeout_ns, before_ns)
     let stepped = try d.compositor.step(mut d.poller, wait, before.to_u32(), mut events)
     let now = monotonic_ms()
     // The pinned compositor samples time before polling. Its public vblank
@@ -387,7 +386,15 @@ pub fn ArgosDaemon.run_until_shutdown(mut d: ArgosDaemon, signals: std.sys.Signa
     }
     fails { ArgosError }
 {
-    while d.step(.Some(50_000_000))? {
+    let .Some(fd) = std.sys.Signals.poll_fd(signals) else {
+        fail .BackendError { detail: "shutdown needs a pollable signal watcher" }
+    }
+    let token = std.sys.Token { raw: SIGNAL_TOKEN }
+    std.sys.Poll.register_fd(mut d.poller, fd, token, std.sys.Interest.of(.Readable)) catch {
+        e => fail io_error("watch signals", e)
+    }
+    defer { std.sys.Poll.deregister_fd(mut d.poller, fd) ?? () }
+    while d.step(.None)? {
         let arrived = std.sys.Signals.try_recv(signals) catch { e => fail io_error("read signals", e) }
         if arrived.is_some() {
             return
@@ -470,31 +477,35 @@ priv fn remove_stale_socket(path: str) needs { std.sys.Unix, std.sys.Net, std.sy
     std.sys.Fs.remove(path) catch { e => fail io_error("remove stale '$path'", e) }
 }
 
-priv fn ArgosDaemon.capped_timeout(d: ArgosDaemon, timeout_ns: Option<u64>, now: u64) -> Option<u64> {
-    let capped = timeout_ns
-    if !d.waits.is_empty() || !d.leases.leases.is_empty() || d.shutdown_deadline_ms is .Some(_) {
-        capped = capped_at(capped, ACTIVE_TICK_MS)
-    }
+/// Recompute from owners after dispatch, so no cancelled timer survives a turn.
+/// bwl folds input grant deadlines (including renewals) and frame pacing into
+/// this bound in Compositor.step, on its own step clock.
+priv fn daemon_timeout(d: ArgosDaemon, timeout_ns: Option<u64>, now_ns: u64) -> Option<u64> {
+    let ms = d.shutdown_deadline_ms ?? std.u64.MAX
     for wait in d.waits {
-        capped = capped_at(capped, wait.pending.deadline_ms.saturating_sub(now))
-    }
-    if d.redacted_paste is .Sent { clear_ms } {
-        capped = capped_at(capped, clear_ms.saturating_sub(now))
-    }
-    if !d.journal_buffer.is_empty() {
-        capped = capped_at(capped, d.journal_due_ms.saturating_sub(now))
-    }
-    for w in d.windows {
-        if w.unrecorded_damage is .Some(_) {
-            capped = capped_at(capped, w.damage_record_due_ms.saturating_sub(now))
+        ms = std.num.min(ms, wait.pending.deadline_ms)
+        if wait.pending.kind is .Idle { quiet_since_ms, quiet_ms, .. } {
+            ms = std.num.min(ms, quiet_since_ms.saturating_add(quiet_ms))
         }
     }
-    capped
-}
-
-priv fn capped_at(timeout_ns: Option<u64>, ms: u64) -> Option<u64> {
-    let ns = ms * 1_000_000
-    .Some(std.num.min(timeout_ns ?? ns, ns))
+    if d.redacted_paste is .Sent { clear_ms } { ms = std.num.min(ms, clear_ms) }
+    if !d.journal_buffer.is_empty() { ms = std.num.min(ms, d.journal_due_ms) }
+    let ns = std.u64.MAX
+    for w in d.windows {
+        if w.unrecorded_damage is .Some(_) { ms = std.num.min(ms, w.damage_record_due_ms) }
+        if d.last_ping_ns.lookup(w.client.raw) is .Some(at) {
+            ns = std.num.min(ns, at.saturating_add(d.ping_every_ns))
+        }
+    }
+    for lease in d.leases.leases {
+        ns = std.num.min(ns, lease.expires_ns)
+        if lease.staged.is_some() && lease.retry_ns != 0 { ns = std.num.min(ns, lease.retry_ns) }
+    }
+    // RPC timeouts may saturate. Convert only representable absolute timestamps.
+    if ms <= std.u64.MAX / 1_000_000 { ns = std.num.min(ns, ms * 1_000_000) }
+    if ns == std.u64.MAX { return timeout_ns }
+    let delay = ns.saturating_sub(now_ns)
+    .Some(std.num.min(timeout_ns ?? delay, delay))
 }
 
 priv fn ArgosDaemon.on_event(mut d: ArgosDaemon, event: bwl.CompositorEvent, now: u64)
@@ -2543,9 +2554,9 @@ priv fn ArgosDaemon.probe_clients(mut d: ArgosDaemon) needs { std.sys.Clock, bwl
         if d.last_ping_ns.lookup(client.raw) is .Some(at) && now_ns.saturating_sub(at) < d.ping_every_ns {
             continue
         }
-        if d.compositor.ping_client(client, now_ns) is .Some(_) {
-            d.last_ping_ns.insert(client.raw, now_ns)
-        }
+        // A missing binding must not leave an overdue probe armed.
+        let _ = d.compositor.ping_client(client, now_ns)
+        d.last_ping_ns.insert(client.raw, now_ns)
     }
 }
 
@@ -2805,6 +2816,8 @@ priv fn ArgosDaemon.deliver_staged(mut d: ArgosDaemon, lease: UtteranceLease, te
     if lease.delivery == .Deferred && now_ns < lease.retry_ns {
         return
     }
+    // Consume this attempt. A sibling release wakes us through dispatch.
+    d.leases.leases[at].retry_ns = 0
     let (surface, client) = (d.windows[place].surface, d.windows[place].client)
     let siblings = [w.win_id for w in d.windows if w.client == client && w.win_id != lease.win_id]
     let behind = d.leases.leases.any({ l => l.delivery == .Live && siblings.contains(l.win_id) })
@@ -2823,6 +2836,7 @@ priv fn ArgosDaemon.deliver_staged(mut d: ArgosDaemon, lease: UtteranceLease, te
                 return
             }
             if now_ns < lease.retry_ns {
+                d.leases.leases[at].retry_ns = lease.retry_ns
                 return
             }
         }
@@ -2830,7 +2844,12 @@ priv fn ArgosDaemon.deliver_staged(mut d: ArgosDaemon, lease: UtteranceLease, te
         d.leases.leases[at].sink = .Keymap
     } else {
         d.leases.leases[at].delivery = .Deferred
-        if d.windows.any({ w => w.client == client && now_ns.saturating_sub(w.last_typed_ns) < LEASE_IDLE_NS }) {
+        let quiet_at = now_ns
+        for w in d.windows {
+            if w.client == client { quiet_at = std.num.max(quiet_at, w.last_typed_ns + LEASE_IDLE_NS) }
+        }
+        if quiet_at > now_ns {
+            d.leases.leases[at].retry_ns = quiet_at
             return
         }
         let .Some(holder) = d.focus_holder(siblings) else { return }

@@ -145,6 +145,8 @@ def run(seats, order):
         peers = [Peer(banner['wayland_socket'], seat) for seat in (0, seats-1)]
         a, b = clients
         assert len(a('windows')) == 2
+        if order == [0]*6 + [1]*6:
+            deadlines(proc, a, b)
         grants = [a.acquire(1), b.acquire(2, seats-1)]
         traces = [[], []]
         steps = [[key('Shift', 'down'), pointer('down'), key(letter), pointer('move', 30),
@@ -161,6 +163,36 @@ def run(seats, order):
         if order[0] == 1:
             boundaries(a, b, peers, banner, seats, proc)
         return traces
+
+
+def deadlines(proc, a, b):
+    def sleeps():
+        # Each blocking poll yields a voluntary context switch on Linux.
+        with open(f'/proc/{proc.pid}/status') as status:
+            return next(int(line.split()[1]) for line in status if line.startswith('voluntary_ctxt_switches:'))
+
+    grant = a.acquire(1, ttl_ms=5000)
+    time.sleep(.35)  # let the initial journal and damage flush finish
+    before = sleeps()
+    time.sleep(1)
+    wakes = sleeps() - before
+    assert wakes <= 2, wakes
+    start = time.monotonic()
+    a('input_lease_renew', grant_id=grant, ttl_ms=30)
+    samples = []
+    while True:
+        sent = time.monotonic()
+        b('seats')
+        samples.append((time.monotonic() - sent) * 1000)
+        events = a.ends()
+        elapsed = (time.monotonic() - start) * 1000
+        assert elapsed < 50, elapsed
+        if events:
+            assert events[-1]['grant_id'] == grant and events[-1]['reason'] == 'expired'
+            break
+    p99 = sorted(samples)[len(samples) * 99 // 100]
+    assert elapsed >= 28 and p99 < 10, (elapsed, p99)
+    print(f'PASS 5s lease: {wakes} voluntary switches/s, {len(samples)} RPCs p99 {p99:.3f} ms, 30 ms expiry {elapsed:.3f} ms')
 
 
 def after_poll_delay(proc, client, method, **params):
