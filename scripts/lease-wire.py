@@ -1,4 +1,5 @@
 """Black-box input lease tests. Python stdlib only, no host display or toolkit."""
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import signal
@@ -146,7 +147,7 @@ def run(seats, order):
         a, b = clients
         assert len(a('windows')) == 2
         if order == [0]*6 + [1]*6:
-            deadlines(proc, a, b)
+            deadlines(proc, a, b, peers, seats)
         grants = [a.acquire(1), b.acquire(2, seats-1)]
         traces = [[], []]
         steps = [[key('Shift', 'down'), pointer('down'), key(letter), pointer('move', 30),
@@ -165,7 +166,7 @@ def run(seats, order):
         return traces
 
 
-def deadlines(proc, a, b):
+def deadlines(proc, a, b, peers, seats):
     def sleeps():
         # Each blocking poll yields a voluntary context switch on Linux.
         with open(f'/proc/{proc.pid}/status') as status:
@@ -177,22 +178,53 @@ def deadlines(proc, a, b):
     time.sleep(1)
     wakes = sleeps() - before
     assert wakes <= 2, wakes
+    p, q = peers
+
+    def release_time(start):
+        # Read only. No sync, damage or RPC can wake the daemon on our behalf.
+        while True:
+            oid, op, size = struct.unpack('=IHH', p.reader.read(8))
+            payload = p.reader.read(size - 8)
+            if (oid, op) == (7, 3):
+                assert payload[8:] == words(30, 0), payload
+                return (time.monotonic() - start) * 1000
+
+    a.batch(grant, key('a', 'down'))
+    assert (7, 3, 30, 1) in p.sync()
     start = time.monotonic()
-    a('input_lease_renew', grant_id=grant, ttl_ms=30)
+    a('input_lease_renew', grant_id=grant, ttl_ms=80)
+    before = sleeps()
+    idle = release_time(start)
+    time.sleep(.04)
+    expiry_wakes = sleeps() - before
+    assert 1 <= expiry_wakes <= 2 and 78 <= idle < 100, (expiry_wakes, idle)
+    assert a.ends()[-1]['reason'] == 'expired'
+
+    grant = a.acquire(1, ttl_ms=5000)
+    other = b.acquire(2, seats-1)
+    a.batch(grant, key('a', 'down'))
+    assert (7, 3, 30, 1) in p.sync()
     samples = []
-    while True:
-        sent = time.monotonic()
-        b('seats')
-        samples.append((time.monotonic() - sent) * 1000)
-        events = a.ends()
-        elapsed = (time.monotonic() - start) * 1000
-        assert elapsed < 50, elapsed
-        if events:
-            assert events[-1]['grant_id'] == grant and events[-1]['reason'] == 'expired'
-            break
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        start = time.monotonic()
+        a('input_lease_renew', grant_id=grant, ttl_ms=30)
+        expiry = pool.submit(release_time, start)
+        while not expiry.done():
+            sent = time.monotonic()
+            assert b.batch(other, key('b'))['applied'] == 1
+            samples.append((time.monotonic() - sent) * 1000)
+            q.damage(len(samples) % 120)
+            assert time.monotonic() - start < 1
+        loaded = expiry.result()
+    b.release(other)
+    # Drain only modifier reset and secondary seat leave before trace comparison.
+    assert p.sync() == [(7, 4, 0, 0, 0, 0)]
+    assert q.sync() == [(7, 4, 0, 0, 0, 0)] + ([(7, 2, 9)] if seats > 1 else [])
+    assert len(samples) >= 10 and a.ends()[-1]['reason'] == 'expired'
     p99 = sorted(samples)[len(samples) * 99 // 100]
-    assert elapsed >= 28 and p99 < 10, (elapsed, p99)
-    print(f'PASS 5s lease: {wakes} voluntary switches/s, {len(samples)} RPCs p99 {p99:.3f} ms, 30 ms expiry {elapsed:.3f} ms')
+    assert 28 <= loaded < 50 and p99 < 10, (loaded, p99)
+    print(f'PASS 5s lease: {wakes} switches/s, silent 80 ms key-up {idle:.3f} ms ({expiry_wakes} wake), '
+          f'{len(samples)} input + damage cycles, batch p99 {p99:.3f} ms, loaded 30 ms key-up {loaded:.3f} ms')
 
 
 def after_poll_delay(proc, client, method, **params):
@@ -267,6 +299,9 @@ def isolation(a, b, p, proc):
     assert refused['refused']['reason'] == 'busy', refused
     a.release(g)
     b.release(other)
+    # Drain only modifier reset and secondary seat leave before trace comparison.
+    assert p.sync() == [(7, 4, 0, 0, 0, 0)]
+    assert q.sync() == [(7, 4, 0, 0, 0, 0)] + ([(7, 2, 9)] if seats > 1 else [])
     p.sync()
 
 

@@ -485,7 +485,7 @@ priv fn daemon_timeout(d: ArgosDaemon, timeout_ns: Option<u64>, now_ns: u64) -> 
     for wait in d.waits {
         ms = std.num.min(ms, wait.pending.deadline_ms)
         if wait.pending.kind is .Idle { quiet_since_ms, quiet_ms, .. } {
-            ms = std.num.min(ms, quiet_since_ms.saturating_add(quiet_ms))
+            ms = std.num.min(ms, after_ms(quiet_since_ms, quiet_ms))
         }
     }
     if d.redacted_paste is .Sent { clear_ms } { ms = std.num.min(ms, clear_ms) }
@@ -501,10 +501,10 @@ priv fn daemon_timeout(d: ArgosDaemon, timeout_ns: Option<u64>, now_ns: u64) -> 
         ns = std.num.min(ns, lease.expires_ns)
         if lease.staged.is_some() && lease.retry_ns != 0 { ns = std.num.min(ns, lease.retry_ns) }
     }
-    // RPC timeouts may saturate. Convert only representable absolute timestamps.
-    if ms <= std.u64.MAX / 1_000_000 { ns = std.num.min(ns, ms * 1_000_000) }
-    if ns == std.u64.MAX { return timeout_ns }
-    let delay = ns.saturating_sub(now_ns)
+    let due = if ms > std.u64.MAX / 1_000_000 { std.u64.MAX } else { ms * 1_000_000 }
+    // Sample bwl's wrapping u32 millisecond clock well inside its signed half range,
+    // even on an empty desktop with no pings or finite RPC deadlines.
+    let delay = std.num.min(std.num.min(ns, due).saturating_sub(now_ns), 1_073_741_823_000_000)
     .Some(std.num.min(timeout_ns ?? delay, delay))
 }
 
@@ -1208,8 +1208,13 @@ priv fn ArgosDaemon.extend_handoffs(mut d: ArgosDaemon, win_id: u64) needs { std
 
 /// When a wait that gets `timeout_ms` from now on is over.
 priv fn wait_deadline(timeout_ms: u64) -> u64 needs { std.sys.Clock } {
-    let pad: u64 = if timeout_ms > 0 { 1 } else { 0 }
-    monotonic_ms().saturating_add(timeout_ms).saturating_add(pad)
+    after_ms(monotonic_ms(), timeout_ms)
+}
+
+/// The start was rounded down to a millisecond, so pad nonzero waits.
+priv fn after_ms(start: u64, duration: u64) -> u64 {
+    if duration == 0 { return start }
+    start.saturating_add(duration).saturating_add(1)
 }
 
 /// Refuses what the connection on `fd` may not ask for. Agents never act as the human. Input of the human needs a
@@ -1717,7 +1722,7 @@ priv fn ArgosDaemon.check_wait(d: ArgosDaemon, mut wait: PendingWait, now: u64) 
                 // What the forgotten commits drew may lie anywhere.
                 .None => since = now
             }
-            let idle = now.saturating_sub(since) >= quiet_ms
+            let idle = now >= after_ms(since, quiet_ms)
             if idle || now >= wait.deadline_ms {
                 let reason = if idle { "idle" } else { "timeout" }
                 return .Some(.Idle {
@@ -2795,10 +2800,14 @@ priv fn ArgosDaemon.tick_leases(mut d: ArgosDaemon)
     for win_id in d.leases.windows() {
         d.sync_lease(win_id)
     }
-    for lease in d.leases.leases.clone() {
-        if lease.staged is .Some(text) {
-            d.deliver_staged(lease, text)
+    // A later sibling can release the seat after an earlier one was deferred.
+    // Each extra pass costs at least one completed lease, so this terminates.
+    loop {
+        let count = d.leases.leases.len()
+        for lease in d.leases.leases.clone() {
+            if lease.staged is .Some(text) { d.deliver_staged(lease, text) }
         }
+        if d.leases.leases.len() == count { break }
     }
 }
 
@@ -2852,7 +2861,10 @@ priv fn ArgosDaemon.deliver_staged(mut d: ArgosDaemon, lease: UtteranceLease, te
             d.leases.leases[at].retry_ns = quiet_at
             return
         }
-        let .Some(holder) = d.focus_holder(siblings) else { return }
+        let .Some(holder) = d.focus_holder(siblings) else {
+            d.leases.leases[at].retry_ns = now_ns.saturating_add(LEASE_IDLE_NS)
+            return
+        }
         sent = d.type_between(surface, holder, text)
     }
     if sent {
