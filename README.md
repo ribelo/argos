@@ -5,7 +5,24 @@
 
 Headless, window-centric virtual Wayland window manager for AI agents ("tmux for Wayland desktops"), written in [Blood](https://blood-lang.org/) on top of [`bwl`](https://github.com/ribelo/bwl).
 
+![argos Blood Arena 2D infinite canvas — 8 isolated Chromium sessions and live operator handoff](assets/argos-demo.webp)
+
+*Recorded headlessly via `argos` Blood Arena capture: 8 isolated Chromium sessions and 2 live event terminals on one 2D infinite canvas, including an interactive operator handoff.*
+
 Status: **0.0.2 experimental**. Built and tested with Blood `0.0.28` on `x86_64` Linux (**201** uncached native tests, all 201 passing under `BLOOD_RT_SCRUB=1`, **0** lint findings). Release binary is **4.3 MB** (`4,308,512` bytes), linking only `libc.so.6` (zero `libwayland`, `wlroots`, `xkbcommon`, or GPU libraries). Verified live against `foot`, `Alacritty`, `google-chrome-stable`, LibreOffice Calc, GTK4 (`gtk4-demo`), and Qt6 (`kcalc`), with live `attach` tested on `niri`.
+
+## Measured Multi-Seat Reality ([`docs/multi-seat-matrix.md`](docs/multi-seat-matrix.md))
+
+Sending 60 alternating pairs of Shift-held `A` and lowercase `b` taps plus concurrent drags across two windows (each cell: `A/b` counts out of 60 each; drag success left/right):
+
+| Application | `seat0`, distinct clients | `seats 0+1`, separate | `seats 0+1`, shared |
+|---|---|---|---|
+| `foot` | **60/60**; yes/yes | **60/60**; yes/yes | **60/60**; yes/yes |
+| `Mousepad` | **60/60**; yes/yes | **60/60**; yes/yes | 60/60; no/yes |
+| `FeatherPad` | **60/60**; yes/yes | **60/60**; yes/yes | 0/60; no/yes |
+| `Chrome` | **60/60**; yes/yes | `— NotBound` (`-32012`) | `— NotBound` (`-32012`) |
+
+On **`seat0` with separate clients**, all four apps received **480/480** exact letters with zero cross-target leaks. On **two Wayland seats**, Chrome never bound a keyboard or pointer on `seat1`, failing lease acquisition with `-32012 NotBound` before typing. Use `seat0` per-client spoofing for independent Chrome profiles; use extra seats only after checking the [full matrix and method](docs/multi-seat-matrix.md).
 
 ## Pure-Blood Wayland Stack
 
@@ -13,8 +30,8 @@ Status: **0.0.2 experimental**. Built and tested with Blood `0.0.28` on `x86_64`
 |---|---|---|---|
 | Protocol & compositor core | [**`bwl`**](https://github.com/ribelo/bwl) | Pure-Blood Wayland wire codec, 43 protocol bindings, multi-World compositor & client library | Public (`0.1.0`) |
 | Headless agent WM | **`argos`** | Headless window-centric virtual Wayland WM ("tmux for Wayland desktops") + Agent-WM v1 MCP | Public (`0.0.2`) |
-| Visual reflex executor | [**`skybleed`**](https://github.com/ribelo/skybleed) | God-mode MCP & CLI desktop reflex runner + embedded PsychoScript VM over `argos`, `niri`, and `bleed` | Public (experimental) |
-| Full desktop compositor | `bleed` | Local scrollable tiling Wayland compositor built on `bwl` | Local unreleased (`0.0.1-dev`) |
+| Visual reflex executor | [**`skybleed`**](https://github.com/ribelo/skybleed) | God-mode MCP & CLI desktop reflex runner + embedded PsychoScript VM over `argos`, `niri`, and `pnyx` | Public (`0.2.0`) |
+| Full desktop compositor | [**`pnyx`**](https://github.com/ribelo/pnyx) | Scrollable tiling Wayland compositor built on `bwl` with isolated Agent Worlds and concurrent seats | Public (`0.0.1-dev`) |
 
 ## Quickstart
 
@@ -84,7 +101,7 @@ Attach live from your host Wayland desktop, or record a 1080p60 canvas MP4 headl
 
 ## Why
 
-Running desktop browsers or GUI apps for AI agents on a shared X11/Wayland desktop creates focus races, occluded screenshots, clipboard collisions, and messy teardown. `argos` runs one lightweight (3.9 MB binary, ~3.6 MB RSS, ~1 ms startup) headless Wayland compositor daemon per session:
+Running desktop browsers or GUI apps for AI agents on a shared X11/Wayland desktop creates focus races, occluded screenshots, clipboard collisions, and messy teardown. `argos` runs one lightweight (4.3 MB binary, ~3.6 MB RSS, ~1 ms startup) headless Wayland compositor daemon per session:
 
 - **Native MCP server (`argos mcp`) + Agent-WM v1 protocol:** Built on Blood's official `pkg/mcp` + `pkg/mcp.stdio` over stdio. Supports both self-managed sessions (`session_start`/`session_stop` with stdin-lifeline teardown and zero orphan daemons) and strict `--session <name>` attach mode over `agent.sock`, plus Agent-WM v1 `hello`, `scene_graph`, `set_window_status`, and streaming `UtteranceLease` (`lease_acquire`, `lease_update`, `lease_commit`, `lease_abort`, `lease_events`).
 - **Simultaneous spoofed focus:** Every mapped `xdg_toplevel` stays `ACTIVATED` with independent synthetic keyboard, pointer, and `zwp_text_input_v3` focus so multiple isolated Chrome/Electron/GTK/Qt/terminal windows accept concurrent input without fighting over focus. Negotiates `zxdg_decoration_manager_v1` (borderless SSD) and `wp_viewporter`.
