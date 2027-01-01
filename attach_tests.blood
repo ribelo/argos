@@ -21,7 +21,7 @@ priv enum Side {
 
 priv fn NestedSessions.start(outer_paths: SessionPaths, inner_paths: SessionPaths) -> NestedSessions
     needs {
-        std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process,
+        std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.os.Libc,
         bwl.ScmSys, bwl.SocketIo, bwl.DmabufBackend
     }
     fails { ArgosError }
@@ -36,7 +36,7 @@ priv fn NestedSessions.start(outer_paths: SessionPaths, inner_paths: SessionPath
 
 /// Ends the outer session first, because its viewer talks to the inner one.
 priv fn NestedSessions.close(move n: NestedSessions)
-    needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, bwl.SocketIo, bwl.DmabufBackend }
+    needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, bwl.SocketIo, bwl.DmabufBackend, std.os.Libc }
 {
     let NestedSessions { outer, inner } = move n
     ArgosDaemon.close(move outer)
@@ -45,7 +45,7 @@ priv fn NestedSessions.close(move n: NestedSessions)
 
 priv fn NestedSessions.turn(mut n: NestedSessions)
     needs {
-        std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env,
+        std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.os.Libc,
         bwl.ScmSys, bwl.SocketIo, bwl.DmabufBackend
     }
     fails { ArgosError }
@@ -56,7 +56,7 @@ priv fn NestedSessions.turn(mut n: NestedSessions)
 
 priv fn NestedSessions.respond(mut n: NestedSessions, side: Side, method: str, params_json: str) -> jsonrpc.Response
     needs {
-        std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env,
+        std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.os.Libc,
         bwl.ScmSys, bwl.SocketIo, bwl.DmabufBackend
     }
     fails { ArgosError, std.sys.IoError, std.Malformed, jsonrpc.Error }
@@ -87,7 +87,7 @@ priv fn NestedSessions.respond(mut n: NestedSessions, side: Side, method: str, p
 /// The error code of a call, or `0` when it succeeded.
 priv fn NestedSessions.code(mut n: NestedSessions, side: Side, method: str, params_json: str) -> i32
     needs {
-        std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env,
+        std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.os.Libc,
         bwl.ScmSys, bwl.SocketIo, bwl.DmabufBackend
     }
     fails { ArgosError, std.sys.IoError, std.Malformed, jsonrpc.Error }
@@ -101,7 +101,7 @@ priv fn NestedSessions.code(mut n: NestedSessions, side: Side, method: str, para
 /// Polls the windows of one session until `done` accepts them.
 priv fn NestedSessions.await_windows(mut n: NestedSessions, side: Side, what: str, done: (Vec<WindowInfo>) -> bool) -> Vec<WindowInfo>
     needs {
-        std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env,
+        std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.os.Libc,
         bwl.ScmSys, bwl.SocketIo, bwl.DmabufBackend
     }
     fails { ArgosError, std.sys.IoError, std.Malformed, jsonrpc.Error }
@@ -119,7 +119,7 @@ priv fn NestedSessions.await_windows(mut n: NestedSessions, side: Side, what: st
 
 priv fn NestedSessions.settled(mut n: NestedSessions, side: Side, win_id: u64) -> WindowInfo
     needs {
-        std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env,
+        std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.os.Libc,
         bwl.ScmSys, bwl.SocketIo, bwl.DmabufBackend
     }
     fails { ArgosError, std.sys.IoError, std.Malformed, jsonrpc.Error }
@@ -134,7 +134,7 @@ priv fn NestedSessions.settled(mut n: NestedSessions, side: Side, win_id: u64) -
 
 priv fn NestedSessions.picture(mut n: NestedSessions, side: Side, win_id: u64, path: str) -> image.Image
     needs {
-        std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env,
+        std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.os.Libc,
         bwl.ScmSys, bwl.SocketIo, bwl.DmabufBackend
     }
     fails { ArgosError, std.sys.IoError, std.Malformed, jsonrpc.Error, image.Error }
@@ -148,7 +148,7 @@ priv fn NestedSessions.picture(mut n: NestedSessions, side: Side, win_id: u64, p
 /// `status_path` and its messages to `status_path`.err.
 priv fn NestedSessions.start_viewer(mut n: NestedSessions, program: str, status_path: str, extra: [str])
     needs {
-        std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env,
+        std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.os.Libc,
         bwl.ScmSys, bwl.SocketIo, bwl.DmabufBackend
     }
     fails { ArgosError, std.sys.IoError, std.Malformed, jsonrpc.Error }
@@ -168,7 +168,7 @@ priv fn NestedSessions.start_viewer(mut n: NestedSessions, program: str, status_
 /// Waits for the viewer to exit, and returns its status and messages.
 priv fn NestedSessions.viewer_status(mut n: NestedSessions, status_path: str) -> (str, str)
     needs {
-        std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env,
+        std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.os.Libc,
         bwl.ScmSys, bwl.SocketIo, bwl.DmabufBackend
     }
     fails { ArgosError, std.sys.IoError, std.Malformed }
@@ -249,7 +249,7 @@ priv fn build_argos(out: str, db: str) needs { std.sys.Env, std.sys.Fs, std.sys.
 test "attach live: argos in argos shows foot and Chrome, takes a window over, and detaches without harm" {
     provide {
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
-        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live,
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, bwl.ScmSys, bwl.SocketIo.Live,
         bwl.DmabufBackend.Disabled
     } {
         let dir = socket_dir("n")?
@@ -418,7 +418,7 @@ test "attach live: argos in argos shows foot and Chrome, takes a window over, an
 /// Attaches to a daemon that answers with `line` and `files` copies of one file. Returns the outcome and how many copies
 /// of the file are open then, the one that was returned included.
 priv fn attach_to(line: str, files: u64) -> (Result<(), ArgosError>, u64)
-    needs { std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, bwl.ScmSys }
+    needs { std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, bwl.ScmSys, std.os.Libc }
     fails { std.sys.IoError, std.os.Errno }
 {
     let (near, far) = std.sys.Unix.pair_nonblocking()?
@@ -443,7 +443,7 @@ priv fn attach_to(line: str, files: u64) -> (Result<(), ArgosError>, u64)
 }
 
 test "attach: the reply must bring the file for frames, and no other file stays open" {
-    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.SystemFs, bwl.ScmSys } {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.SystemFs, std.os.Libc, bwl.ScmSys } {
         let good = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"human_attached\":true,\"session_locked\":false}}\n"
         let refused = "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32006,\"message\":\"no\"}}\n"
         assert attach_to(good, 1)? == (.Ok(()), 2)
@@ -463,7 +463,7 @@ priv fn frame_reply(width: u32, height: u32) -> jsonrpc.Response fails { jsonrpc
 }
 
 test "attach: a frame is read into the buffer of the last one, and one of an impossible size is refused" {
-    provide { std.sys.Net.Live, bwl.ScmSys } {
+    provide { std.sys.Net.Live, std.os.Libc, bwl.ScmSys } {
         let file = bwl.memfd_alloc_bytes(c"argos-test-frame", 64)?
         defer std.sys.Net.close_quiet(move file)
         let fd = file.borrow().raw_fd()
@@ -483,7 +483,7 @@ test "attach: a frame is read into the buffer of the last one, and one of an imp
 
 /// Runs the host compositor for `ms` milliseconds.
 priv fn run_host(mut host: bwl.Compositor, mut poller: std.sys.Poller, ms: u64)
-    needs { std.sys.Poll, std.sys.Fs, std.sys.Clock, bwl.ScmSys, bwl.SocketIo, bwl.DmabufBackend }
+    needs { std.sys.Poll, std.sys.Fs, std.sys.Clock, bwl.ScmSys, bwl.SocketIo, bwl.DmabufBackend, std.os.Libc }
     fails { std.sys.IoError }
 {
     let events: Vec<bwl.CompositorEvent> = []
@@ -495,7 +495,7 @@ priv fn run_host(mut host: bwl.Compositor, mut poller: std.sys.Poller, ms: u64)
 
 /// Runs the host compositor until a window of `app_id` is mapped.
 priv fn host_window(mut host: bwl.Compositor, mut poller: std.sys.Poller, app_id: str) -> bwl.SurfaceId
-    needs { std.sys.Poll, std.sys.Fs, std.sys.Clock, bwl.ScmSys, bwl.SocketIo, bwl.DmabufBackend }
+    needs { std.sys.Poll, std.sys.Fs, std.sys.Clock, bwl.ScmSys, bwl.SocketIo, bwl.DmabufBackend, std.os.Libc }
     fails { std.sys.IoError, ArgosError }
 {
     let end = monotonic_ms() + 20_000
@@ -538,7 +538,7 @@ priv fn cli_output(program: str, root: str, args: [str]) -> str
 test "attach live: the CLI finds the right socket, and a viewer that loses the keyboard holds no key" {
     provide {
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
-        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live,
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, bwl.ScmSys, bwl.SocketIo.Live,
         bwl.DmabufBackend.Disabled
     } {
         let dir = socket_dir("k")?
@@ -624,7 +624,7 @@ test "attach live: the CLI finds the right socket, and a viewer that loses the k
 /// Nobody is attached, no window is locked, and `apps` still run in the inner session.
 priv fn assert_unharmed(mut n: NestedSessions, apps: Vec<WindowInfo>)
     needs {
-        std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env,
+        std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.os.Libc,
         bwl.ScmSys, bwl.SocketIo, bwl.DmabufBackend
     }
     fails { ArgosError, std.sys.IoError, std.Malformed, jsonrpc.Error }

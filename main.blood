@@ -38,10 +38,10 @@ pub fn main() -> u8
     let .Standard { command } = route else { return finish(try run_lease_cli(route)) }
     match command {
         .Start { session, runtime_dir, exit_on_stdin_eof, dmabuf_node } => match dmabuf_node {
-            .Some(node) => provide { bwl.ScmSys, bwl.SocketIo.Live, bwl.DmabufBackend.Linear(.Some(node.clone())) } {
+            .Some(node) => provide { std.os.Libc, bwl.ScmSys, bwl.SocketIo.Live, bwl.DmabufBackend.Linear(.Some(node.clone())) } {
                 finish(try serve_session(session, runtime_dir, exit_on_stdin_eof))
             }
-            .None => provide { bwl.ScmSys, bwl.SocketIo.Live, bwl.DmabufBackend.Disabled } {
+            .None => provide { std.os.Libc, bwl.ScmSys, bwl.SocketIo.Live, bwl.DmabufBackend.Disabled } {
                 finish(try serve_session(session, runtime_dir, exit_on_stdin_eof))
             }
         }
@@ -53,7 +53,7 @@ pub fn main() -> u8
                 allow_raw_spawn,
             })?
         })
-        .Attach { session, win_id, fps, width, height, display, .. } => provide { bwl.ScmSys } {
+        .Attach { session, win_id, fps, width, height, display, .. } => provide { std.os.Libc, bwl.ScmSys } {
             finish(try {
                 run_attach(AttachConfig {
                     rpc_socket: command_socket(command)?,
@@ -67,7 +67,7 @@ pub fn main() -> u8
             })
         }
         .AttachAll { runtime_dir, sessions, fps, width, height, display, follow_handoff, camera_track_path } => provide {
-            bwl.ScmSys, std.tasks.PoolTasks
+            std.os.Libc, bwl.ScmSys, std.tasks.PoolTasks
         } {
             finish(try {
                 let root = runtime_root(runtime_dir)?
@@ -85,7 +85,7 @@ pub fn main() -> u8
             })
         }
         .RecordCanvas { runtime_dir, sessions, storyboard_path, out_mp4, fps, width, height, duration_ms } => provide {
-            bwl.ScmSys, std.tasks.PoolTasks
+            std.os.Libc, bwl.ScmSys, std.tasks.PoolTasks
         } {
             finish(try {
                 run_record_canvas(RecordCanvasConfig {
@@ -156,7 +156,7 @@ priv fn runtime_root(runtime_dir: Option<str>) -> str needs { std.sys.Env } fail
 /// input ends. `runtime_dir` holds the session directories.
 priv fn serve_session(session: str, runtime_dir: Option<str>, exit_on_stdin_eof: bool)
     needs {
-        std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Poll,
+        std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Poll, std.os.Libc,
         std.sys.Unix, std.sys.Net, std.sys.Signals, bwl.ScmSys, bwl.SocketIo, bwl.DmabufBackend
     }
     fails { ArgosError }

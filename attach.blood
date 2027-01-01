@@ -54,7 +54,7 @@ priv struct ViewerScene {
 /// daemon or the host compositor breaks the connection off.
 pub fn run_attach(config: AttachConfig)
     needs {
-        std.sys.Env, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Signals, bwl.ScmSys
+        std.sys.Env, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Signals, bwl.ScmSys, std.os.Libc
     }
     fails { ArgosError }
 {
@@ -103,7 +103,7 @@ priv fn show_canvas(
     mut window: bwl.WaylandWindow,
     mut poller: std.sys.Poller,
 )
-    needs { std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Signals, bwl.ScmSys }
+    needs { std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Signals, bwl.ScmSys, std.os.Libc }
     fails { ArgosError }
 {
     let interval_ms = 1_000 / std.num.clamp(config.fps, 1, 120).to_u64()
@@ -183,7 +183,7 @@ priv fn client_error(e: bwl.ClientError) -> ArgosError {
 
 /// Opens the viewer window on `config.host_display`, or on the compositor the environment names.
 priv fn open_host_window(config: AttachConfig, mut poller: std.sys.Poller) -> bwl.WaylandWindow
-    needs { std.sys.Env, std.sys.Poll, std.sys.Unix, std.sys.Net, bwl.ScmSys }
+    needs { std.sys.Env, std.sys.Poll, std.sys.Unix, std.sys.Net, bwl.ScmSys, std.os.Libc }
     fails { ArgosError }
 {
     let shape = bwl.ClientWindowConfig {
@@ -214,7 +214,7 @@ priv fn open_host_window(config: AttachConfig, mut poller: std.sys.Poller) -> bw
 /// Attaches the non-blocking connection `sock`, which `poller` watches, as a viewer. Returns the memory file into
 /// which the daemon writes the pixels of every `viewer_frame` of this connection.
 priv fn attach_viewer(sock: std.os.Fd, mut poller: std.sys.Poller, request_id: i64) -> std.os.Fd
-    needs { std.sys.Clock, std.sys.Poll, std.sys.Net, bwl.ScmSys }
+    needs { std.sys.Clock, std.sys.Poll, std.sys.Net, bwl.ScmSys, std.os.Libc }
     fails { ArgosError }
 {
     let fds: Vec<i32> = []
@@ -366,7 +366,7 @@ priv fn ViewerLink.close(move link: ViewerLink) needs { std.sys.Net, std.sys.Pol
 
 /// Becomes a viewer of the session, which hands over the file for frames.
 priv fn ViewerLink.attach(mut link: ViewerLink)
-    needs { std.sys.Clock, std.sys.Poll, std.sys.Net, bwl.ScmSys }
+    needs { std.sys.Clock, std.sys.Poll, std.sys.Net, bwl.ScmSys, std.os.Libc }
     fails { ArgosError }
 {
     let file = attach_viewer(link.sock, mut link.poller, link.next_id)?

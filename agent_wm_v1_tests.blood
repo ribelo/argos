@@ -117,7 +117,7 @@ test "agent-wm leases: one a window, no renewal past the end, and the last 64 en
 /// The scene graph of the session, with everything optional in it.
 priv fn scene(mut d: ArgosDaemon) -> Vec<GraphWindow>
     needs {
-        std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env,
+        std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.os.Libc,
         bwl.ScmSys, bwl.SocketIo, bwl.DmabufBackend
     }
     fails { ArgosError, std.sys.IoError, std.Malformed, jsonrpc.Error }
@@ -129,7 +129,7 @@ priv fn scene(mut d: ArgosDaemon) -> Vec<GraphWindow>
 /// Takes a lease that must be granted.
 priv fn acquire(mut d: ArgosDaemon, win_id: u64, ttl_ms: u32) -> LeaseAcquireReply
     needs {
-        std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env,
+        std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.os.Libc,
         bwl.ScmSys, bwl.SocketIo, bwl.DmabufBackend
     }
     fails { ArgosError, std.sys.IoError, std.Malformed, jsonrpc.Error }
@@ -139,7 +139,7 @@ priv fn acquire(mut d: ArgosDaemon, win_id: u64, ttl_ms: u32) -> LeaseAcquireRep
 
 priv fn commit(mut d: ArgosDaemon, lease_id: u64, text: str) -> LeaseCommitReply
     needs {
-        std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env,
+        std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.os.Libc,
         bwl.ScmSys, bwl.SocketIo, bwl.DmabufBackend
     }
     fails { ArgosError, std.sys.IoError, std.Malformed, jsonrpc.Error }
@@ -150,7 +150,7 @@ priv fn commit(mut d: ArgosDaemon, lease_id: u64, text: str) -> LeaseCommitReply
 /// Steps until the lease ended, and returns why.
 priv fn await_end(mut d: ArgosDaemon, lease_id: u64) -> str
     needs {
-        std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env,
+        std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.os.Libc,
         bwl.ScmSys, bwl.SocketIo, bwl.DmabufBackend
     }
     fails { ArgosError, std.sys.IoError, std.Malformed, jsonrpc.Error }
@@ -174,7 +174,7 @@ priv const LINE_SCRIPT: str = r#"while read -r line; do printf '%s\n' "$line" >>
 test "agent-wm live: a session without windows answers with the codes of the specification" {
     provide {
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
-        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live,
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, bwl.ScmSys, bwl.SocketIo.Live,
         bwl.DmabufBackend.Disabled
     } {
         let dir = socket_dir("w")?
@@ -236,7 +236,7 @@ test "agent-wm live: a session without windows answers with the codes of the spe
 test "agent-wm live: an utterance is shown and typed into foot by handle, without focus or clipboard" {
     provide {
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
-        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live,
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, bwl.ScmSys, bwl.SocketIo.Live,
         bwl.DmabufBackend.Disabled
     } {
         let dir = socket_dir("v")?
@@ -352,7 +352,7 @@ test "agent-wm live: an utterance is shown and typed into foot by handle, withou
 test "agent-wm live: an utterance for a second window of one application waits, and gives the focus back" {
     provide {
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
-        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live,
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, bwl.ScmSys, bwl.SocketIo.Live,
         bwl.DmabufBackend.Disabled
     } {
         let dir = socket_dir("x")?
@@ -422,7 +422,7 @@ test "agent-wm live: an utterance for a second window of one application waits, 
 test "agent-wm live: without a text input the keymap types, a human key preempts, and a stopped application shows" {
     provide {
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
-        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live,
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, bwl.ScmSys, bwl.SocketIo.Live,
         bwl.DmabufBackend.Disabled
     } {
         let dir = socket_dir("z")?
@@ -476,7 +476,7 @@ priv const BRIEF_LOCK: str = r#"[{"jsonrpc":"2.0","id":1,"method":"human_control
 test "agent-wm live: a session-wide lock ends leases as session_locked, and a lock on the window as taken_over" {
     provide {
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
-        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live,
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, bwl.ScmSys, bwl.SocketIo.Live,
         bwl.DmabufBackend.Disabled
     } {
         let dir = socket_dir("q")?
@@ -522,7 +522,7 @@ test "agent-wm live: a session-wide lock ends leases as session_locked, and a lo
 test "agent-wm live: a deferred lease whose time is up never gets the seat again" {
     provide {
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
-        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live,
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, bwl.ScmSys, bwl.SocketIo.Live,
         bwl.DmabufBackend.Disabled
     } {
         let dir = socket_dir("u")?
@@ -553,7 +553,7 @@ test "agent-wm live: a deferred lease whose time is up never gets the seat again
 test "agent-wm live: no modifier of either side preempts a lease, but another key does" {
     provide {
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
-        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live,
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, bwl.ScmSys, bwl.SocketIo.Live,
         bwl.DmabufBackend.Disabled
     } {
         let dir = socket_dir("y")?

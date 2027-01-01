@@ -160,7 +160,7 @@ pub fn discover_session_targets(runtime_root: str, names: [str]) -> Vec<AttachSe
 
 /// Connects to the session behind `admin_socket` as a viewer.
 priv fn SessionLink.open(admin_socket: str) -> SessionLink
-    needs { std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, bwl.ScmSys }
+    needs { std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, bwl.ScmSys, std.os.Libc }
     fails { ArgosError }
 {
     let link = SessionLink.connect(admin_socket)?
@@ -208,7 +208,7 @@ priv fn JoiningSession.start(target: AttachSessionTarget) -> JoiningSession
 }
 
 /// Takes in what has arrived of the reply. Returns whether the daemon accepted the viewer. Never waits.
-priv fn JoiningSession.is_accepted(mut s: JoiningSession) -> bool needs { std.sys.Net, bwl.ScmSys } fails { ArgosError } {
+priv fn JoiningSession.is_accepted(mut s: JoiningSession) -> bool needs { std.sys.Net, bwl.ScmSys, std.os.Libc } fails { ArgosError } {
     let reply = try {
         if !receive_with_files(s.link.sock, mut s.link.rx, mut s.fds)? {
             return false
@@ -233,7 +233,7 @@ priv fn JoiningSession.is_accepted(mut s: JoiningSession) -> bool needs { std.sy
 }
 
 /// Gives the connection out and closes the files nobody asked for.
-priv fn JoiningSession.into_link(move s: JoiningSession) -> SessionLink needs { std.sys.Net } {
+priv fn JoiningSession.into_link(move s: JoiningSession) -> SessionLink needs { std.sys.Net, std.os.Libc } {
     let JoiningSession { link, fds, .. } = move s
     for fd in fds {
         std.sys.Net.close_quiet(move std.os.from_raw(fd))
@@ -470,7 +470,7 @@ pub fn MultiSessionScene.new(row_gap: f64, width: u32, height: u32) -> MultiSess
 /// The scene that `config` starts with. When it watches a runtime directory, that may be an empty one, and sessions
 /// that cannot be reached are left to [[MultiSessionScene.discover_new]]; else this is [[MultiSessionScene.connect]].
 pub fn MultiSessionScene.start(config: MultiSessionAttachConfig) -> MultiSessionScene
-    needs { std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, bwl.ScmSys }
+    needs { std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, bwl.ScmSys, std.os.Libc }
     fails { ArgosError }
 {
     if config.watch_runtime_dir is .None {
@@ -486,7 +486,7 @@ pub fn MultiSessionScene.start(config: MultiSessionAttachConfig) -> MultiSession
 ///
 /// Fails `InvalidParams` when there is no session, and with the last session's error when none is live.
 pub fn MultiSessionScene.connect(sessions: [AttachSessionTarget], row_gap: f64, width: u32, height: u32) -> MultiSessionScene
-    needs { std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, bwl.ScmSys }
+    needs { std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, bwl.ScmSys, std.os.Libc }
     fails { ArgosError }
 {
     let m = MultiSessionScene.new(row_gap, width, height)
@@ -500,7 +500,7 @@ pub fn MultiSessionScene.connect(sessions: [AttachSessionTarget], row_gap: f64, 
 
 /// Gives every session of `sessions` a row, dead if it cannot be reached. Returns why the last such one could not.
 priv fn MultiSessionScene.add_sessions(mut m: MultiSessionScene, sessions: [AttachSessionTarget]) -> Option<ArgosError>
-    needs { std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, bwl.ScmSys }
+    needs { std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, bwl.ScmSys, std.os.Libc }
 {
     let refusal: Option<ArgosError> = .None
     for target in sessions {
@@ -519,7 +519,7 @@ priv fn MultiSessionScene.add_sessions(mut m: MultiSessionScene, sessions: [Atta
 ///
 /// A socket whose daemon is gone or not yet there is left for the next look. Never waits for a daemon.
 pub fn MultiSessionScene.discover_new(mut m: MultiSessionScene, runtime_root: str, mut poller: std.sys.Poller) -> bool
-    needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, bwl.ScmSys }
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, bwl.ScmSys, std.os.Libc }
 {
     // A directory that cannot be read now may be readable at the next look.
     for target in discover_session_targets(runtime_root, []) ?? [] {
@@ -538,7 +538,7 @@ pub fn MultiSessionScene.discover_new(mut m: MultiSessionScene, runtime_root: st
 /// Gives each session that has accepted the viewer by now a row below the others, and has `poller` watch it.
 /// [[MultiSessionScene.pump_nonblocking]] then brings its windows. Returns whether there was such a session.
 priv fn MultiSessionScene.admit_joined(mut m: MultiSessionScene, mut poller: std.sys.Poller) -> bool
-    needs { std.sys.Net, std.sys.Poll, bwl.ScmSys }
+    needs { std.sys.Net, std.sys.Poll, bwl.ScmSys, std.os.Libc }
 {
     let count = m.rows.len()
     Vec.drain_with(std.mem.replace(mut m.joining, Vec.new_linear())) { move s =>
@@ -562,7 +562,7 @@ priv fn MultiSessionScene.admit_joined(mut m: MultiSessionScene, mut poller: std
 }
 
 /// Detaches from every session, which releases what the human holds there.
-pub fn MultiSessionScene.close(move m: MultiSessionScene) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+pub fn MultiSessionScene.close(move m: MultiSessionScene) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.os.Libc } {
     let MultiSessionScene { rows, joining, .. } = move m
     Vec.drain_with(move joining) { move s => SessionLink.close(JoiningSession.into_link(move s)) }
     Vec.drain_with(move rows) { move row =>
@@ -1253,7 +1253,7 @@ priv fn CameraPilot.attend_takeover(mut p: CameraPilot, mut m: MultiSessionScene
 /// Else fails when no session is live at the start. Fails `BackendError` when the host compositor breaks the
 /// connection off. A session that ends later only turns grey.
 pub fn run_attach_multi(config: MultiSessionAttachConfig)
-    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Signals, bwl.ScmSys, std.tasks.Tasks }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Signals, bwl.ScmSys, std.tasks.Tasks, std.os.Libc }
     fails { ArgosError }
 {
     // Watched before any lock is taken, so that a signal always releases it.
@@ -1311,7 +1311,7 @@ priv fn show_sessions(
     mut window: bwl.WaylandWindow,
     mut poller: std.sys.Poller,
 )
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Signals, bwl.ScmSys, std.tasks.Tasks }
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Signals, bwl.ScmSys, std.tasks.Tasks, std.os.Libc }
     fails { ArgosError }
 {
     let interval_ns = 1_000_000_000 / std.num.clamp(config.fps, 1, 120).to_u64()
@@ -1430,7 +1430,7 @@ priv fn start_encoder(config: RecordCanvasConfig) -> std.sys.IoChild needs { std
 ///
 /// Fails `InvalidParams` for an odd or zero size, which the pixel format cannot hold, or a zero rate.
 pub fn run_record_canvas(config: RecordCanvasConfig)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Signals, bwl.ScmSys, std.tasks.Tasks }
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Signals, bwl.ScmSys, std.tasks.Tasks, std.os.Libc }
     fails { ArgosError }
 {
     if config.width == 0 || config.height == 0 || config.width % 2 != 0 || config.height % 2 != 0 {

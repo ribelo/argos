@@ -7,7 +7,7 @@ priv fn input_params<P: std.Json>(req: jsonrpc.Request) -> P fails { InputLeaseE
 }
 
 priv fn answer_input(mut d: ArgosDaemon, fd: i32, req: jsonrpc.Request, mut out: std.bytes.Bytes)
-    needs { std.sys.Fs, std.sys.Clock, bwl.SocketIo, bwl.ScmSys }
+    needs { std.sys.Fs, std.sys.Clock, bwl.SocketIo, bwl.ScmSys, std.os.Libc }
     fails { InputLeaseError }
 {
     let .Some(at) = d.clients.find_index({ c => c.fd == fd }) else { fail .LeaseEnded { reason: "owner_gone" } }
@@ -192,7 +192,7 @@ priv fn input_holds(c: bwl.Compositor, id: bwl.InputGrantId) -> InputHolds {
 }
 
 priv fn leased_batch(mut d: ArgosDaemon, owner: u64, p: InputLeaseBatchParams, mut tail: EmittedTail) -> InputLeaseBatchReply
-    needs { std.sys.Clock, bwl.SocketIo, bwl.ScmSys }
+    needs { std.sys.Clock, bwl.SocketIo, bwl.ScmSys, std.os.Libc }
     fails { InputLeaseError }
 {
     let l = owned_input(d.inputs, owner, p.grant_id)?
@@ -266,7 +266,7 @@ priv fn compensate_input(mut c: bwl.Compositor, l: InputLease, mut undo: Vec<bwl
 }
 
 priv fn emit_input(mut c: bwl.Compositor, l: InputLease, batches: [Vec<InputPrimitive>], mut reply: InputLeaseBatchReply, mut tail: EmittedTail)
-    needs { bwl.SocketIo, bwl.ScmSys }
+    needs { bwl.SocketIo, bwl.ScmSys, std.os.Libc }
 {
     let undo: Vec<bwl.SeatInput> = []
     for batch in batches {

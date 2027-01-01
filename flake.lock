@@ -7,17 +7,17 @@
         ]
       },
       "locked": {
-        "lastModified": 1798636466,
-        "narHash": "sha256-nuKQuJNLmeuwi9hqoHd7Y8OnwvdvnHitGeM+8NDoEMs=",
+        "lastModified": 1798808045,
+        "narHash": "sha256-6vEnhm0eFUtdOOwMfBX1j1h9S1EizDabT1BTA0qjRz4=",
         "owner": "ribelo",
         "repo": "bwl",
-        "rev": "c2fad922707dc11ca03b377faafd6f76bd6e63de",
+        "rev": "8275bc8ce3c4924cd5378f5016349cb6550e4cef",
         "type": "github"
       },
       "original": {
         "owner": "ribelo",
         "repo": "bwl",
-        "rev": "c2fad922707dc11ca03b377faafd6f76bd6e63de",
+        "rev": "8275bc8ce3c4924cd5378f5016349cb6550e4cef",
         "type": "github"
       }
     },

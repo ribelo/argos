@@ -1,11 +1,12 @@
 /// `argos`: headless, window-centric virtual Wayland window manager for AI agents.
 Package {
     name: "argos"
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
     entry: "argos.main"
     src: "."
+    ffi: Ffi {}
     deps: [
-        Dep { name: "bwl", source: .Git { url: "https://github.com/ribelo/bwl", rev: "c2fad922707dc11ca03b377faafd6f76bd6e63de" }, allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Random, .Stdio] }
+        Dep { name: "bwl", source: .Git { url: "https://github.com/ribelo/bwl", rev: "8275bc8ce3c4924cd5378f5016349cb6550e4cef" }, allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Random, .Stdio] }
         Dep { name: "jsonrpc", source: .Blood }
         Dep { name: "image", source: .Blood }
         Dep { name: "mcp", source: .Blood }

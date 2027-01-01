@@ -49,7 +49,7 @@ test "a dimmed frame is grey, darker than its lights and still opaque" {
 test "a film of an impossible shape, or of nothing, is refused" {
     provide {
         std.sys.Poll.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
-        std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, std.sys.Signals.Live, bwl.ScmSys
+        std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, std.sys.Signals.Live, std.os.Libc, bwl.ScmSys
     } {
         for (width, height, fps) in [(1919u32, 1080u32, 30u32), (1920, 0, 30), (1920, 1080, 0)] {
             let config = RecordCanvasConfig { sessions: [], out_mp4: "/nonexistent/a.mp4", width, height, fps }
@@ -98,7 +98,7 @@ priv fn empty_scene() -> MultiSessionScene {
 }
 
 test "the camera track plays when its file appears or changes, and its last camera stays" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live } {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live } {
         let dir = std.r#test.TempDir.with_prefix("argos-t")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = std.path.join(dir.path(), "track.json")
@@ -285,7 +285,7 @@ priv fn session_window(paths: SessionPaths) -> WindowInfo
 test "live: a session that ends turns grey while the other one stays live and can be taken over" {
     provide {
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
-        std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live,
+        std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, std.sys.SystemStdio, std.os.Libc, bwl.ScmSys, bwl.SocketIo.Live,
         bwl.DmabufBackend.Disabled
     } {
         let dir = socket_dir("m")?
@@ -429,7 +429,7 @@ priv fn click_on(mut m: MultiSessionScene, id: WinId) needs { std.sys.Clock, std
 test "without a directory to watch, a viewer needs a live session; with one, it starts on the bare backdrop" {
     provide {
         std.sys.Poll.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live,
-        std.tasks.PoolTasks, bwl.ScmSys
+        std.tasks.PoolTasks, std.os.Libc, bwl.ScmSys
     } {
         let dir = std.r#test.TempDir.with_prefix("argos-w")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -468,7 +468,7 @@ test "without a directory to watch, a viewer needs a live session; with one, it 
 test "live: a session started under an empty viewer joins it, and the camera follows its handoffs there and back" {
     provide {
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
-        std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live,
+        std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, std.sys.SystemStdio, std.os.Libc, bwl.ScmSys, bwl.SocketIo.Live,
         bwl.DmabufBackend.Disabled
     } {
         let dir = socket_dir("w")?
@@ -669,7 +669,7 @@ priv fn continue_later(pid: u64, ms: u64) -> std.sys.IoChild needs { std.sys.Pro
 test "live: a daemon that stalls holds up neither the camera nor the other session, and input keeps in step with its replies" {
     provide {
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
-        std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live,
+        std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, std.sys.SystemStdio, std.os.Libc, bwl.ScmSys, bwl.SocketIo.Live,
         bwl.DmabufBackend.Disabled
     } {
         let dir = socket_dir("p")?
@@ -793,7 +793,7 @@ test "live: a daemon that stalls holds up neither the camera nor the other sessi
 test "live: record-canvas films two sessions through a storyboard as H.264" {
     provide {
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
-        std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, std.sys.SystemStdio, std.sys.Signals.Live, bwl.ScmSys,
+        std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, std.sys.SystemStdio, std.sys.Signals.Live, std.os.Libc, bwl.ScmSys,
         bwl.SocketIo.Live, bwl.DmabufBackend.Disabled
     } {
         let dir = socket_dir("r")?
@@ -878,7 +878,7 @@ priv fn coral_pixels(frame: CapturedFrame) -> u64 {
 test "live: attach --all shows both sessions in one host window, routes input to one, and lets go when killed" {
     provide {
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
-        std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live,
+        std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, std.sys.SystemStdio, std.os.Libc, bwl.ScmSys, bwl.SocketIo.Live,
         bwl.DmabufBackend.Disabled
     } {
         let dir = socket_dir("a")?
@@ -1009,7 +1009,7 @@ test "live: attach --all shows both sessions in one host window, routes input to
 test "live: attach --all opened before any session shows the one that starts later, and its handoff" {
     provide {
         std.sys.Poll.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.SystemEnv,
-        std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, std.sys.SystemStdio, bwl.ScmSys, bwl.SocketIo.Live,
+        std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, std.sys.SystemStdio, std.os.Libc, bwl.ScmSys, bwl.SocketIo.Live,
         bwl.DmabufBackend.Disabled
     } {
         let dir = socket_dir("e")?

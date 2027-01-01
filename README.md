@@ -9,7 +9,7 @@ Headless, window-centric virtual Wayland window manager for AI agents ("tmux for
 
 *Recorded headlessly via `argos` Blood Arena capture: 8 isolated Chromium sessions and 2 live event terminals on one 2D infinite canvas, including an interactive operator handoff.*
 
-Status: **0.0.2 experimental**. Built and tested with Blood `0.0.28` on `x86_64` Linux (**201** uncached native tests, all 201 passing under `BLOOD_RT_SCRUB=1`, **0** lint findings). Release binary is **4.3 MB** (`4,308,512` bytes), linking only `libc.so.6` (zero `libwayland`, `wlroots`, `xkbcommon`, or GPU libraries). Verified live against `foot`, `Alacritty`, `google-chrome-stable`, LibreOffice Calc, GTK4 (`gtk4-demo`), and Qt6 (`kcalc`), with live `attach` tested on `niri`.
+Status: **0.0.2 experimental**. Built and tested with Blood `0.0.30` on `x86_64` Linux (**201** uncached native tests, all 201 passing under `BLOOD_RT_SCRUB=1`, **0** lint findings). Release binary is **4.3 MB** (`4,308,512` bytes), linking only `libc.so.6` (zero `libwayland`, `wlroots`, `xkbcommon`, or GPU libraries). Verified live against `foot`, `Alacritty`, `google-chrome-stable`, LibreOffice Calc, GTK4 (`gtk4-demo`), and Qt6 (`kcalc`), with live `attach` tested on `niri`.
 
 ## Measured Multi-Seat Reality ([`docs/multi-seat-matrix.md`](docs/multi-seat-matrix.md))
 
@@ -37,14 +37,14 @@ On **`seat0` with separate clients**, all four apps received **480/480** exact l
 
 ### Build (zero Wayland/GPU deps, links only `libc.so.6`)
 
-With Nix (provides Blood `0.0.28` + `clang`):
+With Nix (provides Blood `0.0.30` + `clang`):
 
 ```sh
 nix develop --accept-flake-config -c blood pkg fetch
 nix develop --accept-flake-config -c blood build --opt 3 argos.main -o ./argos
 ```
 
-Or with local Blood `0.0.28` + `clang` on `PATH`:
+Or with local Blood `0.0.30` + `clang` on `PATH`:
 
 ```sh
 blood pkg fetch
